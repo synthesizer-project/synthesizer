@@ -27,12 +27,16 @@ from unyt import (
 
 from synthesizer import exceptions
 from synthesizer.components.stellar import StarsComponent
-from synthesizer.emission_models.utils import get_param
+from synthesizer.emission_models.utils import (
+    get_fixed_param_name,
+    get_param,
+)
 from synthesizer.grid import Grid
 from synthesizer.parametric.metal_dist import Common as ZDistCommon
 from synthesizer.parametric.sf_hist import Common as SFHCommon
 from synthesizer.synth_warnings import warn
 from synthesizer.units import Quantity, accepts, convert_in_place
+from synthesizer.utils import pluralize
 from synthesizer.utils.operation_timers import timed
 from synthesizer.utils.plt import single_histxy
 from synthesizer.utils.stats import weighted_mean, weighted_median
@@ -43,6 +47,9 @@ from synthesizer.utils.util_funcs import get_attr_unit_conversion
 # each bin, so the error from this converges at second order: with 8 the
 # spectra are within 0.2% of the converged result for a narrow (sigma = 4 Myr)
 # young Gaussian SFH, and within 0.04% for typical SFHs.
+# TODO: Replace this fixed count with adaptive refinement, subdividing each
+# interval until its bin masses converge, so smooth SFHs use fewer bins and
+# sharp ones are resolved to a set tolerance.
 SFZH_SUBDIVISIONS = 8
 
 # The bound used for an open end of a mask's range. The extensions are
@@ -573,6 +580,7 @@ class Stars(StarsComponent):
         masses[::2] = point_masses
         return np.repeat(np.asarray(points, dtype=np.float64), 2), masses
 
+    @timed("ParametricStars._get_age_bins")
     def _get_age_bins(self, offset):
         """Get the age bins and the mass formed in each.
 
@@ -600,7 +608,11 @@ class Stars(StarsComponent):
 
         # An instantaneous SFH is a single point
         if self._instant_sf is not None:
-            age = convert_in_place(self._instant_sf, yr).value + offset
+            age = (
+                float(self._instant_sf.ndview)
+                * get_attr_unit_conversion(self._instant_sf.units, yr)
+                + offset
+            )
             return np.array([age, age]), np.array([1.0])
 
         # An array is defined at the points of the axis
@@ -614,6 +626,7 @@ class Stars(StarsComponent):
             " value, a SFH/ZH object, or an array must be passed"
         )
 
+    @timed("ParametricStars._get_metal_bins")
     def _get_metal_bins(self):
         """Get the metallicity bins and the weight of each.
 
@@ -685,6 +698,7 @@ class Stars(StarsComponent):
         masses = (age_masses[:, None] * metal_weights[None, :])[None]
         return edges, masses
 
+    @timed("ParametricStars._get_bins_at_earlier_time")
     def _get_bins_at_earlier_time(self, age_offset):
         """Get the bins describing this population at an earlier time.
 
@@ -790,13 +804,27 @@ class Stars(StarsComponent):
         Returns:
             tuple:
                 The bin edges keyed by axis name and the bin masses.
+
+        Raises:
+            InconsistentArguments:
+                If the SFZH doesn't have a mass for every point of the axes.
         """
-        # Repeating each point gives a zero width bin at it, with a finite
-        # bin between each pair of points
-        age_edges = np.repeat(convert_in_place(self.ages, yr).ndview, 2)
-        metal_edges = np.repeat(
-            np.asarray(self.metallicities, dtype=np.float64), 2
+        # The SFZH must have a mass for every point of the axes (any other
+        # shape would be silently broadcast onto them)
+        shape = (self.ages.size, np.size(self.metallicities))
+        if np.shape(sfzh) != shape:
+            raise exceptions.InconsistentArguments(
+                "The SFZH must have shape (n_ages, n_metallicities) = "
+                f"{shape}, got {np.shape(sfzh)}."
+            )
+
+        # Each point becomes a zero width bin with a finite bin between each
+        # pair of points (the masses go in below, so only the edges are
+        # needed here)
+        age_edges, _ = self._points_to_bins(
+            convert_in_place(self.ages, yr).ndview, 0.0
         )
+        metal_edges, _ = self._points_to_bins(self.metallicities, 0.0)
 
         # Put the SFZH in the zero width bins (even indices on both axes),
         # leaving the finite bins between them empty
@@ -1223,13 +1251,16 @@ class Stars(StarsComponent):
 
         # A fixed model parameter applies to the whole population
         override = None
-        if attr in getattr(attr_override_obj, "fixed_parameters", {}):
+        if get_fixed_param_name(attr, attr_override_obj) is not None:
             override = get_param(
                 attr, attr_override_obj, None, self, preserve_units=True
             )
 
-        # Otherwise, is this a condition on a bin axis?
+        # Otherwise, is this a condition on a bin axis? (accepting the
+        # singular axis name, e.g. "metallicity", as get_param does)
         axis = attr[5:] if attr.startswith("log10") else attr
+        if pluralize(axis) in self.bin_axes:
+            axis = pluralize(axis)
         if override is None and axis in self.bin_axes:
             # "!=" would need a range with a hole in it
             if op == "!=":
@@ -1359,7 +1390,9 @@ class Stars(StarsComponent):
         # units, stored in yr)
         elif isinstance(thresh, unyt_quantity):
             if axis == "ages":
-                value = float(convert_in_place(thresh, yr).ndview)
+                value = float(thresh.ndview) * get_attr_unit_conversion(
+                    thresh.units, yr
+                )
             else:
                 value = float(thresh.ndview)
 
