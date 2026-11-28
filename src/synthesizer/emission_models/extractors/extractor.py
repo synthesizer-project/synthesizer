@@ -2153,7 +2153,8 @@ class PopulationExtractor(IntegratedParametricExtractor):
             nthreads = os.cpu_count()
 
         # A single population's emission is the integrated emission, which
-        # is cheaper to compute than a one row dense product
+        # is cheaper to compute than a one row dense product (copied so the
+        # two Seds don't share a buffer, scaling both would double count)
         if emitter.npop == 1:
             integrated_sed = IntegratedParametricExtractor.generate_lnu(
                 self,
@@ -2167,7 +2168,7 @@ class PopulationExtractor(IntegratedParametricExtractor):
                 out_dtype=out_dtype,
             )
             return (
-                Sed(model.lam, integrated_sed.lnu[None, :]),
+                Sed(model.lam, integrated_sed.lnu.reshape(1, -1).copy()),
                 integrated_sed,
             )
 

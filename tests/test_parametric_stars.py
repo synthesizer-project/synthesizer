@@ -2229,3 +2229,66 @@ def test_instant_sf_not_modified(test_grid):
     # The age must still be in Myr
     assert age.units == Myr
     assert age.value == 10
+
+
+def test_scale_mass_single_population_spectra(test_grid, filters_UVJ):
+    """Rescaling one population's mass scales its spectra only once.
+
+    Args:
+        test_grid (Grid):
+            The test grid fixture.
+        filters_UVJ (FilterCollection):
+            The UVJ filters fixture.
+    """
+    # Make a single population with integrated and per population spectra
+    stars = Stars(
+        test_grid.log10ages,
+        test_grid.metallicities,
+        sf_hist=SFH.Constant(max_age=100 * Myr),
+        metal_dist=0.01,
+        initial_mass=1e9 * Msun,
+    )
+    model = IncidentEmission(test_grid, per_population=True)
+    stars.get_spectra(model)
+
+    # Scale the mass to double the luminosity in the V band
+    lum = stars.spectra[model.label].get_photo_lnu(filters_UVJ)["V"]
+    stars.scale_mass_by_luminosity(2 * lum, filters_UVJ["V"], model.label)
+
+    # Both spectra must be doubled (not quadrupled, the filter integrals
+    # differ slightly) and still agree
+    new_lum = stars.spectra[model.label].get_photo_lnu(filters_UVJ)["V"]
+    np.testing.assert_allclose(new_lum.value, 2 * lum.value, rtol=1e-3)
+    np.testing.assert_allclose(
+        stars.population_spectra[model.label].lnu[0],
+        stars.spectra[model.label].lnu,
+    )
+
+
+def test_combined_parameters_keep_units(test_grid):
+    """Combining parameters with units converts them to the first's units.
+
+    Args:
+        test_grid (Grid):
+            The test grid fixture.
+    """
+    # Make two populations with a parameter in different units
+    populations = [
+        Stars(
+            test_grid.log10ages,
+            test_grid.metallicities,
+            sf_hist=10 * Myr,
+            metal_dist=0.01,
+            initial_mass=1e8 * Msun,
+            timescale=timescale,
+        )
+        for timescale in (1 * Myr, 1 * Gyr)
+    ]
+
+    # The combined parameter is in the first population's units
+    combined = Stars.from_populations(populations)
+    assert combined.timescale.units == Myr
+    np.testing.assert_allclose(combined.timescale.value, [1.0, 1000.0])
+
+    # And the originals are untouched
+    assert populations[1].timescale.units == Gyr

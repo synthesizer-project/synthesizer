@@ -1642,7 +1642,10 @@ class Stars(StarsComponent):
                     [
                         np.broadcast_to(
                             np.asarray(
-                                value if units is None else value.to(units)
+                                value
+                                if units is None
+                                else value.ndview
+                                * get_attr_unit_conversion(value.units, units)
                             ),
                             (stars.npop,),
                         )
@@ -2187,7 +2190,7 @@ class Stars(StarsComponent):
             * Msun
         )
 
-        return (mass / ((t_end - t_start) * yr)).to("Msun/yr")
+        return mass / ((t_end - t_start) * yr)
 
     def calculate_surviving_sfzh(self, grid: Grid):
         """Calculate the surviving SFZH of the stellar population.

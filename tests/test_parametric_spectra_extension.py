@@ -322,6 +322,60 @@ def test_population_seds_sum_to_integrated():
         np.testing.assert_allclose(pop_specs[ipop], single)
 
 
+def _population_seds(masses, pop_weights=None):
+    """Compute the per population spectra on the wide test bins.
+
+    Args:
+        masses (np.ndarray):
+            The (npop, ...) bin masses.
+        pop_weights (np.ndarray):
+            Precomputed per population weights, or None.
+
+    Returns:
+        tuple:
+            The per population spectra and weights.
+    """
+    return compute_population_seds(
+        _grid_spectra(),
+        GRID_AXES,
+        _wide_edges(),
+        masses,
+        LOG_FLAGS,
+        (0, 1, 2),
+        (1.0, 1.0, 1.0),
+        1,
+        pop_weights,
+        None,
+        None,
+        None,
+    )
+
+
+def test_negative_masses_match_integrated():
+    """Negative masses must count in the population spectra too."""
+    # Make one bin mass negative, giving negative weights
+    edges = _wide_edges()
+    masses = _random_masses(edges, npop=2)
+    masses.flat[0] = -0.5
+
+    # The populations must still sum to the integrated spectrum
+    spec, _ = _bic(edges, masses)
+    pop_specs, _ = _population_seds(masses)
+    np.testing.assert_allclose(pop_specs.sum(axis=0), spec)
+
+
+def test_misshapen_weights_raise():
+    """Precomputed weights with the right size but wrong shape must raise."""
+    # Get valid weights then swap their leading axes
+    masses = _random_masses(_wide_edges(), npop=2)
+    _, pop_weights = _population_seds(masses)
+    swapped = np.ascontiguousarray(np.swapaxes(pop_weights, 0, 1))
+
+    # The swapped weights must be rejected
+    with pytest.raises(ValueError):
+        _population_seds(masses, swapped)
+
+
 @pytest.mark.parametrize("nthreads", [2, 4])
 def test_threads_match_serial(nthreads):
     """Threaded results must match the serial results.

@@ -286,7 +286,7 @@ static void population_spectra_loop(GridProps *grid_props,
     for (int ipop = 0; ipop < npop; ipop++) {
       const double weight = static_cast<double>(
           weights[static_cast<size_t>(ipop) * grid_size + grid_ind]);
-      if (weight > 0.0) {
+      if (weight != 0.0) {
         pop_inds.push_back(ipop);
         pop_weights.push_back(weight);
       }
@@ -817,8 +817,8 @@ PyObject *compute_population_seds(PyObject *self, PyObject *args) {
     if (PyArray_TYPE(np_pop_weights) != grid_typenum ||
         PyArray_NDIM(np_pop_weights) != grid_props->ndim + 1 ||
         !PyArray_IS_C_CONTIGUOUS(np_pop_weights) ||
-        PyArray_SIZE(np_pop_weights) !=
-            static_cast<npy_intp>(pops->npop) * grid_props->size) {
+        !PyArray_CompareLists(PyArray_DIMS(np_pop_weights), np_weight_dims,
+                              grid_props->ndim + 1)) {
       Py_DECREF(np_pop_spectra);
       PyErr_SetString(PyExc_ValueError,
                       "pop_weights must be a contiguous (npop, *grid_shape) "
