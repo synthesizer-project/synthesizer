@@ -406,6 +406,35 @@ class BaseGalaxy:
                         emitter=self,
                     )
 
+        # Do we have gas?
+        if self.gas is not None:
+            # Loop over all gas spectra
+            for sed in self.gas.spectra.values():
+                # Calculate the observed spectra
+                sed.get_fnu(
+                    cosmo=cosmo,
+                    z=self.redshift,
+                    igm=igm,
+                    nthreads=nthreads,
+                    out_dtype=out_dtype,
+                    peculiar_velocity=peculiar_velocity,
+                    emitter=self,
+                )
+
+            # Loop over all gas particle spectra
+            if getattr(self.gas, "particle_spectra", None) is not None:
+                for sed in self.gas.particle_spectra.values():
+                    # Calculate the observed spectra
+                    sed.get_fnu(
+                        cosmo=cosmo,
+                        z=self.redshift,
+                        igm=igm,
+                        nthreads=nthreads,
+                        out_dtype=out_dtype,
+                        peculiar_velocity=peculiar_velocity,
+                        emitter=self,
+                    )
+
         # Do we have black holes?
         if self.black_holes is not None:
             # Loop over all black hole spectra
@@ -515,6 +544,33 @@ class BaseGalaxy:
             if getattr(self.stars, "particle_lines", None) is not None:
                 # Loop over all stellar particle lines
                 for line in self.stars.particle_lines.values():
+                    # Calculate the observed lines
+                    line.get_flux(
+                        cosmo=cosmo,
+                        z=self.redshift,
+                        igm=igm,
+                        nthreads=nthreads,
+                        out_dtype=out_dtype,
+                        emitter=self,
+                    )
+
+        # Do we have gas?
+        if self.gas is not None:
+            # Loop over all gas lines
+            for line in self.gas.lines.values():
+                # Calculate the observed lines
+                line.get_flux(
+                    cosmo=cosmo,
+                    z=self.redshift,
+                    igm=igm,
+                    nthreads=nthreads,
+                    out_dtype=out_dtype,
+                    emitter=self,
+                )
+
+            # Loop over all gas particle lines
+            if getattr(self.gas, "particle_lines", None) is not None:
+                for line in self.gas.particle_lines.values():
                     # Calculate the observed lines
                     line.get_flux(
                         cosmo=cosmo,
@@ -653,6 +709,16 @@ class BaseGalaxy:
                 for lab in limit_to
                 if lab in getattr(self.black_holes, "particle_spectra", {})
             ]
+            gas_labels = [
+                lab
+                for lab in limit_to
+                if self.gas is not None and lab in self.gas.spectra
+            ]
+            part_gas_labels = [
+                lab
+                for lab in limit_to
+                if lab in getattr(self.gas, "particle_spectra", {})
+            ]
         else:
             # Otherwise we can use all labels (or pass None to components)
             gal_labels = self.spectra.keys()
@@ -660,6 +726,8 @@ class BaseGalaxy:
             part_star_labels = None
             bh_labels = None
             part_bh_labels = None
+            gas_labels = None
+            part_gas_labels = None
 
         # Get stellar photometry
         if self.stars is not None:
@@ -681,6 +749,23 @@ class BaseGalaxy:
                     limit_to=part_star_labels,
                     out_dtype=out_dtype,
                 )
+
+        # Get gas photometry
+        if self.gas is not None:
+            self.gas.get_photo_lnu(
+                filters,
+                verbose,
+                nthreads=nthreads,
+                limit_to=gas_labels,
+                out_dtype=out_dtype,
+            )
+            self.gas.get_particle_photo_lnu(
+                filters,
+                verbose,
+                nthreads=nthreads,
+                limit_to=part_gas_labels,
+                out_dtype=out_dtype,
+            )
 
         # Get black hole photometry
         if self.black_holes is not None:
@@ -770,6 +855,16 @@ class BaseGalaxy:
                 for lab in limit_to
                 if lab in getattr(self.black_holes, "particle_spectra", {})
             ]
+            gas_labels = [
+                lab
+                for lab in limit_to
+                if self.gas is not None and lab in self.gas.spectra
+            ]
+            part_gas_labels = [
+                lab
+                for lab in limit_to
+                if lab in getattr(self.gas, "particle_spectra", {})
+            ]
         else:
             # Otherwise we can use all labels (or pass None to components)
             gal_labels = self.spectra.keys()
@@ -777,6 +872,8 @@ class BaseGalaxy:
             part_star_labels = None
             bh_labels = None
             part_bh_labels = None
+            gas_labels = None
+            part_gas_labels = None
 
         # Get stellar photometry
         if self.stars is not None:
@@ -798,6 +895,23 @@ class BaseGalaxy:
                     limit_to=part_star_labels,
                     out_dtype=out_dtype,
                 )
+
+        # Get gas photometry
+        if self.gas is not None:
+            self.gas.get_photo_fnu(
+                filters,
+                verbose,
+                nthreads=nthreads,
+                limit_to=gas_labels,
+                out_dtype=out_dtype,
+            )
+            self.gas.get_particle_photo_fnu(
+                filters,
+                verbose,
+                nthreads=nthreads,
+                limit_to=part_gas_labels,
+                out_dtype=out_dtype,
+            )
 
         # Get black hole photometry
         if self.black_holes is not None:
@@ -1247,6 +1361,7 @@ class BaseGalaxy:
             emitters={
                 "stellar": self.stars,
                 "blackhole": self.black_holes,
+                "gas": self.gas,
                 "galaxy": self,
             },
             verbose=verbose,
@@ -1265,6 +1380,8 @@ class BaseGalaxy:
                 self.stars.spectra[model.label] = spectra[model.label]
             elif model.emitter == "blackhole":
                 self.black_holes.spectra[model.label] = spectra[model.label]
+            elif model.emitter == "gas":
+                self.gas.spectra[model.label] = spectra[model.label]
             else:
                 raise KeyError(
                     f"Unknown emitter in emission model. ({model.emitter})"
@@ -1281,6 +1398,10 @@ class BaseGalaxy:
                     self.black_holes.particle_spectra[model.label] = (
                         particle_spectra[model.label]
                     )
+                elif model.emitter == "gas":
+                    self.gas.particle_spectra[model.label] = particle_spectra[
+                        model.label
+                    ]
                 else:
                     raise KeyError(
                         "Unknown emitter in per particle "
@@ -1294,6 +1415,8 @@ class BaseGalaxy:
             return self.stars.spectra[emission_model.label]
         elif emission_model.emitter == "blackhole":
             return self.black_holes.spectra[emission_model.label]
+        elif emission_model.emitter == "gas":
+            return self.gas.spectra[emission_model.label]
         else:
             raise KeyError(
                 "Unknown emitter in emission model. "
@@ -1364,6 +1487,7 @@ class BaseGalaxy:
             emitters={
                 "stellar": self.stars,
                 "blackhole": self.black_holes,
+                "gas": self.gas,
                 "galaxy": self,
             },
             verbose=verbose,
@@ -1382,6 +1506,8 @@ class BaseGalaxy:
                 self.stars.lines[model.label] = lines[model.label]
             elif model.emitter == "blackhole":
                 self.black_holes.lines[model.label] = lines[model.label]
+            elif model.emitter == "gas":
+                self.gas.lines[model.label] = lines[model.label]
             else:
                 raise KeyError(
                     f"Unknown emitter in emission model. ({model.emitter})"
@@ -1398,6 +1524,10 @@ class BaseGalaxy:
                     self.black_holes.particle_lines[model.label] = (
                         particle_lines[model.label]
                     )
+                elif model.emitter == "gas":
+                    self.gas.particle_lines[model.label] = particle_lines[
+                        model.label
+                    ]
                 else:
                     raise KeyError(
                         "Unknown emitter in per particle "
@@ -1411,6 +1541,8 @@ class BaseGalaxy:
             return self.stars.lines[emission_model.label]
         elif emission_model.emitter == "blackhole":
             return self.black_holes.lines[emission_model.label]
+        elif emission_model.emitter == "gas":
+            return self.gas.lines[emission_model.label]
         else:
             raise KeyError(
                 "Unknown emitter in emission model. "
