@@ -11,7 +11,7 @@ Tests cover:
 import numpy as np
 import pytest
 from scipy.integrate import quad
-from unyt import Gyr, K, Msun, Myr, angstrom, dimensionless, kpc, yr
+from unyt import Gyr, K, Msun, Myr, angstrom, dimensionless, kg, kpc, yr
 
 import synthesizer.parametric.stars as stars_module
 from synthesizer import exceptions
@@ -1523,7 +1523,8 @@ class TestBinConsumers:
             metal_dist=0.01,
         )
         sfr = stars.calculate_average_sfr(t_range=(25 * Myr, 60 * Myr))
-        np.testing.assert_allclose(sfr.to("Msun/yr").value, 1.0, rtol=1e-10)
+        assert str(sfr.units) == "Msun/yr"
+        np.testing.assert_allclose(sfr.value, 1.0, rtol=1e-10)
 
 
 class TestRebinning:
@@ -2481,3 +2482,153 @@ class TestPopulationInterface:
         )
         names = [pop.population_names[0] for pop in stars]
         assert names == ["disk", "bulge"]
+
+
+class TestPopulationEdgeCases:
+    """Tests for combining and binning populations in awkward cases."""
+
+    @staticmethod
+    def _stars(test_grid, **kwargs):
+        """Make a single young population.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            **kwargs (dict):
+                Any parameters for the Stars.
+
+        Returns:
+            Stars:
+                The population.
+        """
+        return Stars(
+            test_grid.log10ages,
+            test_grid.metallicities,
+            sf_hist=SFH.Constant(max_age=50 * Myr),
+            metal_dist=0.01,
+            initial_mass=1e9 * Msun,
+            **kwargs,
+        )
+
+    def test_parameter_on_some_populations_warns(self, test_grid):
+        """A parameter only some populations have is dropped with a warning.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Only the first population has a tau_v (in either order)
+        with pytest.warns(RuntimeWarning, match="Only some"):
+            combined = self._stars(test_grid, tau_v=0.5) + self._stars(
+                test_grid
+            )
+        assert getattr(combined, "tau_v", None) is None
+        with pytest.warns(RuntimeWarning, match="Only some"):
+            combined = self._stars(test_grid) + self._stars(
+                test_grid, tau_v=0.5
+            )
+        assert getattr(combined, "tau_v", None) is None
+
+    def test_mixed_units_warn(self, test_grid):
+        """A parameter given with and without units is dropped with a warning.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Combine a plain value with one carrying units
+        with pytest.warns(RuntimeWarning, match="with units"):
+            combined = Stars.from_populations(
+                self._stars(test_grid, timescale=1e7),
+                self._stars(test_grid, timescale=10 * Myr),
+            )
+        assert getattr(combined, "timescale", None) is None
+
+    def test_fixed_axis_with_population_mask(self, test_grid):
+        """A population mask works with a model fixing a bin axis.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Two populations, only the first passing the tau_v mask
+        stars = self._stars(test_grid, tau_v=0.3) + self._stars(
+            test_grid, tau_v=0.7
+        )
+        mask = {
+            "mask_attr": "tau_v",
+            "mask_thresh": 0.5 * dimensionless,
+            "mask_op": "<",
+        }
+
+        # The integrated emission is the first population's alone
+        sed = stars.get_spectra(
+            IncidentEmission(test_grid, metallicity=0.01, **mask)
+        )
+        alone = stars[0].get_spectra(
+            IncidentEmission(test_grid, metallicity=0.01)
+        )
+        np.testing.assert_allclose(sed.lnu, alone.lnu)
+
+        # And per population, the second population emits nothing
+        stars.get_spectra(
+            IncidentEmission(
+                test_grid,
+                metallicity=0.01,
+                per_population=True,
+                label="per_pop",
+                **mask,
+            )
+        )
+        per_pop = stars.population_spectra["per_pop"].lnu
+        np.testing.assert_allclose(per_pop[0], alone.lnu)
+        assert not np.any(per_pop[1])
+
+    def test_from_binned_leaves_inputs_alone(self, test_grid):
+        """Binning doesn't convert the caller's arrays.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Decreasing edges in Myr and masses in kg
+        age_edges = np.array([10.0, 1.0, 0.0]) * Myr
+        masses = np.array([[1.0], [2.0]]) * 1e30 * kg
+        stars = Stars.from_binned(
+            test_grid.log10ages,
+            test_grid.metallicities,
+            age_edges,
+            np.array([0.001, 0.02]),
+            masses,
+        )
+
+        # The inputs are unchanged
+        assert age_edges.units == Myr
+        np.testing.assert_allclose(age_edges.value, [10.0, 1.0, 0.0])
+        assert masses.units == kg
+        np.testing.assert_allclose(masses.value, [[1e30], [2e30]])
+
+        # And the Stars holds them in yr and Msun
+        np.testing.assert_allclose(
+            stars.get_bin_edges("ages", values_only=True), [0.0, 1e6, 1e7]
+        )
+        np.testing.assert_allclose(
+            stars.initial_mass.value, 3e30 / (1 * Msun).in_base("mks").value
+        )
+
+    def test_from_binned_rejects_mass(self, test_grid):
+        """Binned masses can't also be given a total mass.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        with pytest.raises(exceptions.InconsistentArguments):
+            Stars.from_binned(
+                test_grid.log10ages,
+                test_grid.metallicities,
+                np.array([0.0, 1e7]),
+                np.array([0.001, 0.02]),
+                np.ones((1, 1)),
+                initial_mass=1e9 * Msun,
+            )

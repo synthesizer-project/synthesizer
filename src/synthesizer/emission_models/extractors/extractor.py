@@ -1589,11 +1589,13 @@ class ParametricExtractorBase(Extractor):
 
             # A mask narrowing this axis selects on the emitter's own bins,
             # which are lost once they collapse onto the model's value (an
-            # emptied range excludes the whole population, which still works)
+            # emptied range excludes the whole population, which still works).
+            # The mask may hold a range per population, so check them all
             if mask is not None and bin_axis in emitter.bin_axes:
-                lo, hi = mask[emitter.bin_axes.index(bin_axis)]
+                ranges = mask[..., emitter.bin_axes.index(bin_axis), :]
+                lo, hi = ranges.reshape(-1, 2).T
                 bound = np.finfo(np.float64).max
-                if lo <= hi and (lo > -bound or hi < bound):
+                if np.any((lo <= hi) & ((lo > -bound) | (hi < bound))):
                     raise exceptions.UnimplementedFunctionality(
                         f"Can't mask a {emitter.__class__.__name__} on "
                         f"{bin_axis} when the model fixes {axis}."
@@ -2061,7 +2063,7 @@ class PopulationExtractor(IntegratedParametricExtractor):
         """
         # Get the attributes and weights from the emitter
         extracted, weight, bin_axes, unit_scales = self.get_emitter_attrs(
-            emitter, model, do_grid_check
+            emitter, model, do_grid_check, mask
         )
 
         # Get the grid weights if they exist and can be reused

@@ -887,7 +887,11 @@ class Transformation:
 
         # A parametric mask acts on the bins when the emission is extracted,
         # so a transformer only needs to know which populations it applies
-        # to (one row of the emission per population)
+        # to (one row of the emission per population).
+        # NOTE: A transformer can't narrow the bins of emission that has
+        # already been extracted, so any condition on the bin axes (e.g.
+        # ages) is taken to already hold for the emission it is applied to,
+        # as in the premade models where it matches the extraction's mask.
         if this_model.per_population and hasattr(
             emitter, "get_population_mask"
         ):

@@ -1500,23 +1500,48 @@ class Stars(StarsComponent):
         Returns:
             Stars:
                 The binned population(s).
+
+        Raises:
+            InconsistentArguments:
+                If a mass is given, the masses don't match the edges, the
+                edges aren't monotonic or the names don't match the
+                populations.
         """
-        # Get the edges and masses as doubles in yr and Msun (the masses
-        # are copied so scaling them never touches the caller's array)
+        # The mass is set by the bins, so it can't also be given
+        for name in ("initial_mass", "surviving_mass"):
+            if kwargs.get(name) is not None:
+                raise exceptions.InconsistentArguments(
+                    f"from_binned can't take {name}, the mass is the sum "
+                    "of the binned masses."
+                )
+
+        # Get the edges as doubles in yr, without touching the caller's
+        # arrays (a unyt array's conversion makes a new array)
         if isinstance(age_edges, unyt_array):
-            age_edges = convert_in_place(age_edges, yr).ndview
+            age_edges = age_edges.ndview * get_attr_unit_conversion(
+                age_edges.units, yr
+            )
         age_edges = np.asarray(age_edges, dtype=np.float64)
         metallicity_edges = np.asarray(metallicity_edges, dtype=np.float64)
-        if isinstance(masses, unyt_array):
-            masses = convert_in_place(masses, Msun).ndview
-        masses = np.array(masses, dtype=np.float64)
+
+        # Get a view of the masses with a leading population axis, flipped
+        # along the ages if the age edges are decreasing (as lookback time
+        # bins often are)
+        mass_units = masses.units if isinstance(masses, unyt_array) else None
+        masses = np.asarray(
+            masses.ndview if mass_units is not None else masses
+        )
         if masses.ndim == 2:
             masses = masses[None]
-
-        # Accept decreasing (lookback) age edges
         if age_edges.size > 1 and age_edges[0] > age_edges[-1]:
             age_edges = age_edges[::-1]
             masses = masses[:, ::-1, :]
+
+        # Copy the masses once into doubles in Msun, so scaling them never
+        # touches the caller's array
+        masses = np.array(masses, dtype=np.float64, order="C")
+        if mass_units is not None:
+            masses *= get_attr_unit_conversion(mass_units, "Msun")
 
         if masses.shape[1:] != (
             age_edges.size - 1,
@@ -1544,7 +1569,7 @@ class Stars(StarsComponent):
                 "ages": np.ascontiguousarray(age_edges),
                 "metallicities": np.ascontiguousarray(metallicity_edges),
             },
-            np.ascontiguousarray(masses),
+            masses,
         )
         stars.initial_mass = np.sum(masses) * Msun
         if names is not None:
@@ -1645,14 +1670,12 @@ class Stars(StarsComponent):
             ]
             edges[axis] = union
 
-        # Combine the parameters every population has, they become per
+        # Combine the parameters any population has, they become per
         # population parameters (one value per population) if they differ
         params = {}
-        common = set.intersection(
-            *[stars._parameter_names for stars in populations]
-        )
-        for name in sorted(common):
-            given = [getattr(stars, name) for stars in populations]
+        every = set.union(*[stars._parameter_names for stars in populations])
+        for name in sorted(every):
+            given = [getattr(stars, name, None) for stars in populations]
 
             # A parameter no population has set stays unset
             if all(value is None for value in given):
@@ -1664,6 +1687,15 @@ class Stars(StarsComponent):
                 warn(
                     f"Only some of the populations have {name}, the "
                     "combined Stars won't have it."
+                )
+                continue
+
+            # Values with and without units can't be combined
+            has_units = [isinstance(value, unyt_array) for value in given]
+            if any(has_units) and not all(has_units):
+                warn(
+                    f"Only some of the populations give {name} with units, "
+                    "the combined Stars won't have it."
                 )
                 continue
 
@@ -2249,7 +2281,7 @@ class Stars(StarsComponent):
                 )
             )
             * Msun
-        )
+        ).in_base("galactic")
 
         return mass / ((t_end - t_start) * yr)
 
