@@ -431,22 +431,26 @@ class Component(ABC):
                 axis_name, grid._axes_units[axis], model, self
             )
             values = grid._axes_values[axis]
-            inside = inside & (value >= values.min()) & (value <= values.max())
+            inside = inside & (value >= values.min())
+            inside &= value <= values.max()
 
-        # Weight each element by the grid's weight variable
+        # Weight each element by the grid's weight variable (broadcasting
+        # views rather than copying)
         if grid._weight_var in (None, "None"):
             weight = np.ones(inside.shape)
         else:
             weight = get_param(grid._weight_var, model, None, self)
             if isinstance(weight, (unyt_array, unyt_quantity)):
                 weight = weight.ndview
-            inside, weight = np.broadcast_arrays(
-                inside, np.asarray(weight, np.float64)
-            )
-        total = np.sum(weight)
+            inside, weight = np.broadcast_arrays(inside, weight)
+
+        # Get the fraction of the total weight outside the grid
+        total = np.sum(weight, dtype=np.float64)
         if total == 0:
             return 0.0
-        return float(1.0 - np.sum(weight[inside]) / total)
+        return float(
+            1.0 - np.sum(weight, where=inside, dtype=np.float64) / total
+        )
 
     def get_spectra(
         self,

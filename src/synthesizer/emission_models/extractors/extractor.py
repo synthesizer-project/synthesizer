@@ -1645,9 +1645,11 @@ class ParametricExtractorBase(Extractor):
             ):
                 points, index = np.unique(value, return_inverse=True)
 
-                # TODO: copies the masses once per distinct value,
-                # give the extension a value per population if this ever
-                # matters
+                # TODO: the spread masses hold (2 * ndistinct - 1) bins along
+                # this axis for every population, so memory grows with
+                # npop * ndistinct; give the extension a value per
+                # population (or extract each group of populations sharing
+                # a value separately) if this ever matters
                 spread = np.zeros(
                     weight.shape[: next_axis + 1]
                     + (2 * points.size - 1,)
@@ -1656,8 +1658,9 @@ class ParametricExtractorBase(Extractor):
                 )
                 spread_view = np.moveaxis(spread, next_axis + 1, 1)
                 weight_view = np.moveaxis(weight, next_axis + 1, 1)
-                for ipop in range(value.size):
-                    spread_view[ipop, 2 * index[ipop]] = weight_view[ipop, 0]
+                spread_view[np.arange(value.size), 2 * index] = weight_view[
+                    :, 0
+                ]
                 weight = spread
 
                 # Store the edges (linear and already in the grid's units)

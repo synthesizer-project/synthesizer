@@ -461,10 +461,8 @@ class Stars(StarsComponent):
             edges,
             masses,
             extra_axes,
-            age_samples=(
-                self._get_age_samples(edges["ages"], self.sf_hist_func)
-                if extra_axes
-                else None
+            age_samples=lambda: self._get_age_samples(
+                edges["ages"], self.sf_hist_func
             ),
         )
 
@@ -950,20 +948,25 @@ class Stars(StarsComponent):
             units (dict):
                 The units of the existing edges keyed by axis name (ages
                 default to yr).
-            age_samples (tuple):
-                The age samples of each age bin and their weights (see
-                _get_age_samples), needed for age dependent distributions.
+            age_samples (callable):
+                A function returning the age samples of each age bin and
+                their weights (see _get_age_samples), only called if a
+                distribution depends on age.
 
         Returns:
             tuple:
                 The bin edges, the bin masses and the units of the edges
                 (None if unitless) keyed by axis name.
         """
+        # Copy the edges and units so the caller's are left alone
         edges = dict(edges)
         units = {
             axis: (units or {}).get(axis, yr if axis == "ages" else None)
             for axis in edges
         }
+
+        # The age samples are only computed once, when first needed
+        samples = None
         for axis, dist in (extra_axes or {}).items():
             if axis in edges:
                 raise exceptions.InconsistentArguments(
@@ -995,7 +998,9 @@ class Stars(StarsComponent):
                     raise exceptions.InconsistentArguments(
                         f"Can't give {axis} an age dependence here."
                     )
-                ages, sample_weights = age_samples
+                if samples is None:
+                    samples = age_samples()
+                ages, sample_weights = samples
                 if callable(weights):
                     values = weights(ages * yr)
                     if isinstance(values, unyt_array):
@@ -2207,9 +2212,7 @@ class Stars(StarsComponent):
             masses,
             extra_axes,
             units,
-            age_samples=(
-                cls._get_age_samples(edges["ages"]) if extra_axes else None
-            ),
+            age_samples=lambda: cls._get_age_samples(edges["ages"]),
         )
 
         # Make the Stars and give it the bins (the dummy SFZH only sets up

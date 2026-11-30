@@ -3216,7 +3216,7 @@ class TestAgeDependence:
     @staticmethod
     def _z_of_t(age):
         """A linear enrichment history (age as a unyt quantity)."""
-        return 0.02 - 0.018 * (age.to("yr").value / 5e8)
+        return 0.02 - 0.018 * (age / (5e8 * yr))
 
     def _stars(self, grid, metal_dist, **kwargs):
         """Return a constant SFH population with a metallicity dist."""
@@ -3287,7 +3287,7 @@ class TestAgeDependence:
         """U(age) on an extra axis matches particles carrying U(age)."""
 
         def u_of_age(age):
-            return 1e-2 * (1e-4 / 1e-2) ** (age.to("yr").value / 5e8)
+            return 1e-2 * (1e-4 / 1e-2) ** (age / (5e8 * yr))
 
         stars = self._stars(
             u_grid,

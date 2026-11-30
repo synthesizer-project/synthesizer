@@ -26,6 +26,7 @@ import numpy as np
 from scipy.special import erf
 
 from synthesizer import exceptions
+from synthesizer.utils.util_funcs import get_attr_unit_conversion
 
 # The number of log spaced panels the numerical CDF integrates the
 # distribution over (spanning 8 decades below the highest metallicity needed)
@@ -444,6 +445,9 @@ def _to_float(value):
         np.ndarray of float:
             The value without units.
     """
+    # Strip any (dimensionless) units without copying, scaling if needs be
     if hasattr(value, "units"):
-        value = value.to("dimensionless").ndview
+        value = value.ndview * get_attr_unit_conversion(
+            value.units, "dimensionless"
+        )
     return np.asarray(value, dtype=np.float64)
