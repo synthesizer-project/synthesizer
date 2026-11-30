@@ -309,13 +309,6 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 "Emitter must be either 'stellar', 'gas', 'blackhole', or "
                 f"'galaxy' (got {self._emitter})."
             )
-        elif self._emitter == "gas":
-            raise exceptions.UnimplementedFunctionality(
-                "The 'gas' emitter is not yet implemented."
-            )
-        else:
-            # All good, as you were
-            pass
 
         # Are we making per particle emission?
         self._per_particle = per_particle
