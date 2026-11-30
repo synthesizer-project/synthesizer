@@ -2192,11 +2192,14 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
     def _get_line_lams(self, line_ids):
         """Return the wavelengths of the lines this model tree will produce.
 
-        Every model in a tree produces lines at the same wavelengths, those
-        of the lines extracted from the grid. We work them out from the first
-        extraction in the tree without extracting anything, so they are known
-        before any model runs (e.g. generators need them, and may run before
-        any extraction).
+        Generators (e.g. dust emission) evaluate their line luminosities at
+        the line wavelengths, so they need these before they run. Since
+        models can run in any order (or concurrently), a generator may run
+        before any extraction has produced lines to take them from. We
+        therefore work them out up front from the grid of the first
+        extraction in the tree, without extracting anything. Every model in
+        a tree produces lines at the same wavelengths, so any extraction
+        will do.
 
         Args:
             line_ids (list):
