@@ -2958,6 +2958,23 @@ class StellarEmissionModel(EmissionModel):
         EmissionModel.__init__(self, *args, **kwargs)
 
 
+class GasEmissionModel(EmissionModel):
+    """An emission model for gas components.
+
+    This is a simple wrapper to quickly apply that the emitter a model
+    should act on is gas.
+
+    Attributes:
+        emitter (str):
+            The emitter this model is for.
+    """
+
+    def __init__(self, *args, **kwargs):
+        """Instantiate a GasEmissionModel instance."""
+        kwargs.setdefault("emitter", "gas")
+        EmissionModel.__init__(self, *args, **kwargs)
+
+
 class BlackHoleEmissionModel(EmissionModel):
     """An emission model for black hole components.
 
