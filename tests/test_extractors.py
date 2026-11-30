@@ -860,7 +860,12 @@ class TestGridCheck:
     """Tests for the fraction of an emitter outside the grid axes."""
 
     def test_particles_outside_grid(self, test_grid):
-        """The mass of particles older than the grid is reported."""
+        """The mass of particles older than the grid is reported.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         stars = ParticleStars(
             initial_masses=np.array([1e6, 1e6, 2e6]) * Msun,
             ages=np.array([1e7, 1e8, 1e12]) * yr,  # the last is too old
@@ -869,7 +874,12 @@ class TestGridCheck:
         assert np.isclose(stars.get_fraction_outside_grid(test_grid), 0.5)
 
     def test_particles_inside_grid(self, test_grid):
-        """Particles inside the grid on every axis aren't reported."""
+        """Particles inside the grid on every axis aren't reported.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         stars = ParticleStars(
             initial_masses=np.full(2, 1e6) * Msun,
             ages=np.array([1e7, 1e8]) * yr,
@@ -878,7 +888,12 @@ class TestGridCheck:
         assert stars.get_fraction_outside_grid(test_grid) == 0.0
 
     def test_parametric_outside_grid(self, test_grid):
-        """Parametric mass younger than the grid is reported."""
+        """Parametric mass younger than the grid is reported.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         stars = ParametricStars(
             test_grid.log10ages,
             test_grid.metallicities,
@@ -889,7 +904,12 @@ class TestGridCheck:
         assert stars.get_fraction_outside_grid(test_grid) == 1.0
 
     def test_galaxy_components(self, test_grid):
-        """A galaxy reports each component with the grid's axes."""
+        """A galaxy reports each component with the grid's axes.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         from synthesizer.particle import Galaxy
 
         stars = ParticleStars(

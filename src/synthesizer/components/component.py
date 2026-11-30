@@ -413,6 +413,10 @@ class Component(ABC):
         Returns:
             float:
                 The fraction of the component outside the grid's axes.
+
+        Raises:
+            MissingAttribute:
+                If the component has no value along one of the grid's axes.
         """
         # Imported here to avoid a circular import
         from synthesizer.emission_models.utils import (

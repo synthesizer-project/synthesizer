@@ -263,6 +263,8 @@ class DeltaConstant(Common):
             np.ndarray of float:
                 The (linear) metallicity at each age.
         """
+        # Evaluate whichever metallicity was given (at every age at once if
+        # it's a function of age)
         metal = self.parameters["metallicity"]
         log10metal = self.parameters["log10metallicity"]
         if metal is None:
@@ -270,6 +272,8 @@ class DeltaConstant(Common):
             value = 10 ** _to_float(value)
         else:
             value = _to_float(metal(ages) if callable(metal) else metal)
+
+        # A fixed value is the same at every age
         return np.broadcast_to(value, np.shape(ages))
 
     def get_metallicity(self, *args):
@@ -399,6 +403,7 @@ class LogNormal(Common):
             sigma (float):
                 The standard deviation of log10(metallicity) in dex.
         """
+        # Instantiate the parent and store the parameters
         Common.__init__(
             self,
             name="LogNormal",
@@ -419,8 +424,11 @@ class LogNormal(Common):
             float
                 The weight of the metallicity distribution at metal.
         """
+        # There are no stars at or below zero metallicity
         if metal <= 0:
             return 0.0
+
+        # A normal in log10 Z, per unit linear Z (hence the 1 / Z ln 10)
         x = (np.log10(metal) - self.log10metallicity) / self.sigma
         return np.exp(-0.5 * x**2) / (
             metal * np.log(10) * self.sigma * np.sqrt(2 * np.pi)
@@ -437,6 +445,8 @@ class LogNormal(Common):
             np.ndarray of float:
                 The integrated weight up to each metallicity.
         """
+        # The CDF of a normal in log10 Z (log10 of zero or less is ignored,
+        # the CDF is zero there)
         metals = np.asarray(metals, dtype=np.float64)
         with np.errstate(divide="ignore", invalid="ignore"):
             x = (np.log10(metals) - _to_float(self.log10metallicity)) / (

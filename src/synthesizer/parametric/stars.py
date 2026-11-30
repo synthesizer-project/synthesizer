@@ -320,6 +320,14 @@ class Stars(StarsComponent):
             **kwargs (dict):
                 Arbitrary keyword arguments to be set as attributes on the
                 Stars instance.
+
+        Raises:
+            InconsistentArguments:
+                If sf_hist or metal_dist is an unrecognised type, both
+                initial_mass and surviving_mass are given, surviving_mass
+                is given without a grid with a stellar_fraction, the bins
+                aren't finite or hold no mass to normalise, or extra_axes
+                is malformed (see _add_extra_axes).
         """
         # Instantiate the parent
         StarsComponent.__init__(
@@ -903,10 +911,14 @@ class Stars(StarsComponent):
                 points, with the empty bins between them, shape
                 values.shape + (2 * len(points) - 1,).
         """
+        # A single point takes every value
         weights = np.zeros(np.shape(values) + (2 * points.size - 1,))
         if points.size == 1:
             weights[..., 0] = 1.0
             return weights
+
+        # Get the coordinate of each value, in log10 if the points are
+        # positive
         log = points[0] > 0
         coords = np.log10(points) if log else points
         values = np.asarray(values, dtype=np.float64)
@@ -917,6 +929,9 @@ class Stars(StarsComponent):
             x = np.where(positive, x, coords[0])
         else:
             x = values
+
+        # Find the pair of points either side of each (clamped) value and
+        # split the value between them
         x = np.clip(x, coords[0], coords[-1])
         j = np.clip(np.searchsorted(coords, x, side="right") - 1, 0, None)
         j = np.minimum(j, points.size - 2)
@@ -967,6 +982,15 @@ class Stars(StarsComponent):
             tuple:
                 The bin edges, the bin masses and the units of the edges
                 (None if unitless) keyed by axis name.
+
+        Raises:
+            InconsistentArguments:
+                If an axis name is log10 prefixed or repeats an axis, an
+                entry isn't one of the forms above, the edges aren't
+                increasing, the weights don't match the bins or don't have
+                a positive sum, an age dependence is given where there are
+                no ages to sample, or an age dependent distribution puts no
+                weight inside its edges at an age with mass.
         """
         # Copy the edges and units so the caller's are left alone
         edges = dict(edges)
@@ -1163,10 +1187,13 @@ class Stars(StarsComponent):
             tuple:
                 The edges and masses along the kept axes.
         """
+        # Sum over the dropped axes (offset by the population axis)
         axes = list(edges)
         drop = tuple(i + 1 for i, axis in enumerate(axes) if axis not in keep)
         if drop:
             masses = np.sum(masses, axis=drop)
+
+        # Keep the edges of the remaining axes in order
         return {axis: edges[axis] for axis in axes if axis in keep}, masses
 
     @timed("ParametricStars._get_bins_at_earlier_time")
