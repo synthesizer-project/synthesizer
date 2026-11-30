@@ -41,10 +41,11 @@ Example usage::
 
 import copy
 import fnmatch
+import functools
 import sys
 
 import numpy as np
-from unyt import unyt_quantity
+from unyt import Hz, erg, s, unyt_quantity
 
 from synthesizer import exceptions
 from synthesizer.emission_models.model_queue import ModelQueue
@@ -56,6 +57,9 @@ from synthesizer.emission_models.operations import (
 )
 from synthesizer.emission_models.parameters import VARIATION_TYPES
 from synthesizer.emission_models.transformers import DopplerBroadening
+from synthesizer.emission_models.utils import check_removed_overrides
+from synthesizer.emissions import LineCollection
+from synthesizer.emissions.utils import alias_to_line_id
 from synthesizer.synth_warnings import deprecated, warn
 from synthesizer.units import Quantity, deepcopy_with_shared_units
 from synthesizer.utils.operation_timers import timed, timer
@@ -1990,148 +1994,6 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
         """
         return self.plot_emission_graph(*args, **kwargs)
 
-    @timed("EmissionModel._apply_overrides")
-    def _apply_overrides(
-        self,
-        emission_model,
-        dust_curves,
-        tau_v,
-        fesc,
-        covering_fraction,
-        mask,
-        vel_shift,
-    ):
-        """Apply overrides to an emission model copy.
-
-        This function is used in _get_spectra to apply any emission model
-        property overrides passed to that method before generating the
-        spectra.
-
-        _get_spectra will make a copy of the emission model and then pass it
-        to this function to apply any overrides before generating the spectra.
-
-        Args:
-            emission_model (EmissionModel):
-                The emission model copy to apply the overrides to.
-            dust_curves (dict):
-                An override to the emission model dust curves. Either:
-                    - None, indicating the dust_curves defined on the emission
-                      models should be used.
-                    - A single dust curve to apply to all emission models.
-                    - A dictionary of the form:
-                          {<label>: <dust_curve instance>}
-                      to use a specific dust curve instance with particular
-                      properties.
-            tau_v (dict):
-                An override to the dust model optical depth. Either:
-                    - None, indicating the tau_v defined on the emission model
-                        should be used.
-                    - A float to use as the optical depth for all models.
-                    - A dictionary of the form:
-                          {<label>: float(<tau_v>)}
-                      to use a specific optical depth with a particular
-                      model or
-                          {<label>: str(<attribute>)}
-                      to use an attribute of the component as the optical
-                      depth.
-            fesc (dict):
-                An override to the emission model escape fraction. Either:
-                    - None, indicating the fesc defined on the emission model
-                      should be used.
-                    - A float to use as the escape fraction for all models.
-                    - A dictionary of the form:
-                          {<label>: float(<fesc>)}
-                      to use a specific escape fraction with a particular
-                      model or
-                          {<label>: str(<attribute>)}
-                      to use an attribute of the component as the escape
-                      fraction.
-            covering_fraction (dict):
-                An override to the emission model covering fraction. Either:
-                    - None, indicating the covering fraction defined on the
-                      emission model should be used.
-                    - A float to use as the covering fraction for all models.
-                    - A dictionary of the form:
-                          {<label>: float(<covering_fraction>)}
-                      to use a specific covering fraction with a particular
-                      model or
-                          {<label>: str(<attribute>)}
-                      to use an attribute of the component as the covering
-                      fraction.
-            mask (dict):
-                An override to the emission model mask. Either:
-                    - None, indicating the mask defined on the emission model
-                      should be used.
-                    - A dictionary of the form:
-                      {<label>: {"attr": <attr>, "thresh": <thresh>, "op":<op>}
-                      to add a specific mask to a particular model.
-            vel_shift (dict/bool):
-                Override the models flag for using peculiar velocities to apply
-                doppler shift to the generated spectra. Only applicable for
-                particle spectra. Can be a boolean to apply to all models or a
-                dictionary of the form:
-                    {<label>: bool}
-                to apply to specific models.
-        """
-        # If we have dust curves to apply, apply them
-        if dust_curves is not None:
-            if isinstance(dust_curves, dict):
-                for label, dust_curve in dust_curves.items():
-                    emission_model._models[label].fixed_parameters[
-                        "dust_curve"
-                    ] = dust_curve
-            else:
-                for model in emission_model._models.values():
-                    model.fixed_parameters["dust_curve"] = dust_curves
-
-        # If we have optical depths to apply, apply them
-        if tau_v is not None:
-            if isinstance(tau_v, dict):
-                for label, value in tau_v.items():
-                    emission_model._models[label].fixed_parameters["tau_v"] = (
-                        value
-                    )
-            else:
-                for model in emission_model._models.values():
-                    model.fixed_parameters["tau_v"] = tau_v
-
-        # If we have escape fractions to apply, apply them
-        if fesc is not None:
-            if isinstance(fesc, dict):
-                for label, value in fesc.items():
-                    emission_model._models[label].fixed_parameters["fesc"] = (
-                        value
-                    )
-            else:
-                for model in emission_model._models.values():
-                    model.fixed_parameters["fesc"] = fesc
-
-        # If we have covering fractions to apply, apply them
-        if covering_fraction is not None:
-            if isinstance(covering_fraction, dict):
-                for label, value in covering_fraction.items():
-                    emission_model._models[label].fixed_parameters["fesc"] = (
-                        1 - value
-                    )
-            else:
-                for model in emission_model._models.values():
-                    model.fixed_parameters["fesc"] = 1 - covering_fraction
-
-        # If we have masks to apply, apply them
-        if mask is not None:
-            for label, mask in mask.items():
-                emission_model[label].add_mask(**mask)
-
-        # If we have velocity shifts to apply, apply them
-        if vel_shift is not None:
-            if isinstance(vel_shift, dict):
-                for label, value in vel_shift.items():
-                    emission_model._models[label].set_vel_shift(value)
-            else:
-                for model in emission_model._models.values():
-                    if model._is_extracting:
-                        model.set_vel_shift(vel_shift)
-
     @timed("EmissionModel._get_existing_emissions")
     def _get_existing_emissions(
         self,
@@ -2327,23 +2189,302 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
 
         return emissions, particle_emissions
 
+    def _get_line_lams(self, line_ids):
+        """Return the wavelengths of the lines this model tree will produce.
+
+        Generators (e.g. dust emission) evaluate their line luminosities at
+        the line wavelengths, so they need these before they run. Since
+        models can run in any order (or concurrently), a generator may run
+        before any extraction has produced lines to take them from. We
+        therefore work them out up front from the grid of the first
+        extraction in the tree, without extracting anything. Every model in
+        a tree produces lines at the same wavelengths, so any extraction
+        will do.
+
+        Args:
+            line_ids (list):
+                The IDs of the lines to produce.
+
+        Returns:
+            unyt_array/None:
+                The wavelengths of the lines, or None if the tree has no
+                extraction to take them from.
+        """
+        # Find an extraction, they all extract from grids with matching lines
+        for model in self._models.values():
+            if not model._is_extracting:
+                continue
+
+            # Build an empty collection of every line on the grid. Only the
+            # wavelengths matter, but going through a LineCollection means
+            # any composite lines get the same wavelengths extraction gives
+            # them
+            grid = model.grid
+            lines = LineCollection(
+                line_ids=grid.line_ids,
+                lam=grid.line_lams,
+                lum=np.zeros(grid.nlines) * erg / s,
+                cont=np.zeros(grid.nlines) * erg / s / Hz,
+            )
+
+            # Mirror the subsetting done after extraction (only subset when
+            # fewer lines were requested than the grid holds)
+            if len(line_ids) < lines.nlines:
+                lines = lines[line_ids]
+
+            return lines.lam
+
+        # Without an extraction there are no wavelengths to take
+        return None
+
+    def _process_single_model_spectra(
+        self,
+        this_model,
+        emission_model,
+        emitters,
+        spectra,
+        particle_spectra,
+        dependencies,
+        nthreads,
+        grid_assignment_method,
+        out_dtype,
+        verbose,
+    ):
+        """Generate and store the spectra for a single model.
+
+        This is called by ModelQueue.execute for each model once all of its
+        dependencies are ready. It may run on a worker thread (with other
+        models running concurrently on other threads), so it only writes
+        this model's own entries in the emission dictionaries.
+
+        Args:
+            this_model (EmissionModel):
+                The model to generate the spectra for.
+            emission_model (EmissionModel):
+                The (overridden copy of the) root emission model.
+            emitters (dict):
+                The emitters to generate the spectra for, keyed by emitter
+                name.
+            spectra (dict):
+                The integrated spectra generated so far, keyed by model
+                label. This model's spectra are added to it.
+            particle_spectra (dict):
+                The particle spectra generated so far, keyed by model label.
+                This model's particle spectra are added to it.
+            dependencies (dict):
+                The labels of the models each model depends on (see
+                ModelQueue.dependencies).
+            nthreads (int):
+                The number of OpenMP threads to use.
+            grid_assignment_method (str):
+                The grid assignment method used when extracting.
+            out_dtype (np.dtype):
+                Requested floating-point dtype for extracted spectra arrays.
+            verbose (bool):
+                Are we talking?
+
+        Raises:
+            InconsistentArguments:
+                If the model's emitter is missing or it can't be scaled as
+                requested.
+        """
+        label = this_model.label
+
+        # Active queued models must always have a matching emitter.
+        if this_model.emitter not in emitters:
+            raise exceptions.InconsistentArguments(
+                f"Active EmissionModel '{this_model.label}' requires "
+                f"missing emitter '{this_model.emitter}'."
+            )
+
+        # Get the emitter for this model now that it is ready to execute.
+        emitter = emitters[this_model.emitter]
+
+        # Build the combined mask once for operations that use it.
+        this_mask = None
+        for mask_dict in this_model.masks:
+            this_mask = emitter.get_mask(
+                **mask_dict,
+                mask=this_mask,
+                attr_override_obj=this_model,
+            )
+
+        # Dispatch to the appropriate operation for this model.
+        if this_model._is_extracting:
+            try:
+                self._extract_spectra(
+                    this_model,
+                    emitters,
+                    spectra,
+                    particle_spectra,
+                    verbose=verbose,
+                    nthreads=nthreads,
+                    grid_assignment_method=grid_assignment_method,
+                    out_dtype=out_dtype,
+                )
+            except Exception as e:
+                if sys.version_info >= (3, 11):
+                    e.add_note(f"EmissionModel.label: {label}")
+                    raise
+                else:
+                    raise type(e)(
+                        f"{e} [EmissionModel.label: {label}]"
+                    ).with_traceback(e.__traceback__)
+        elif this_model._is_combining:
+            try:
+                self._combine_spectra(
+                    emission_model,
+                    spectra,
+                    particle_spectra,
+                    this_model,
+                    emitter,
+                    nthreads,
+                )
+            except Exception as e:
+                if sys.version_info >= (3, 11):
+                    e.add_note(f"EmissionModel.label: {this_model.label}")
+                    raise
+                else:
+                    raise type(e)(
+                        f"{e} [EmissionModel.label: {this_model.label}]"
+                    ).with_traceback(e.__traceback__)
+        elif this_model._is_transforming:
+            try:
+                this_model._transform_emission(
+                    this_model,
+                    spectra,
+                    particle_spectra,
+                    emitter,
+                    this_mask,
+                    self.lam,
+                    nthreads,
+                )
+            except Exception as e:
+                if sys.version_info >= (3, 11):
+                    e.add_note(f"EmissionModel.label: {this_model.label}")
+                    raise
+                else:
+                    raise type(e)(
+                        f"{e} [EmissionModel.label: {this_model.label}]"
+                    ).with_traceback(e.__traceback__)
+        elif this_model._is_generating:
+            try:
+                self._generate_spectra(
+                    this_model,
+                    emission_model,
+                    spectra,
+                    particle_spectra,
+                    self.lam,
+                    emitter,
+                    nthreads,
+                    out_dtype=out_dtype,
+                )
+            except Exception as e:
+                if sys.version_info >= (3, 11):
+                    e.add_note(f"EmissionModel.label: {this_model.label}")
+                    raise
+                else:
+                    raise type(e)(
+                        f"{e} [EmissionModel.label: {this_model.label}]"
+                    ).with_traceback(e.__traceback__)
+
+        # Apply any requested scaling after the model has been generated.
+        for scaler in this_model.scale_by:
+            if scaler is None:
+                continue
+            if hasattr(emitter, scaler):
+                # Ok, the emitter has this scaler, get it
+                scaler_arr = getattr(emitter, f"_{scaler}", None)
+                if scaler_arr is None:
+                    scaler_arr = getattr(emitter, scaler)
+
+                # Ensure we can actually multiply the spectra by it
+                if (
+                    scaler_arr.ndim == 1
+                    and spectra[label].shape[0] != scaler_arr.shape[0]
+                ):
+                    raise exceptions.InconsistentArguments(
+                        f"Can't scale a spectra with shape "
+                        f"{spectra[label].shape} by an array of "
+                        f"shape {scaler_arr.shape}. Did you mean to "
+                        "make particle spectra?"
+                    )
+                elif (
+                    scaler_arr.ndim == spectra[label].ndim
+                    and scaler_arr.shape != spectra[label].shape
+                ):
+                    raise exceptions.InconsistentArguments(
+                        f"Can't scale a spectra with shape "
+                        f"{spectra[label].shape} by an array of "
+                        f"shape {scaler_arr.shape}. Did you mean to "
+                        "make particle spectra?"
+                    )
+
+                # Scale the spectra by this attribute
+                if this_model.per_particle:
+                    particle_spectra[label].scale(
+                        scaler_arr,
+                        inplace=True,
+                        nthreads=nthreads,
+                    )
+                spectra[label].scale(
+                    scaler_arr,
+                    inplace=True,
+                    nthreads=nthreads,
+                )
+            elif scaler in spectra:
+                # Compute the scaling against another generated spectrum.
+                if this_model.per_particle:
+                    scaling = (
+                        particle_spectra[scaler].bolometric_luminosity
+                        / particle_spectra[label].bolometric_luminosity
+                    ).value
+                else:
+                    scaling = (
+                        spectra[scaler].bolometric_luminosity
+                        / spectra[label].bolometric_luminosity
+                    ).value
+
+                # Scale the spectra (handling 1D and 2D cases)
+                if this_model.per_particle:
+                    particle_spectra[label].scale(
+                        scaling,
+                        inplace=True,
+                        nthreads=nthreads,
+                    )
+                spectra[label].scale(
+                    scaling,
+                    inplace=True,
+                    nthreads=nthreads,
+                )
+            else:
+                raise exceptions.InconsistentArguments(
+                    f"Can't scale spectra by {scaler}."
+                )
+
+        # Flag spectra built from particle velocity shifts so a peculiar
+        # velocity can't be applied on top of them (see Sed.get_fnu).
+        if this_model.vel_shift or any(
+            spectra[dep].vel_shifted
+            for dep in dependencies[label]
+            if dep in spectra
+        ):
+            spectra[label].vel_shifted = True
+            if label in particle_spectra:
+                particle_spectra[label].vel_shifted = True
+
     @timed("EmissionModel._get_spectra")
     def _get_spectra(
         self,
         emitters,
-        dust_curves=None,
-        tau_v=None,
-        fesc=None,
-        covering_fraction=None,
-        mask=None,
-        vel_shift=None,
         verbose=True,
         spectra=None,
         particle_spectra=None,
         nthreads=1,
         grid_assignment_method="cic",
         out_dtype=None,
-        **fixed_parameters,
+        nr_model_threads=1,
+        **kwargs,
     ):
         """Generate stellar spectra as described by the emission model.
 
@@ -2355,58 +2496,6 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             emitters (Stars/BlackHoles):
                 The emitters to generate the spectra for in the form of a
                 dictionary, {"stellar": <emitter>, "blackhole": <emitter>}.
-            dust_curves (dict):
-                An override to the emission model dust curves. Either:
-                    - None, indicating the dust_curves defined on the emission
-                      models should be used.
-                    - A single dust curve to apply to all emission models.
-                    - A dictionary of the form:
-                          {<label>: <dust_curve instance>}
-                      to use a specific dust curve instance with particular
-                      properties.
-            tau_v (dict):
-                An override to the dust model optical depth. Either:
-                    - None, indicating the tau_v defined on the emission model
-                        should be used.
-                    - A float to use as the optical depth for all models.
-                    - A dictionary of the form:
-                            {<label>: float(<tau_v>)}
-                        to use a specific optical depth with a particular
-                        model or
-                            {<label>: str(<attribute>)}
-                        to use an attribute of the component as the optical
-                        depth.
-            fesc (dict):
-                An override to the emission model escape fraction. Either:
-                    - None, indicating the fesc defined on the emission model
-                      should be used.
-                    - A float to use as the escape fraction for all models.
-                    - A dictionary of the form:
-                            {<label>: float(<fesc>)}
-                      to use a specific escape fraction with a particular
-                      model or
-                            {<label>: str(<attribute>)}
-                      to use an attribute of the component as the escape
-                      fraction.
-            covering_fraction (dict):
-                An override to the emission model covering fraction. Either:
-                    - None, indicating the covering fraction defined on the
-                      emission model should be used.
-                    - A float to use as the covering fraction for all models.
-                    - A dictionary of the form:
-                            {<label>: float(<covering_fraction>)}
-                      to use a specific covering fraction with a particular
-                      model or
-                            {<label>: str(<attribute>)}
-                      to use an attribute of the component as the covering
-                      fraction.
-            mask (dict):
-                An override to the emission model mask. Either:
-                    - None, indicating the mask defined on the emission model
-                      should be used.
-                    - A dictionary of the form:
-                      {<label>: {"attr": <attr>, "thresh": <thresh>, "op":<op>}
-                      to add a specific mask to a particular model.
             verbose (bool):
                 Are we talking?
             spectra (dict):
@@ -2414,10 +2503,6 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             particle_spectra (dict):
                 A dictionary of particle spectra to add to before executing the
                 model.
-            vel_shift (bool):
-                override the models flag for using peculiar velocities to apply
-                doppler shift to the generated spectra. Only applicable for
-                particle spectra.
             nthreads (int):
                 The number of threads to use when generating the spectra.
             grid_assignment_method (str):
@@ -2425,10 +2510,15 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 are "cic" (cloud in cell) or "ngp" (nearest grid point).
             out_dtype (np.dtype):
                 Requested floating-point dtype for extracted spectra arrays.
-            **fixed_parameters (dict):
-                A dictionary of fixed parameters to apply to the model. Each
-                of these will be applied to the model before generating the
-                spectra.
+            nr_model_threads (int):
+                The number of threads to execute independent models with
+                concurrently. Each model still uses nthreads OpenMP threads.
+                This requires a free-threaded (no-GIL) build of Python; with
+                the GIL enabled a warning is issued and the models are
+                executed serially.
+            **kwargs (dict):
+                No longer supported, passing any other keyword raises an
+                error. Modify the EmissionModel (or the emitter) instead.
 
         Returns:
             dict
@@ -2436,30 +2526,13 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 appropriate spectra attribute of the component
                 (spectra/particle_spectra)
         """
+        # Passing overrides (or parameters for the generators) here is no
+        # longer supported, the model itself should be modified instead
+        check_removed_overrides(**kwargs)
+
         # A variation is a declaration, not a value, so nothing can be
         # generated while one is still waiting to be expanded
         self._check_expanded()
-
-        # We don't want to modify the original emission model with any
-        # modifications made here so we'll make a copy of it (this is a
-        # shallow copy so very cheap and doesn't copy any pointed to objects
-        # only their reference)
-        emission_model = copy.copy(self)
-
-        # Apply any overrides we have
-        self._apply_overrides(
-            emission_model,
-            dust_curves=dust_curves,
-            tau_v=tau_v,
-            fesc=fesc,
-            covering_fraction=covering_fraction,
-            mask=mask,
-            vel_shift=vel_shift,
-        )
-
-        # Work with the overridden root instance stored in the model tree so
-        # root-level overrides are reflected in any queue and reuse logic.
-        root_model = emission_model._models[self.label]
 
         # Make a spectra dictionary if we haven't got one yet
         if spectra is None:
@@ -2469,16 +2542,16 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
 
         # We need to make sure the root is being saved, otherwise this is a bit
         # nonsensical.
-        if not root_model.save:
+        if not self.save:
             raise exceptions.InconsistentArguments(
-                f"{root_model.label} is not being saved. There's no point in "
+                f"{self.label} is not being saved. There's no point in "
                 "generating at the root if they are not saved. Maybe you "
                 "want to use a child model you are saving instead?"
             )
 
         # Build the execution queue for the active model tree before doing any
         # existing-emission reuse checks so inactive branches are skipped.
-        queue = ModelQueue(root_model)
+        queue = ModelQueue(self)
 
         # Before we do anything else, check that we have the emitters needed by
         # the active models in the queued execution graph.
@@ -2490,7 +2563,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 )
 
         # Get any existing spectra we are reusing
-        spectra, particle_spectra = root_model._get_existing_emissions(
+        spectra, particle_spectra = self._get_existing_emissions(
             emitters,
             spectra,
             particle_spectra,
@@ -2499,204 +2572,24 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
         )
 
         # Execute the full model closure by processing each ready model once.
-        while len(queue) > 0:
-            this_model = queue.pop()
-            label = this_model.label
-
-            # Reused or externally supplied emissions still need to unlock the
-            # graph, but they do not need to be regenerated.
-            if label in spectra:
-                queue.done(this_model, spectra, particle_spectra)
-                continue
-
-            # Active queued models must always have a matching emitter.
-            if this_model.emitter not in emitters:
-                raise exceptions.InconsistentArguments(
-                    f"Active EmissionModel '{this_model.label}' requires "
-                    f"missing emitter '{this_model.emitter}'."
-                )
-
-            # Get the emitter for this model now that it is ready to execute.
-            emitter = emitters[this_model.emitter]
-
-            # Build the combined mask once for operations that use it.
-            this_mask = None
-            for mask_dict in this_model.masks:
-                this_mask = emitter.get_mask(
-                    **mask_dict,
-                    mask=this_mask,
-                    attr_override_obj=this_model,
-                )
-
-            # Dispatch to the appropriate operation for this model.
-            if this_model._is_extracting:
-                try:
-                    spectra, particle_spectra = self._extract_spectra(
-                        this_model,
-                        emitters,
-                        spectra,
-                        particle_spectra,
-                        verbose=verbose,
-                        nthreads=nthreads,
-                        grid_assignment_method=grid_assignment_method,
-                        out_dtype=out_dtype,
-                    )
-                except Exception as e:
-                    if sys.version_info >= (3, 11):
-                        e.add_note(f"EmissionModel.label: {label}")
-                        raise
-                    else:
-                        raise type(e)(
-                            f"{e} [EmissionModel.label: {label}]"
-                        ).with_traceback(e.__traceback__)
-            elif this_model._is_combining:
-                try:
-                    spectra, particle_spectra = self._combine_spectra(
-                        emission_model,
-                        spectra,
-                        particle_spectra,
-                        this_model,
-                        emitter,
-                        nthreads,
-                    )
-                except Exception as e:
-                    if sys.version_info >= (3, 11):
-                        e.add_note(f"EmissionModel.label: {this_model.label}")
-                        raise
-                    else:
-                        raise type(e)(
-                            f"{e} [EmissionModel.label: {this_model.label}]"
-                        ).with_traceback(e.__traceback__)
-            elif this_model._is_transforming:
-                try:
-                    spectra, particle_spectra = this_model._transform_emission(
-                        this_model,
-                        spectra,
-                        particle_spectra,
-                        emitter,
-                        this_mask,
-                        self.lam,
-                        nthreads,
-                    )
-                except Exception as e:
-                    if sys.version_info >= (3, 11):
-                        e.add_note(f"EmissionModel.label: {this_model.label}")
-                        raise
-                    else:
-                        raise type(e)(
-                            f"{e} [EmissionModel.label: {this_model.label}]"
-                        ).with_traceback(e.__traceback__)
-            elif this_model._is_generating:
-                try:
-                    spectra, particle_spectra = self._generate_spectra(
-                        this_model,
-                        emission_model,
-                        spectra,
-                        particle_spectra,
-                        self.lam,
-                        emitter,
-                        nthreads,
-                        out_dtype=out_dtype,
-                    )
-                except Exception as e:
-                    if sys.version_info >= (3, 11):
-                        e.add_note(f"EmissionModel.label: {this_model.label}")
-                        raise
-                    else:
-                        raise type(e)(
-                            f"{e} [EmissionModel.label: {this_model.label}]"
-                        ).with_traceback(e.__traceback__)
-
-            # Apply any requested scaling after the model has been generated.
-            for scaler in this_model.scale_by:
-                if scaler is None:
-                    continue
-                if hasattr(emitter, scaler):
-                    # Ok, the emitter has this scaler, get it
-                    scaler_arr = getattr(emitter, f"_{scaler}", None)
-                    if scaler_arr is None:
-                        scaler_arr = getattr(emitter, scaler)
-
-                    # Ensure we can actually multiply the spectra by it
-                    if (
-                        scaler_arr.ndim == 1
-                        and spectra[label].shape[0] != scaler_arr.shape[0]
-                    ):
-                        raise exceptions.InconsistentArguments(
-                            f"Can't scale a spectra with shape "
-                            f"{spectra[label].shape} by an array of "
-                            f"shape {scaler_arr.shape}. Did you mean to "
-                            "make particle spectra?"
-                        )
-                    elif (
-                        scaler_arr.ndim == spectra[label].ndim
-                        and scaler_arr.shape != spectra[label].shape
-                    ):
-                        raise exceptions.InconsistentArguments(
-                            f"Can't scale a spectra with shape "
-                            f"{spectra[label].shape} by an array of "
-                            f"shape {scaler_arr.shape}. Did you mean to "
-                            "make particle spectra?"
-                        )
-
-                    # Scale the spectra by this attribute
-                    if this_model.per_particle:
-                        particle_spectra[label].scale(
-                            scaler_arr,
-                            inplace=True,
-                            nthreads=nthreads,
-                        )
-                    spectra[label].scale(
-                        scaler_arr,
-                        inplace=True,
-                        nthreads=nthreads,
-                    )
-                elif scaler in spectra:
-                    # Compute the scaling against another generated spectrum.
-                    if this_model.per_particle:
-                        scaling = (
-                            particle_spectra[scaler].bolometric_luminosity
-                            / particle_spectra[label].bolometric_luminosity
-                        ).value
-                    else:
-                        scaling = (
-                            spectra[scaler].bolometric_luminosity
-                            / spectra[label].bolometric_luminosity
-                        ).value
-
-                    # Scale the spectra (handling 1D and 2D cases)
-                    if this_model.per_particle:
-                        particle_spectra[label].scale(
-                            scaling,
-                            inplace=True,
-                            nthreads=nthreads,
-                        )
-                    spectra[label].scale(
-                        scaling,
-                        inplace=True,
-                        nthreads=nthreads,
-                    )
-                else:
-                    raise exceptions.InconsistentArguments(
-                        f"Can't scale spectra by {scaler}."
-                    )
-
-            # Flag spectra built from particle velocity shifts so a peculiar
-            # velocity can't be applied on top of them (see Sed.get_fnu).
-            if this_model.vel_shift or any(
-                spectra[dep].vel_shifted
-                for dep in queue.dependencies[label]
-                if dep in spectra
-            ):
-                spectra[label].vel_shifted = True
-                if label in particle_spectra:
-                    particle_spectra[label].vel_shifted = True
-
-            # Unlock downstream models and delete expired unsaved emissions.
-            queue.done(this_model, spectra, particle_spectra)
-
-        # Ensure the dependency graph was fully traversed before returning.
-        queue.assert_finished()
+        queue.execute(
+            functools.partial(
+                self._process_single_model_spectra,
+                emission_model=self,
+                emitters=emitters,
+                spectra=spectra,
+                particle_spectra=particle_spectra,
+                dependencies=queue.dependencies,
+                nthreads=nthreads,
+                grid_assignment_method=grid_assignment_method,
+                out_dtype=out_dtype,
+                verbose=verbose,
+            ),
+            spectra,
+            particle_spectra,
+            nr_model_threads=nr_model_threads,
+            nthreads=nthreads,
+        )
 
         # Apply any post processing functions to the surviving emissions.
         for func in self._post_processing:
@@ -2706,22 +2599,206 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
 
         return spectra, particle_spectra
 
+    def _process_single_model_lines(
+        self,
+        this_model,
+        emission_model,
+        emitters,
+        line_ids,
+        line_lams,
+        lines,
+        particle_lines,
+        spectra,
+        particle_spectra,
+        nthreads,
+        grid_assignment_method,
+        out_dtype,
+        verbose,
+    ):
+        """Generate and store the lines for a single model.
+
+        This is called by ModelQueue.execute for each model once all of its
+        dependencies are ready. It may run on a worker thread (with other
+        models running concurrently on other threads), so it only writes
+        this model's own entries in the emission dictionaries.
+
+        Args:
+            this_model (EmissionModel):
+                The model to generate the lines for.
+            emission_model (EmissionModel):
+                The (overridden copy of the) root emission model.
+            emitters (dict):
+                The emitters to generate the lines for, keyed by emitter
+                name.
+            line_ids (list):
+                The IDs of the lines to generate.
+            line_lams (unyt_array):
+                The wavelengths of the lines (needed by generators).
+            lines (dict):
+                The integrated lines generated so far, keyed by model label.
+                This model's lines are added to it.
+            particle_lines (dict):
+                The particle lines generated so far, keyed by model label.
+                This model's particle lines are added to it.
+            spectra (dict):
+                The existing integrated spectra on the emitters (used by
+                generators and for scaling).
+            particle_spectra (dict):
+                The existing particle spectra on the emitters.
+            nthreads (int):
+                The number of OpenMP threads to use.
+            grid_assignment_method (str):
+                The grid assignment method used when extracting.
+            out_dtype (np.dtype):
+                Requested floating-point dtype for extracted line arrays.
+            verbose (bool):
+                Are we talking?
+
+        Raises:
+            InconsistentArguments:
+                If the model's emitter is missing or it can't be scaled as
+                requested.
+        """
+        label = this_model.label
+
+        # Active queued models must always have a matching emitter.
+        if this_model.emitter not in emitters:
+            raise exceptions.InconsistentArguments(
+                f"Active EmissionModel '{this_model.label}' requires "
+                f"missing emitter '{this_model.emitter}'."
+            )
+
+        # Get the emitter for this model now that it is ready to execute.
+        emitter = emitters[this_model.emitter]
+
+        # Build the combined mask once for operations that use it.
+        this_mask = None
+        for mask_dict in this_model.masks:
+            this_mask = emitter.get_mask(
+                **mask_dict,
+                mask=this_mask,
+                attr_override_obj=this_model,
+            )
+
+        # Dispatch to the appropriate operation for this model.
+        if this_model._is_extracting:
+            try:
+                self._extract_lines(
+                    line_ids,
+                    this_model,
+                    emitters,
+                    lines,
+                    particle_lines,
+                    verbose=verbose,
+                    nthreads=nthreads,
+                    grid_assignment_method=grid_assignment_method,
+                    out_dtype=out_dtype,
+                )
+            except Exception as e:
+                if sys.version_info >= (3, 11):
+                    e.add_note(f"EmissionModel.label: {label}")
+                    raise
+                else:
+                    raise type(e)(
+                        f"{e} [EmissionModel.label: {label}]"
+                    ).with_traceback(e.__traceback__)
+        elif this_model._is_combining:
+            try:
+                self._combine_lines(
+                    emission_model,
+                    lines,
+                    particle_lines,
+                    this_model,
+                    emitter,
+                    nthreads=nthreads,
+                )
+            except Exception as e:
+                if sys.version_info >= (3, 11):
+                    e.add_note(f"EmissionModel.label: {this_model.label}")
+                    raise
+                else:
+                    raise type(e)(
+                        f"{e} [EmissionModel.label: {this_model.label}]"
+                    ).with_traceback(e.__traceback__)
+        elif this_model._is_transforming:
+            try:
+                this_model._transform_emission(
+                    this_model,
+                    lines,
+                    particle_lines,
+                    emitter,
+                    this_mask,
+                    self.lam,
+                )
+            except Exception as e:
+                if sys.version_info >= (3, 11):
+                    e.add_note(f"EmissionModel.label: {this_model.label}")
+                    raise
+                else:
+                    raise type(e)(
+                        f"{e} [EmissionModel.label: {this_model.label}]"
+                    ).with_traceback(e.__traceback__)
+        elif this_model._is_generating:
+            try:
+                self._generate_lines(
+                    this_model,
+                    emission_model,
+                    lines,
+                    particle_lines,
+                    emitter,
+                    line_lams,
+                    line_ids,
+                    spectra,
+                    particle_spectra,
+                    out_dtype=out_dtype,
+                    nthreads=nthreads,
+                )
+            except Exception as e:
+                if sys.version_info >= (3, 11):
+                    e.add_note(f"EmissionModel.label: {this_model.label}")
+                    raise
+                else:
+                    raise type(e)(
+                        f"{e} [EmissionModel.label: {this_model.label}]"
+                    ).with_traceback(e.__traceback__)
+
+        # Apply any requested scaling after the model has been generated.
+        with timer("EmissionModel._get_lines.scale"):
+            for scaler in this_model.scale_by:
+                if scaler is None:
+                    continue
+                elif hasattr(emitter, scaler):
+                    for line_id in line_ids:
+                        if this_model.per_particle:
+                            particle_lines[label][
+                                line_id
+                            ]._luminosity *= getattr(emitter, scaler)
+                            particle_lines[label][
+                                line_id
+                            ]._continuum *= getattr(emitter, scaler)
+                        lines[label][line_id]._luminosity *= getattr(
+                            emitter, scaler
+                        )
+                        lines[label][line_id]._continuum *= getattr(
+                            emitter, scaler
+                        )
+                else:
+                    raise exceptions.InconsistentArguments(
+                        f"Can't scale lines by {scaler}."
+                    )
+
     @timed("EmissionModel._get_lines")
     def _get_lines(
         self,
         line_ids,
         emitters,
-        dust_curves=None,
-        tau_v=None,
-        fesc=0.0,
-        covering_fraction=None,
-        mask=None,
         verbose=True,
         lines=None,
         particle_lines=None,
         nthreads=1,
         grid_assignment_method="cic",
         out_dtype=None,
+        nr_model_threads=1,
         **kwargs,
     ):
         """Generate stellar lines as described by the emission model.
@@ -2736,58 +2813,6 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             emitters (Stars/BlackHoles):
                 The emitters to generate the lines for in the form of a
                 dictionary, {"stellar": <emitter>, "blackhole": <emitter>}.
-            dust_curves (dict):
-                An override to the emission model dust curves. Either:
-                    - None, indicating the dust_curves defined on the emission
-                      models should be used.
-                    - A single dust curve to apply to all emission models.
-                    - A dictionary of the form:
-                          {<label>: <dust_curve instance>}
-                      to use a specific dust curve instance with particular
-                      properties.
-            tau_v (dict):
-                An override to the dust model optical depth. Either:
-                    - None, indicating the tau_v defined on the emission model
-                        should be used.
-                    - A float to use as the optical depth for all models.
-                    - A dictionary of the form:
-                            {<label>: float(<tau_v>)}
-                        to use a specific optical depth with a particular
-                        model or
-                            {<label>: str(<attribute>)}
-                        to use an attribute of the component as the optical
-                        depth.
-            fesc (dict):
-                An override to the emission model escape fraction. Either:
-                    - None, indicating the fesc defined on the emission model
-                      should be used.
-                    - A float to use as the escape fraction for all models.
-                    - A dictionary of the form:
-                            {<label>: float(<fesc>)}
-                      to use a specific escape fraction with a particular
-                      model or
-                            {<label>: str(<attribute>)}
-                      to use an attribute of the component as the escape
-                      fraction.
-            covering_fraction (dict):
-                An override to the emission model covering fraction. Either:
-                    - None, indicating the covering fraction defined on the
-                      emission model should be used.
-                    - A float to use as the covering fraction for all models.
-                    - A dictionary of the form:
-                            {<label>: float(<covering_fraction>)}
-                      to use a specific covering fraction with a particular
-                      model or
-                            {<label>: str(<attribute>)}
-                      to use an attribute of the component as the covering
-                      fraction.
-            mask (dict):
-                An override to the emission model mask. Either:
-                    - None, indicating the mask defined on the emission model
-                      should be used.
-                    - A dictionary of the form:
-                      {<label>: {"attr": <attr>, "thresh": <thresh>, "op":<op>}
-                      to add a specific mask to a particular model.
             verbose (bool):
                 Are we talking?
             lines (dict):
@@ -2802,9 +2827,15 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 are "cic" (cloud in cell) or "ngp" (nearest grid point).
             out_dtype (np.dtype):
                 Requested floating-point dtype for extracted line arrays.
+            nr_model_threads (int):
+                The number of threads to execute independent models with
+                concurrently. Each model still uses nthreads OpenMP threads.
+                This requires a free-threaded (no-GIL) build of Python; with
+                the GIL enabled a warning is issued and the models are
+                executed serially.
             **kwargs (dict):
-                Any additional keyword arguments to pass to the generator
-                function.
+                No longer supported, passing any other keyword raises an
+                error. Modify the EmissionModel (or the emitter) instead.
 
         Returns:
             dict
@@ -2812,30 +2843,13 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 appropriate lines attribute of the component
                 (lines/particle_lines)
         """
+        # Passing overrides (or parameters for the generators) here is no
+        # longer supported, the model itself should be modified instead
+        check_removed_overrides(**kwargs)
+
         # A variation is a declaration, not a value, so nothing can be
         # generated while one is still waiting to be expanded
         self._check_expanded()
-
-        # We don't want to modify the original emission model with any
-        # modifications made here so we'll make a copy of it (this is a
-        # shallow copy so very cheap and doesn't copy any pointed to objects
-        # only their reference)
-        emission_model = copy.copy(self)
-
-        # Apply any overrides we have
-        self._apply_overrides(
-            emission_model,
-            dust_curves=dust_curves,
-            tau_v=tau_v,
-            fesc=fesc,
-            covering_fraction=covering_fraction,
-            mask=mask,
-            vel_shift=None,
-        )
-
-        # Work with the overridden root instance stored in the model tree so
-        # root-level overrides are reflected in any queue and reuse logic.
-        root_model = emission_model._models[self.label]
 
         # If we haven't got a lines dictionary yet we'll make one
         if lines is None:
@@ -2845,16 +2859,16 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
 
         # We need to make sure the root is being saved, otherwise this is a bit
         # nonsensical.
-        if not root_model.save:
+        if not self.save:
             raise exceptions.InconsistentArguments(
-                f"{root_model.label} is not being saved. There's no point in "
+                f"{self.label} is not being saved. There's no point in "
                 "generating at the root if they are not saved. Maybe you "
                 "want to use a child model you are saving instead?"
             )
 
         # Build the execution queue for the active model tree before doing any
         # existing-emission reuse checks so inactive branches are skipped.
-        queue = ModelQueue(root_model)
+        queue = ModelQueue(self)
 
         # Before we do anything else, check that we have the emitters needed by
         # the active models in the queued execution graph.
@@ -2866,7 +2880,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 )
 
         # Get any existing lines we are reusing
-        lines, particle_lines = root_model._get_existing_emissions(
+        lines, particle_lines = self._get_existing_emissions(
             emitters,
             lines,
             particle_lines,
@@ -2883,163 +2897,53 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             if hasattr(emitter, "particle_spectra"):
                 particle_spectra.update(emitter.particle_spectra)
 
-        # Cache a representative wavelength array before any eager deletion.
-        line_lams = None
-        if len(lines) > 0:
+        # Get the line wavelengths before any model runs. Generators need
+        # them, and with models running in any order (or concurrently) we
+        # can't rely on an extraction having produced them first. We work
+        # them out from the requested lines via the tree's extraction without
+        # extracting anything.
+        line_lams = self._get_line_lams(line_ids)
+
+        # Without an extraction we take them from the existing lines we were
+        # given (before any are deleted once they're no longer needed), which
+        # must therefore hold exactly the requested lines
+        if line_lams is None and len(lines) > 0:
+            requested = [str(alias_to_line_id(lid)) for lid in line_ids]
+            for label, existing in lines.items():
+                # Blends are stored under the ID they were requested with
+                # (e.g. "a,b"), so normalise those too before comparing
+                held = [
+                    str(alias_to_line_id(lid)) for lid in existing.line_ids
+                ]
+                if held != requested:
+                    raise exceptions.InconsistentArguments(
+                        f"Existing lines for '{label}' hold {held}, but "
+                        f"{requested} were requested."
+                    )
             line_lams = lines[list(lines.keys())[0]].lam
 
         # Execute the full model closure by processing each ready model once.
-        while len(queue) > 0:
-            this_model = queue.pop()
-            label = this_model.label
-
-            # Reused or externally supplied emissions still need to unlock the
-            # graph, but they do not need to be regenerated.
-            if label in lines:
-                if line_lams is None:
-                    line_lams = lines[label].lam
-                queue.done(this_model, lines, particle_lines)
-                continue
-
-            # Active queued models must always have a matching emitter.
-            if this_model.emitter not in emitters:
-                raise exceptions.InconsistentArguments(
-                    f"Active EmissionModel '{this_model.label}' requires "
-                    f"missing emitter '{this_model.emitter}'."
-                )
-
-            # Get the emitter for this model now that it is ready to execute.
-            emitter = emitters[this_model.emitter]
-
-            # Build the combined mask once for operations that use it.
-            this_mask = None
-            for mask_dict in this_model.masks:
-                this_mask = emitter.get_mask(
-                    **mask_dict,
-                    mask=this_mask,
-                    attr_override_obj=this_model,
-                )
-
-            # Dispatch to the appropriate operation for this model.
-            if this_model._is_extracting:
-                try:
-                    lines, particle_lines = self._extract_lines(
-                        line_ids,
-                        this_model,
-                        emitters,
-                        lines,
-                        particle_lines,
-                        verbose=verbose,
-                        nthreads=nthreads,
-                        grid_assignment_method=grid_assignment_method,
-                        out_dtype=out_dtype,
-                    )
-                    if line_lams is None and label in lines:
-                        line_lams = lines[label].lam
-                except Exception as e:
-                    if sys.version_info >= (3, 11):
-                        e.add_note(f"EmissionModel.label: {label}")
-                        raise
-                    else:
-                        raise type(e)(
-                            f"{e} [EmissionModel.label: {label}]"
-                        ).with_traceback(e.__traceback__)
-            elif this_model._is_combining:
-                try:
-                    lines, particle_lines = self._combine_lines(
-                        emission_model,
-                        lines,
-                        particle_lines,
-                        this_model,
-                        emitter,
-                        nthreads=nthreads,
-                    )
-                    if line_lams is None and label in lines:
-                        line_lams = lines[label].lam
-                except Exception as e:
-                    if sys.version_info >= (3, 11):
-                        e.add_note(f"EmissionModel.label: {this_model.label}")
-                        raise
-                    else:
-                        raise type(e)(
-                            f"{e} [EmissionModel.label: {this_model.label}]"
-                        ).with_traceback(e.__traceback__)
-            elif this_model._is_transforming:
-                try:
-                    lines, particle_lines = this_model._transform_emission(
-                        this_model,
-                        lines,
-                        particle_lines,
-                        emitter,
-                        this_mask,
-                        self.lam,
-                    )
-                    if line_lams is None and label in lines:
-                        line_lams = lines[label].lam
-                except Exception as e:
-                    if sys.version_info >= (3, 11):
-                        e.add_note(f"EmissionModel.label: {this_model.label}")
-                        raise
-                    else:
-                        raise type(e)(
-                            f"{e} [EmissionModel.label: {this_model.label}]"
-                        ).with_traceback(e.__traceback__)
-            elif this_model._is_generating:
-                try:
-                    lines, particle_lines = self._generate_lines(
-                        this_model,
-                        emission_model,
-                        lines,
-                        particle_lines,
-                        emitter,
-                        line_lams,
-                        line_ids,
-                        spectra,
-                        particle_spectra,
-                        out_dtype=out_dtype,
-                        nthreads=nthreads,
-                    )
-                    if line_lams is None and label in lines:
-                        line_lams = lines[label].lam
-                except Exception as e:
-                    if sys.version_info >= (3, 11):
-                        e.add_note(f"EmissionModel.label: {this_model.label}")
-                        raise
-                    else:
-                        raise type(e)(
-                            f"{e} [EmissionModel.label: {this_model.label}]"
-                        ).with_traceback(e.__traceback__)
-
-            # Apply any requested scaling after the model has been generated.
-            with timer("EmissionModel._get_lines.scale"):
-                for scaler in this_model.scale_by:
-                    if scaler is None:
-                        continue
-                    elif hasattr(emitter, scaler):
-                        for line_id in line_ids:
-                            if this_model.per_particle:
-                                particle_lines[label][
-                                    line_id
-                                ]._luminosity *= getattr(emitter, scaler)
-                                particle_lines[label][
-                                    line_id
-                                ]._continuum *= getattr(emitter, scaler)
-                            lines[label][line_id]._luminosity *= getattr(
-                                emitter, scaler
-                            )
-                            lines[label][line_id]._continuum *= getattr(
-                                emitter, scaler
-                            )
-                    else:
-                        raise exceptions.InconsistentArguments(
-                            f"Can't scale lines by {scaler}."
-                        )
-
-            # Unlock downstream models and delete expired unsaved emissions.
-            queue.done(this_model, lines, particle_lines)
-
-        # Ensure the dependency graph was fully traversed before returning.
-        queue.assert_finished()
+        queue.execute(
+            functools.partial(
+                self._process_single_model_lines,
+                emission_model=self,
+                emitters=emitters,
+                line_ids=line_ids,
+                line_lams=line_lams,
+                lines=lines,
+                particle_lines=particle_lines,
+                spectra=spectra,
+                particle_spectra=particle_spectra,
+                nthreads=nthreads,
+                grid_assignment_method=grid_assignment_method,
+                out_dtype=out_dtype,
+                verbose=verbose,
+            ),
+            lines,
+            particle_lines,
+            nr_model_threads=nr_model_threads,
+            nthreads=nthreads,
+        )
 
         # Apply any post processing functions to the surviving emissions.
         with timer("EmissionModel._get_lines.post_processing"):

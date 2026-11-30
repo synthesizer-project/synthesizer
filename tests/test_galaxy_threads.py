@@ -121,14 +121,50 @@ def test_gil_falls_back_to_serial(monkeypatch, nebular_emission_model):
     assert pipeline.nr_galaxy_threads == 1
 
 
-@pytest.mark.parametrize("nr_galaxy_threads", [2, 4])
+def test_oversubscription_counts_model_threads(
+    no_gil, monkeypatch, nebular_emission_model
+):
+    """Test the galaxy thread warning counts each thread's model threads."""
+    # Pretend we have 8 cores
+    monkeypatch.setattr(
+        free_threading.os, "process_cpu_count", lambda: 8, raising=False
+    )
+
+    # 4 model threads fit on 8 cores alone, but 4 galaxy threads each
+    # running 4 model threads (16 threads) do not
+    with pytest.warns(
+        RuntimeWarning,
+        match="nr_galaxy_threads=4 with nthreads=1 and nr_model_threads=4 "
+        "uses 16 threads",
+    ):
+        Pipeline(
+            nebular_emission_model,
+            verbose=0,
+            nr_galaxy_threads=4,
+            nr_model_threads=4,
+        )
+
+
+@pytest.mark.parametrize(
+    "nr_galaxy_threads, nr_model_threads", [(2, 1), (4, 1), (2, 2)]
+)
 def test_threaded_matches_serial(
-    no_gil, test_grid, nebular_emission_model, nr_galaxy_threads
+    no_gil,
+    test_grid,
+    nebular_emission_model,
+    nr_galaxy_threads,
+    nr_model_threads,
 ):
     """Test threaded outputs, counts and ordering match a serial run."""
-    # Run the same galaxies serially and on threads
+    # Run the same galaxies serially and on threads (including with the
+    # emission models also executed on threads within each galaxy thread)
     serial = _run(test_grid, nebular_emission_model, 1)
-    threaded = _run(test_grid, nebular_emission_model, nr_galaxy_threads)
+    threaded = _run(
+        test_grid,
+        nebular_emission_model,
+        nr_galaxy_threads,
+        nr_model_threads=nr_model_threads,
+    )
 
     # Every output must be identical, including its galaxy ordering
     for attr in (

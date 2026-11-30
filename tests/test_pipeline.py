@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from astropy.cosmology import Planck18 as cosmo
 from synthesizer.extensions.timers import reset_timings, tic, toc
-from unyt import Mpc, Myr, angstrom, kpc, unyt_array
+from unyt import Hz, Mpc, Myr, angstrom, erg, kpc, s, unyt_array
 
 from synthesizer import GRID_DIR, check_atomic_timing, exceptions
 from synthesizer.base_galaxy import BaseGalaxy
@@ -25,10 +25,13 @@ from synthesizer.instruments import (
     IntegratedFieldUnit,
     SpectroscopicInstrument,
 )
+from synthesizer.particle.galaxy import Galaxy as ParticleGalaxy
 from synthesizer.particle.stars import Stars
 from synthesizer.pipeline.pipeline import Pipeline
 from synthesizer.pipeline.pipeline_utils import (
+    accumulate_pipeline_results_from_child,
     cached_split,
+    clear_pipeline_outputs,
     combine_list_of_dicts,
     count_and_check_dict_recursive,
     discover_attr_paths_recursive,
@@ -1010,6 +1013,163 @@ class TestPipelineOperations:
             )
             > 0
         ), "No fluxes were calculated"
+
+    def test_pipeline_spectroscopy_frames(self, base_pipeline):
+        """Test the pipeline's rest and observer frame spectroscopy steps.
+
+        The lnu and fnu operations must each fill their own galaxy
+        dictionary, on the rest and observer frame grids respectively.
+        """
+        # A galaxy holding a spectrum observed at z=1, stored under the
+        # emission model's label so the pipeline accepts it
+        label = base_pipeline.emission_model.label
+        z = 1.0
+        lam = np.linspace(1000.0, 20000.0, 1000) * angstrom
+        sed = Sed(lam, np.ones(lam.size) * erg / s / Hz)
+        sed.get_fnu(cosmo, z)
+        gal = ParticleGalaxy(redshift=z)
+        gal.spectra[label] = sed
+
+        # Request both kinds of spectroscopy with the same instrument
+        inst = SpectroscopicInstrument(
+            "spec",
+            lam=np.linspace(4000.0, 8000.0, 100) * angstrom,
+        )
+        base_pipeline.get_spectroscopy_lnu(inst, labels=label)
+        base_pipeline.get_spectroscopy_fnu(inst, labels=label, cosmo=cosmo)
+
+        # Run the per-galaxy spectroscopy steps
+        base_pipeline._get_spectroscopy_lnu(gal)
+        base_pipeline._get_spectroscopy_fnu(gal)
+
+        # Each operation filled its own dictionary on the right frame's
+        # wavelengths, and was counted
+        np.testing.assert_allclose(
+            gal.spectroscopy_lnu["spec"][label].lam, inst.lam
+        )
+        np.testing.assert_allclose(
+            gal.spectroscopy_fnu["spec"][label].obslam, inst.lam
+        )
+        assert base_pipeline._op_counts["Spectroscopy Lnu"] == 1
+        assert base_pipeline._op_counts["Spectroscopy Fnu"] == 1
+
+    def test_pipeline_writes_spectroscopy(
+        self, pipeline_with_galaxies, tmp_path
+    ):
+        """Test the pipeline writes rest and observer frame spectroscopy.
+
+        Each spectra type should be written for every galaxy on the
+        instrument's wavelength grid, under the instrument's label.
+        """
+        # Request both kinds of spectroscopy and write them out
+        inst = SpectroscopicInstrument(
+            "spec",
+            lam=np.linspace(4000.0, 8000.0, 100) * angstrom,
+        )
+        ngal = len(pipeline_with_galaxies.galaxies)
+        pipeline_with_galaxies.get_spectroscopy_lnu(inst)
+        pipeline_with_galaxies.get_spectroscopy_fnu(inst, cosmo=cosmo)
+        pipeline_with_galaxies.run()
+        output = tmp_path / "spectroscopy.hdf5"
+        pipeline_with_galaxies.write(output)
+
+        # Both frames are written with one spectrum per galaxy per type (this
+        # emission model only produces stellar spectra), each in its own
+        # frame's units
+        with h5py.File(output) as hdf:
+            for name, units in (
+                ("SpectralLuminosityDensities", "erg/(Hz*s)"),
+                ("SpectralFluxDensities", "nJy"),
+            ):
+                group = hdf[f"Galaxies/Stars/Spectroscopy/{name}/spec"]
+                assert len(group) > 0
+                for spec_type in group:
+                    assert group[spec_type].shape == (ngal, inst.lam.size)
+                    assert group[spec_type].attrs["Units"] == units
+
+    def test_pipeline_writes_lsf_spectroscopy(
+        self, pipeline_with_galaxies, tmp_path
+    ):
+        """Test the pipeline writes spectroscopy with an LSF applied.
+
+        It should be written next to the spectroscopy without the LSF, only
+        for instruments that have an LSF.
+        """
+        # Request both kinds of spectroscopy for an instrument with an LSF
+        # and one without
+        lam = np.linspace(4000.0, 8000.0, 100) * angstrom
+        instruments = (
+            SpectroscopicInstrument(
+                "lsf", lam=lam, lsfs=np.tile([0.25, 0.5, 0.25], (100, 1))
+            ),
+            SpectroscopicInstrument("plain", lam=lam),
+        )
+        ngal = len(pipeline_with_galaxies.galaxies)
+        for inst in instruments:
+            pipeline_with_galaxies.get_spectroscopy_lnu(inst)
+            pipeline_with_galaxies.get_spectroscopy_fnu(inst, cosmo=cosmo)
+        pipeline_with_galaxies.run()
+        output = tmp_path / "spectroscopy.hdf5"
+        pipeline_with_galaxies.write(output)
+
+        # Both instruments have spectroscopy without the LSF. Only the one
+        # with an LSF has spectroscopy with it: one spectrum per galaxy per
+        # type, differing from the spectrum without
+        with h5py.File(output) as hdf:
+            for name in (
+                "SpectralLuminosityDensities",
+                "SpectralFluxDensities",
+            ):
+                plain = hdf[f"Galaxies/Stars/Spectroscopy/{name}"]
+                group = hdf[f"Galaxies/Stars/LSFSpectroscopy/{name}"]
+                assert set(plain) == {"lsf", "plain"}
+                assert set(group) == {"lsf"}
+                assert len(group["lsf"]) > 0
+                for spec_type in group["lsf"]:
+                    spec = group["lsf"][spec_type][...]
+                    assert spec.shape == (ngal, lam.size)
+                    assert not np.allclose(spec, plain["lsf"][spec_type])
+
+    def test_pipeline_writes_data_cubes(
+        self,
+        pipeline_with_galaxies_per_particle,
+        tmp_path,
+    ):
+        """Test the pipeline writes rest and observer frame data cubes.
+
+        Each spectra type should be written for every galaxy as a cube on
+        the IFU's wavelength grid, under the IFU's label.
+        """
+        # Request both kinds of data cube and write them out
+        ifu = IntegratedFieldUnit(
+            label="ifu",
+            lam=np.linspace(4000.0, 8000.0, 20) * angstrom,
+            resolution=1 * kpc,
+        )
+        ngal = len(pipeline_with_galaxies_per_particle.galaxies)
+        pipeline_with_galaxies_per_particle.get_data_cubes_lnu(
+            ifu, fov=10 * kpc, cube_type="hist"
+        )
+        pipeline_with_galaxies_per_particle.get_data_cubes_fnu(
+            ifu, fov=10 * kpc, cube_type="hist", cosmo=cosmo
+        )
+        pipeline_with_galaxies_per_particle.run()
+        output = tmp_path / "data_cubes.hdf5"
+        pipeline_with_galaxies_per_particle.write(output)
+
+        # Both frames are written with one cube per galaxy per type (this
+        # emission model only produces stellar spectra)
+        with h5py.File(output) as hdf:
+            for name in (
+                "SpectralLuminosityDensities",
+                "SpectralFluxDensities",
+            ):
+                group = hdf[f"Galaxies/Stars/DataCubes/{name}/ifu"]
+                assert len(group) > 0
+                for spec_type in group:
+                    shape = group[spec_type].shape
+                    assert shape[0] == ngal
+                    assert shape[-1] == ifu.lam.size
 
     def test_run_pipeline_lines(
         self,
@@ -2922,6 +3082,95 @@ class TestGalaxySplitting:
         pipeline.add_galaxies(galaxies)
         return pipeline
 
+    def test_split_matches_unsplit_lsf_spectroscopy(
+        self,
+        random_particle_galaxy,
+        nebular_emission_model,
+    ):
+        """Spectroscopy with an LSF should be chunk-invariant."""
+        split_threshold = max(2, random_particle_galaxy.stars.nparticles // 4)
+        instrument = SpectroscopicInstrument(
+            "lsf",
+            lam=np.linspace(4000.0, 8000.0, 100) * angstrom,
+            lsfs=np.tile([0.25, 0.5, 0.25], (100, 1)),
+        )
+
+        # Run the same galaxy whole and in chunks
+        results = []
+        for max_npart in (None, split_threshold):
+            pipeline = self._make_pipeline(
+                copy.deepcopy(nebular_emission_model),
+                [copy.deepcopy(random_particle_galaxy)],
+                max_npart=max_npart,
+            )
+            pipeline.get_spectroscopy_fnu(instrument, cosmo=cosmo)
+            pipeline.run()
+            results.append(
+                pipeline.io_buffers.spectroscopy_lsf_fnu["Stars"]["lsf"]
+            )
+
+        # The chunks add up to the spectroscopy of the whole galaxy
+        assert len(results[0]) > 0
+        for spec_type, spec in results[0].items():
+            np.testing.assert_allclose(results[1][spec_type], spec, rtol=1e-5)
+
+    def test_processed_data_cubes_accumulate_and_clear(self):
+        """Processed data cubes are summed onto the parent and cleared."""
+
+        def make_galaxy(value):
+            """Return a stand-in galaxy holding cubes on it and its stars.
+
+            Args:
+                value (float):
+                    The value filling every cube.
+
+            Returns:
+                SimpleNamespace:
+                    The stand-in galaxy.
+            """
+            # Hold a raw and processed cube on the galaxy and its stars
+            cubes = {
+                attr: {"IFU": {"total": np.full((2, 2, 3), value)}}
+                for attr in (
+                    "data_cubes_lnu",
+                    "data_cubes_fnu",
+                    "processed_data_cubes_lnu",
+                    "processed_data_cubes_fnu",
+                )
+            }
+            return SimpleNamespace(
+                stars=SimpleNamespace(**copy.deepcopy(cubes)),
+                gas=None,
+                black_holes=None,
+                **cubes,
+            )
+
+        # Accumulate two child chunks onto an empty parent
+        parent = SimpleNamespace(
+            stars=SimpleNamespace(), gas=None, black_holes=None
+        )
+        accumulate_pipeline_results_from_child(
+            parent, make_galaxy(1.0), make_galaxy(2.0)
+        )
+
+        # The parent and its stars should hold the sum of the chunks
+        for obj in (parent, parent.stars):
+            for attr in (
+                "data_cubes_lnu",
+                "data_cubes_fnu",
+                "processed_data_cubes_lnu",
+                "processed_data_cubes_fnu",
+            ):
+                np.testing.assert_array_equal(
+                    getattr(obj, attr)["IFU"]["total"], 3.0
+                )
+
+        # Clearing the outputs should leave nothing behind for a later run
+        clear_pipeline_outputs(parent)
+        for obj in (parent, parent.stars):
+            assert obj.processed_data_cubes_lnu == {}
+            assert obj.processed_data_cubes_fnu == {}
+
     def test_split_matches_unsplit_integrated_outputs(
         self,
         random_particle_galaxy,
@@ -3568,26 +3817,6 @@ def test_reused_galaxy_sfzh_and_sfh_follow_new_axes(
     assert second._get_sfh(galaxy).shape == ages.shape
 
 
-def test_mass_grids_are_converted_to_msun(nebular_emission_model):
-    """Grids carrying mass units are converted, not just relabelled."""
-    from unyt import Msun
-
-    pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
-
-    # A grid in units of 1e6 Msun is converted
-    grid = pipeline._mass_grid_in_msun(
-        unyt_array([1.0, 2.0], 1e6 * Msun), "sfh"
-    )
-    assert str(grid.units) == "Msun"
-    np.testing.assert_allclose(grid.value, [1e6, 2e6])
-
-    # Plain arrays are already in Msun
-    np.testing.assert_allclose(
-        pipeline._mass_grid_in_msun(np.array([1.0, 2.0]), "sfh").value,
-        [1.0, 2.0],
-    )
-
-
 def test_parametric_sfzh_and_sfh_out_dtype(
     nebular_emission_model, single_star_parametric, test_grid, tmp_path
 ):
@@ -4217,6 +4446,37 @@ def test_black_hole_fnu_spectra_written_beneath_spectra():
     assert not any("Photometry" in path for path in paths)
 
 
+def test_spectroscopy_unpacked_from_matching_frame():
+    """Each spectroscopy output is taken from its own frame's store."""
+    from types import SimpleNamespace
+
+    from synthesizer.pipeline.pipeline_io import PipelineIOBuffers
+
+    # A galaxy holding different spectroscopy in each frame
+    galaxy = SimpleNamespace(
+        stars=None,
+        black_holes=None,
+        spectroscopy_lnu={
+            "spec": {"total": SimpleNamespace(lnu=np.array([1.0]))}
+        },
+        spectroscopy_fnu={
+            "spec": {"total": SimpleNamespace(fnu=np.array([2.0]))}
+        },
+    )
+
+    # Unpack both outputs
+    buffers = PipelineIOBuffers()
+    buffers.unpack(galaxy, {"spectroscopy_lnu", "spectroscopy_fnu"})
+
+    # Each output holds its own frame's spectrum
+    np.testing.assert_array_equal(
+        buffers.spectroscopy_lnu["Galaxy"]["spec"]["total"], [[1.0]]
+    )
+    np.testing.assert_array_equal(
+        buffers.spectroscopy_fnu["Galaxy"]["spec"]["total"], [[2.0]]
+    )
+
+
 def test_late_product_backfills_flushed_rows(tmp_path):
     """A product first written after a flush includes earlier galaxy rows."""
     from synthesizer.pipeline.pipeline_io import PipelineIO
@@ -4233,6 +4493,52 @@ def test_late_product_backfills_flushed_rows(tmp_path):
     io.write_data(np.array([[3.0]]), "Galaxies/Product")
     with h5py.File(io.filepath) as hdf:
         np.testing.assert_array_equal(hdf["Galaxies/Product"], [[0], [0], [3]])
+
+
+def test_retried_batch_overwrites_appended_rows(tmp_path):
+    """Retrying a batch that failed partway doesn't duplicate its rows."""
+    from synthesizer.pipeline.pipeline_io import PipelineIO
+
+    # Set up a serial writer which has already flushed two galaxies
+    io = PipelineIO.__new__(PipelineIO)
+    io.filepath = str(tmp_path / "retried.hdf5")
+    io.is_parallel = io.is_collective = False
+    io.verbose, io._start_time = 0, time.perf_counter()
+    io.rows_written = 0
+    io.write_data(np.array([[1.0], [2.0]]), "Galaxies/Product")
+    io.rows_written = 2
+
+    # Write the next batch twice, as if the batch failed on a later dataset
+    # (so the rows written were never counted) and was then retried
+    for _ in range(2):
+        io.write_data(np.array([[3.0]]), "Galaxies/Product")
+    with h5py.File(io.filepath) as hdf:
+        np.testing.assert_array_equal(hdf["Galaxies/Product"], [[1], [2], [3]])
+
+
+def test_sfh_with_units_is_converted_in_place(nebular_emission_model):
+    """An SFH carrying other units is converted in place, not relabelled."""
+    from unyt import Msun, kg
+
+    from synthesizer.units import Units
+
+    # A stand-in parametric galaxy whose stars hold an SFH in kg
+    log10ages = np.linspace(6.0, 10.0, 3)
+    stars = SimpleNamespace(
+        log10ages=log10ages, sfh=(np.ones(3) * Msun).to(kg)
+    )
+    galaxy = SimpleNamespace(stars=stars)
+
+    # Get the SFH on the ages the stars already hold it on
+    pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
+    pipeline.get_sfh(log10ages)
+    sfh = pipeline._get_sfh(galaxy)
+
+    # It should be in the internal mass units, as should the stars' own SFH
+    # since the conversion is done in place rather than on a copy
+    assert sfh.units == stars.sfh.units == Units().mass
+    np.testing.assert_allclose(sfh.to_value(Msun), 1.0)
+    np.testing.assert_allclose(stars.sfh.to_value(Msun), 1.0)
 
 
 def test_flushed_strings_can_grow(tmp_path):
@@ -4278,6 +4584,12 @@ def test_buffer_outputs_cover_every_container():
         if not f.name.startswith("_") and f.name not in bookkeeping
     }
     assert set(PipelineIOBuffers.OUTPUT_NAMES) == containers
+
+    # Every per-galaxy output should say where it's unpacked from (other
+    # than the observed line wavelengths, which unpack handles itself)
+    assert set(PipelineIOBuffers.GALAXY_SOURCES) == (
+        set(PipelineIOBuffers.GALAXY_OUTPUTS) - {"line_obs_lams"}
+    )
 
     # The property should return the current containers, even once
     # they've been replaced

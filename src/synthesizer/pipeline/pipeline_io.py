@@ -6,8 +6,9 @@ handling the MPI communications for parallel I/O operations.
 
 Example usage:
 
-    # Write data to an HDF5 file
-    writer = PipelineIO("output.hdf5")
+    # Hold the outputs in buffers and write them to an HDF5 file
+    buffers = PipelineIOBuffers()
+    writer = PipelineIO(buffers, "output.hdf5")
     writer.write_data(data, key)
 
 
@@ -33,6 +34,7 @@ from synthesizer.pipeline.pipeline_utils import (
     get_dataset_properties,
     get_dict_structure,
     get_row_template,
+    iter_products,
     iter_row_lists,
     make_empty_row,
     rows_to_arrays,
@@ -75,11 +77,6 @@ def _hdf5_replaced_on_success(path):
         if os.path.exists(temp_path):
             os.remove(temp_path)
         raise
-
-
-def _per_component():
-    """Return an empty container for each component's outputs."""
-    return {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
 
 
 @dataclass(eq=False, repr=False)
@@ -214,6 +211,63 @@ class PipelineIOBuffers:
             "_write_spectroscopy_fnu",
             "Spectroscopy/SpectralFluxDensities",
         ),
+        "spectroscopy_lsf_lnu": (
+            "_write_spectroscopy_lnu",
+            "LSFSpectroscopy/SpectralLuminosityDensities",
+        ),
+        "spectroscopy_lsf_fnu": (
+            "_write_spectroscopy_fnu",
+            "LSFSpectroscopy/SpectralFluxDensities",
+        ),
+    }
+
+    # Where each per-galaxy output comes from (see unpack): the attribute
+    # holding its products, how many levels of keys (e.g. instrument,
+    # emission model label, filter) lead to each product, and the
+    # product's attribute holding the value we store (None to store the
+    # product itself). Outputs held per component are taken from each
+    # component (the galaxy, its stars and its black holes), the others
+    # from the galaxy itself. The observed line wavelengths are the only
+    # per-galaxy output not described here (see unpack).
+    GALAXY_SOURCES: ClassVar[dict] = {
+        "sfzhs": ("sfzh", 0, None),
+        "sfhs": ("sfh", 0, None),
+        "lnu_spectra": ("spectra", 1, "lnu"),
+        "fnu_spectra": ("spectra", 1, "fnu"),
+        "luminosities": ("photo_lnu", 2, None),
+        "fluxes": ("photo_fnu", 2, None),
+        "line_lums": ("lines", 1, "luminosity"),
+        "line_cont_lums": ("lines", 1, "continuum"),
+        "line_fluxes": ("lines", 1, "flux"),
+        "line_cont_fluxes": ("lines", 1, "continuum_flux"),
+        "images_lum": ("images_lnu", 3, "img"),
+        "images_lum_psf": ("images_psf_lnu", 3, "img"),
+        "images_lum_noise": ("images_noise_lnu", 3, "img"),
+        "images_flux": ("images_fnu", 3, "img"),
+        "images_flux_psf": ("images_psf_fnu", 3, "img"),
+        "images_flux_noise": ("images_noise_fnu", 3, "img"),
+        "line_maps_lum": ("line_maps_lnu", 3, "img"),
+        "line_maps_lum_psf": ("line_maps_psf_lnu", 3, "img"),
+        "line_maps_lum_noise": ("line_maps_noise_lnu", 3, "img"),
+        "line_maps_flux": ("line_maps_fnu", 3, "img"),
+        "line_maps_flux_psf": ("line_maps_psf_fnu", 3, "img"),
+        "line_maps_flux_noise": ("line_maps_noise_fnu", 3, "img"),
+        "lnu_data_cubes": ("data_cubes_lnu", 2, "data_cube"),
+        "fnu_data_cubes": ("data_cubes_fnu", 2, "data_cube"),
+        "processed_lnu_data_cubes": (
+            "processed_data_cubes_lnu",
+            2,
+            "data_cube",
+        ),
+        "processed_fnu_data_cubes": (
+            "processed_data_cubes_fnu",
+            2,
+            "data_cube",
+        ),
+        "spectroscopy_lnu": ("spectroscopy_lnu", 2, "lnu"),
+        "spectroscopy_fnu": ("spectroscopy_fnu", 2, "fnu"),
+        "spectroscopy_lsf_lnu": ("spectroscopy_lsf_lnu", 2, "lnu"),
+        "spectroscopy_lsf_fnu": ("spectroscopy_lsf_fnu", 2, "fnu"),
     }
 
     # The group each component's outputs are written beneath
@@ -275,49 +329,131 @@ class PipelineIOBuffers:
     # The outputs themselves
     sfzhs: list = field(init=False, default_factory=list)
     sfhs: list = field(init=False, default_factory=list)
-    lnu_spectra: dict = field(init=False, default_factory=_per_component)
-    fnu_spectra: dict = field(init=False, default_factory=_per_component)
-    luminosities: dict = field(init=False, default_factory=_per_component)
-    fluxes: dict = field(init=False, default_factory=_per_component)
-    line_lums: dict = field(init=False, default_factory=_per_component)
-    line_cont_lums: dict = field(init=False, default_factory=_per_component)
-    line_fluxes: dict = field(init=False, default_factory=_per_component)
-    line_cont_fluxes: dict = field(init=False, default_factory=_per_component)
-    line_obs_lams: list = field(init=False, default_factory=list)
-    images_lum: dict = field(init=False, default_factory=_per_component)
-    images_lum_psf: dict = field(init=False, default_factory=_per_component)
-    images_lum_noise: dict = field(init=False, default_factory=_per_component)
-    images_flux: dict = field(init=False, default_factory=_per_component)
-    images_flux_psf: dict = field(init=False, default_factory=_per_component)
-    images_flux_noise: dict = field(init=False, default_factory=_per_component)
-    line_maps_lum: dict = field(init=False, default_factory=_per_component)
-    line_maps_lum_psf: dict = field(init=False, default_factory=_per_component)
-    line_maps_lum_noise: dict = field(
-        init=False, default_factory=_per_component
+    lnu_spectra: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
     )
-    line_maps_flux: dict = field(init=False, default_factory=_per_component)
+    fnu_spectra: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    luminosities: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    fluxes: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    line_lums: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    line_cont_lums: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    line_fluxes: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    line_cont_fluxes: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    line_obs_lams: list = field(init=False, default_factory=list)
+    images_lum: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    images_lum_psf: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    images_lum_noise: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    images_flux: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    images_flux_psf: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    images_flux_noise: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    line_maps_lum: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    line_maps_lum_psf: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    line_maps_lum_noise: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    line_maps_flux: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
     line_maps_flux_psf: dict = field(
-        init=False, default_factory=_per_component
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
     )
     line_maps_flux_noise: dict = field(
-        init=False, default_factory=_per_component
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
     )
-    lnu_data_cubes: dict = field(init=False, default_factory=_per_component)
-    fnu_data_cubes: dict = field(init=False, default_factory=_per_component)
+    lnu_data_cubes: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    fnu_data_cubes: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
     processed_lnu_data_cubes: dict = field(
-        init=False, default_factory=_per_component
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
     )
     processed_fnu_data_cubes: dict = field(
-        init=False, default_factory=_per_component
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
     )
-    spectroscopy_lnu: dict = field(init=False, default_factory=_per_component)
-    spectroscopy_fnu: dict = field(init=False, default_factory=_per_component)
+    spectroscopy_lnu: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    spectroscopy_fnu: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    spectroscopy_lsf_lnu: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    spectroscopy_lsf_fnu: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
     analysis_results: dict = field(init=False, default_factory=dict)
 
     # The outputs that aren't per galaxy. These are accumulated over the
     # whole run (flushing leaves them alone) and written once at the end.
-    cosmic_lnus: dict = field(init=False, default_factory=_per_component)
-    cosmic_fnus: dict = field(init=False, default_factory=_per_component)
+    cosmic_lnus: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    cosmic_fnus: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
     line_lams: unyt_array = field(init=False, default=None)
     line_ids: list = field(init=False, default=None)
 
@@ -328,8 +464,14 @@ class PipelineIOBuffers:
 
     # The number of galaxies contributing to each cosmic SED, so they can
     # be averaged once every rank's contributions have been summed
-    cosmic_lnu_counts: dict = field(init=False, default_factory=_per_component)
-    cosmic_fnu_counts: dict = field(init=False, default_factory=_per_component)
+    cosmic_lnu_counts: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
+    cosmic_fnu_counts: dict = field(
+        init=False,
+        default_factory=lambda: {"Galaxy": {}, "Stars": {}, "BlackHole": {}},
+    )
 
     # What we hold since the last flush
     ngalaxies: int = field(init=False, default=0)
@@ -419,6 +561,71 @@ class PipelineIOBuffers:
         if self.flush_memory is not None:
             self.nbytes += get_buffered_nbytes(new_rows)
 
+    @timed("PipelineIOBuffers.unpack")
+    def unpack(self, galaxy, requested):
+        """Append a processed galaxy's outputs to the buffers.
+
+        Args:
+            galaxy (Galaxy):
+                The galaxy to take the outputs from.
+            requested (set):
+                The names of the per-galaxy outputs the Pipeline was asked
+                to write. Only these are held, everything else on the galaxy
+                is freed along with it.
+        """
+        # The components each output can be held on
+        components = {
+            "Galaxy": galaxy,
+            "Stars": galaxy.stars,
+            "BlackHole": galaxy.black_holes,
+        }
+
+        # Append the value of every product of each requested output
+        for name, (attr, depth, value_attr) in self.GALAXY_SOURCES.items():
+            if name not in requested:
+                continue
+
+            # Outputs held as a single list (rather than per component) come
+            # from the galaxy itself
+            if not isinstance(getattr(self, name), dict):
+                self.append_output(getattr(galaxy, attr), name)
+                continue
+
+            # Otherwise take them from each component, skipping missing
+            # components and stores (e.g. the processed data cubes only
+            # exist if the instrument had post-processing to apply)
+            for component, obj in components.items():
+                if obj is None:
+                    continue
+                store = getattr(obj, attr, {})
+                for keys, product in iter_products(store, depth):
+                    value = (
+                        product
+                        if value_attr is None
+                        else getattr(product, value_attr)
+                    )
+                    self.append_output(value, name, component, *keys)
+
+        # The observed line wavelengths depend on the galaxy's redshift so
+        # we store them for every galaxy, taking them from the first line
+        # collection we can find (on the galaxy, stars or black holes)
+        if "line_obs_lams" in requested:
+            for obj in components.values():
+                if obj is not None and len(obj.lines) > 0:
+                    self.append_output(
+                        next(iter(obj.lines.values())).obslam,
+                        "line_obs_lams",
+                    )
+                    break
+
+        # Append the results of any extra analysis functions
+        for key, res in getattr(galaxy, "_extra_analysis_results", {}).items():
+            self.append_analysis_output(key, res)
+
+        # Make sure every output has a row for this galaxy so later rows
+        # keep their galaxy index (and count the galaxy and its memory)
+        self.end_galaxy()
+
     def append_output(self, value, name, *keys):
         """Append the current galaxy's row to a per-galaxy output.
 
@@ -494,6 +701,7 @@ class PipelineIOBuffers:
         """
         self._hold(self.analysis_results[key], [result])
 
+    @timed("PipelineIOBuffers.end_galaxy")
     def end_galaxy(self):
         """Pad the outputs a galaxy didn't produce and count the galaxy.
 
@@ -536,6 +744,7 @@ class PipelineIOBuffers:
             return False
         return self.nbytes >= self.flush_nbytes
 
+    @timed("PipelineIOBuffers.to_arrays")
     def to_arrays(self):
         """Convert each list of rows held into a single array.
 
@@ -545,6 +754,7 @@ class PipelineIOBuffers:
         for name in self.GALAXY_OUTPUTS:
             setattr(self, name, rows_to_arrays(getattr(self, name)))
 
+    @timed("PipelineIOBuffers.combine_analysis_results")
     def combine_analysis_results(self):
         """Combine the lists of extra analysis results into unyt arrays.
 
@@ -608,6 +818,7 @@ class PipelineIOBuffers:
                     f"Expected {expected}, got {structure}."
                 )
 
+    @timed("PipelineIOBuffers.clear")
     def clear(self):
         """Empty the buffers once their rows have been written.
 
@@ -719,7 +930,8 @@ class PipelineIO:
         self.is_root = self.rank == 0
         self.is_collective = self.is_parallel and self.PARALLEL and parallel_io
 
-        # TODO: fix collective I/O
+        # TODO: fix collective I/O (it also can't append, so it will need
+        # to be rejected or reworked when flushing outputs while running)
         if self.is_collective:
             self.is_collective = False
             warn(
@@ -1129,8 +1341,11 @@ class PipelineIO:
                 f"{data.shape}, dtype {data.dtype}, units {units}."
             )
 
-        # Extend the galaxy axis and fill it
-        nexisting = dset.shape[0]
+        # Extend the galaxy axis and fill it. We write after the rows of
+        # the batches already written in full (rather than at the end of the
+        # dataset) so retrying a batch that failed partway overwrites the
+        # rows it already appended instead of duplicating them
+        nexisting = self.rows_written
         dset.resize(nexisting + data.shape[0], axis=0)
         dset[nexisting:, ...] = data
         return True
@@ -1255,8 +1470,10 @@ class PipelineIO:
             # the structure we are writing. Per-galaxy data can be flushed at
             # different times on different ranks, so don't try to
             # synchronise here. The file combiners handle missing datasets
-            # when all ranks have finished writing.
-            if self.is_parallel and not per_galaxy:
+            # when all ranks have finished writing. Collective I/O is the
+            # exception: every rank writes the same datasets in the same
+            # file, so they must all agree on the structure.
+            if self.is_parallel and (not per_galaxy or self.is_collective):
                 data = unify_dict_structure_across_ranks(data, self.comm)
 
             # Early exit if data is empty. Zero-row per-galaxy arrays are
@@ -1295,6 +1512,7 @@ class PipelineIO:
         except Exception as e:
             raise OSError(f"Failed to write {key} - {e}") from e
 
+    @timed("PipelineIO.write_galaxy_outputs")
     def write_galaxy_outputs(self, requested):
         """Write the per-galaxy outputs held in the buffers to file.
 
@@ -1330,6 +1548,7 @@ class PipelineIO:
         # later flush can be padded to line up with the galaxies
         self.rows_written += buffers.ngalaxies
 
+    @timed("PipelineIO.write_global_outputs")
     def write_global_outputs(self, requested):
         """Write the outputs held in the buffers that aren't per galaxy.
 

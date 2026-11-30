@@ -52,7 +52,10 @@ def clear_pipeline_outputs(gal):
             ("lines", {}),
             ("photo_lnu", {}),
             ("photo_fnu", {}),
-            ("spectroscopy", {}),
+            ("spectroscopy_lnu", {}),
+            ("spectroscopy_fnu", {}),
+            ("spectroscopy_lsf_lnu", {}),
+            ("spectroscopy_lsf_fnu", {}),
             ("images_lnu", {}),
             ("images_fnu", {}),
             ("images_psf_lnu", {}),
@@ -69,9 +72,14 @@ def clear_pipeline_outputs(gal):
             ("particle_lines", {}),
             ("particle_photo_lnu", {}),
             ("particle_photo_fnu", {}),
-            ("particle_spectroscopy", {}),
+            ("particle_spectroscopy_lnu", {}),
+            ("particle_spectroscopy_fnu", {}),
+            ("particle_spectroscopy_lsf_lnu", {}),
+            ("particle_spectroscopy_lsf_fnu", {}),
             ("data_cubes_lnu", {}),
             ("data_cubes_fnu", {}),
+            ("processed_data_cubes_lnu", {}),
+            ("processed_data_cubes_fnu", {}),
             ("model_param_cache", {}),
             ("_grid_weights", {"cic": {}, "ngp": {}}),
             ("sfh", None),
@@ -141,7 +149,10 @@ def accumulate_pipeline_results_from_child(parent, *children):
             "lines",
             "photo_lnu",
             "photo_fnu",
-            "spectroscopy",
+            "spectroscopy_lnu",
+            "spectroscopy_fnu",
+            "spectroscopy_lsf_lnu",
+            "spectroscopy_lsf_fnu",
             "images_lnu",
             "images_fnu",
             "images_psf_lnu",
@@ -156,6 +167,10 @@ def accumulate_pipeline_results_from_child(parent, *children):
             "line_maps_noise_fnu",
             "data_cubes_lnu",
             "data_cubes_fnu",
+            "processed_data_cubes_lnu",
+            "processed_data_cubes_fnu",
+            "sfh",
+            "sfzh",
         ):
             if hasattr(child, attr):
                 setattr(
@@ -182,7 +197,10 @@ def accumulate_pipeline_results_from_child(parent, *children):
                 "lines",
                 "photo_lnu",
                 "photo_fnu",
-                "spectroscopy",
+                "spectroscopy_lnu",
+                "spectroscopy_fnu",
+                "spectroscopy_lsf_lnu",
+                "spectroscopy_lsf_fnu",
                 "images_lnu",
                 "images_fnu",
                 "images_psf_lnu",
@@ -195,6 +213,10 @@ def accumulate_pipeline_results_from_child(parent, *children):
                 "line_maps_psf_fnu",
                 "line_maps_noise_lnu",
                 "line_maps_noise_fnu",
+                "data_cubes_lnu",
+                "data_cubes_fnu",
+                "processed_data_cubes_lnu",
+                "processed_data_cubes_fnu",
                 "sfh",
                 "sfzh",
             ):
@@ -866,6 +888,30 @@ def iter_row_lists(data, path=()):
             yield from iter_row_lists(value, (*path, key))
     elif isinstance(data, list):
         yield path, data
+
+
+def iter_products(store, depth):
+    """Yield every product in a nested store of products.
+
+    Args:
+        store (dict-like): The store, e.g. a component's images keyed by
+            instrument, then emission model label, then filter. Any
+            container with an items method can be a level of the store.
+        depth (int): The number of levels of keys leading to each product.
+
+    Yields:
+        tuple:
+            The keys leading to the product and the product itself.
+    """
+    # We've reached a product
+    if depth == 0:
+        yield (), store
+        return
+
+    # Otherwise descend a level, carrying the keys along
+    for key, value in store.items():
+        for keys, product in iter_products(value, depth - 1):
+            yield (key, *keys), product
 
 
 def rows_to_arrays(data):
