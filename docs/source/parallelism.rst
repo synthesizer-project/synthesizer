@@ -160,19 +160,16 @@ This hybrid approach allows you to scale to thousands of cores on HPC systems wh
 Processing Galaxies on Threads (Free-Threaded Python)
 -----------------------------------------------------
 
-On a free-threaded (no-GIL) build of Python, such as ``python3.14t``, the ``Pipeline`` can also process several galaxies concurrently on threads within a single process.
-This is most useful when the work per galaxy is dominated by Python rather than the C++ extensions, for example parametric galaxies, where OpenMP threading within a galaxy has little to parallelise.
+On a free-threaded (no-GIL) build of Python the ``Pipeline`` can also process several galaxies concurrently on threads within a single process.
+This is most useful when the work per galaxy is dominated by Python rather than the C++ extensions (e.g. when the individual particle count is low and OpenMP threading within a galaxy has little to parallelise).
 
 .. code-block:: python
 
     pipeline = Pipeline(emission_model=model, nthreads=1, nr_galaxy_threads=8)
 
 Each galaxy thread also uses ``nthreads`` OpenMP threads, so a warning is issued if ``nr_galaxy_threads * nthreads`` exceeds the available cores.
-If ``nr_model_threads`` is also set, each galaxy thread runs its own pool of model threads, giving ``nr_galaxy_threads * nr_model_threads * nthreads`` threads in total (the warning accounts for this).
-Galaxy threads combine with MPI, with each rank processing its own galaxies on its own threads.
 
-The outputs are identical to processing the galaxies serially: galaxies are processed concurrently but their results are collected in order.
-At most two galaxies per thread are held in memory at once.
+If ``nr_model_threads`` is also set, each galaxy thread runs its own pool of model threads, giving ``nr_galaxy_threads * nr_model_threads * nthreads`` threads in total.
 
 A few things to be aware of:
 
