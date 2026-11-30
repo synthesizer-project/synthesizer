@@ -147,6 +147,19 @@ class Component(ABC):
         # A container for caching parameters calculated by emission models
         self.model_param_cache = {}
 
+    @property
+    def _emitter_key(self):
+        key = {
+            "Stars": "stellar",
+            "Gas": "gas",
+            "BlackHoles": "blackhole",
+        }.get(self.component_type)
+        if key is None:
+            raise exceptions.UnimplementedFunctionality(
+                f"No emitter key for component type '{self.component_type}'."
+            )
+        return key
+
     @abstractmethod
     def get_mask(
         self,
@@ -464,9 +477,7 @@ class Component(ABC):
 
         # Get the spectra
         spectra, particle_spectra = emission_model._get_spectra(
-            emitters={"stellar": self}
-            if self.component_type == "Stars"
-            else {"blackhole": self},
+            emitters={self._emitter_key: self},
             verbose=verbose,
             nthreads=nthreads,
             grid_assignment_method=grid_assignment_method,
@@ -549,9 +560,7 @@ class Component(ABC):
         # Get the lines
         lines, particle_lines = emission_model._get_lines(
             line_ids=line_ids,
-            emitters={"stellar": self}
-            if self.component_type == "Stars"
-            else {"blackhole": self},
+            emitters={self._emitter_key: self},
             verbose=verbose,
             out_dtype=out_dtype,
             **kwargs,
