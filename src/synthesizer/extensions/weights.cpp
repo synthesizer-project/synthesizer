@@ -922,7 +922,9 @@ static void weight_loop_bic_per_population_omp(
     const std::array<BicAxisTable, MAX_GRID_NDIM> &tables,
     GridProps *grid_props, Populations *pops, OutT *out, int nthreads) {
 
-#pragma omp parallel num_threads(nthreads)
+  /* There is no work for more threads than populations (each would only
+   * allocate a buffer). */
+#pragma omp parallel num_threads(std::min(nthreads, pops->npop))
   {
     /* Each thread needs its own accumulation buffer. */
     std::vector<double> accum(grid_props->size);
