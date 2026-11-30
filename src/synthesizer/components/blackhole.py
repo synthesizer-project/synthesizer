@@ -1,8 +1,9 @@
-"""A module for holding blackhole emission models.
+"""General functionality for particle and parametric black holes.
 
 The class defined here should never be instantiated directly, there are only
 ever instantiated by the parametric/particle child classes.
 BlackholesComponent is a child class of Component.
+
 """
 
 import numpy as np
