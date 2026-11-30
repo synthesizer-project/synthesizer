@@ -29,6 +29,7 @@ from synthesizer import exceptions
 from synthesizer.components.stellar import StarsComponent
 from synthesizer.emission_models.utils import (
     get_fixed_param_name,
+    get_linear_axis_value,
     get_param,
 )
 from synthesizer.grid import Grid
@@ -495,7 +496,7 @@ class Stars(StarsComponent):
         # the masses to get the total initial mass.
         if self.surviving_mass is not None:
             current_surviving_mass = np.sum(
-                self._bins_to_grid(grid, edges, masses) * grid.stellar_fraction
+                self._get_surviving_sfzh(grid, edges, masses)
             )
             self.sfzh_normalisation = (
                 self._surviving_mass / current_surviving_mass
@@ -981,14 +982,7 @@ class Stars(StarsComponent):
                 axis_edges, weights = [dist, dist], np.ones(1)
 
             # Strip (and remember) any units
-            axis_units = None
-            if isinstance(axis_edges, unyt_array):
-                axis_units = axis_edges.units
-                axis_edges = axis_edges.ndview
-            elif isinstance(axis_edges[0], unyt_quantity):
-                axis_units = axis_edges[0].units
-                axis_edges = [e.to(axis_units).value for e in axis_edges]
-            axis_edges = np.asarray(axis_edges, dtype=np.float64)
+            axis_edges, axis_units = cls._strip_edge_units(axis_edges)
             if np.any(np.diff(axis_edges) < 0):
                 raise exceptions.InconsistentArguments(
                     f"The {axis} bin edges must be increasing."
@@ -1008,6 +1002,9 @@ class Stars(StarsComponent):
                         values = convert_in_place(
                             values, axis_units or "dimensionless"
                         ).ndview
+
+                    # A function may return a single value for every age
+                    values = np.broadcast_to(values, ages.shape)
                     per_sample = cls._deposit_on_points(values, axis_edges)
                     axis_edges = np.repeat(axis_edges, 2)
                 else:
@@ -1017,6 +1014,16 @@ class Stars(StarsComponent):
                 age_weights = cls._average_over_samples(
                     per_sample, sample_weights
                 )
+
+                # An age bin with mass but no weight inside the edges would
+                # lose its mass, as for a distribution without age dependence
+                lost = ~np.any(age_weights > 0, axis=1)
+                formed = np.sum(masses, axis=(0, *range(2, masses.ndim))) > 0
+                if np.any(lost & formed):
+                    raise exceptions.InconsistentArguments(
+                        f"The {axis} distribution puts no weight inside its "
+                        "edges at some ages, so their mass would be lost."
+                    )
                 shape = (1, age_weights.shape[0]) + (1,) * (masses.ndim - 2)
                 edges[axis] = axis_edges
                 units[axis] = axis_units
@@ -1046,6 +1053,40 @@ class Stars(StarsComponent):
             masses = masses[..., None] * (weights / np.sum(weights))
 
         return edges, masses, units
+
+    @staticmethod
+    def _strip_edge_units(axis_edges):
+        """Get bin edges as doubles along with their units.
+
+        Args:
+            axis_edges (unyt_array/list/np.ndarray):
+                The bin edges, a unyt_array, a list of unyt_quantity or
+                unitless values.
+
+        Returns:
+            tuple:
+                The edges (without units) and their units (None if they are
+                unitless or dimensionless).
+        """
+        # Get the units of an array, or of the quantities in a list
+        # (converting the rest to the first's units without copying them)
+        axis_units = None
+        if isinstance(axis_edges, unyt_array):
+            axis_units = axis_edges.units
+            axis_edges = axis_edges.ndview
+        elif isinstance(axis_edges[0], unyt_quantity):
+            axis_units = axis_edges[0].units
+            axis_edges = [
+                float(e.ndview) * get_attr_unit_conversion(e.units, axis_units)
+                for e in axis_edges
+            ]
+
+        # Dimensionless edges are treated as unitless, so they can be masked
+        # and combined with unitless values
+        if axis_units is not None and axis_units.is_dimensionless:
+            axis_units = None
+
+        return np.asarray(axis_edges, dtype=np.float64), axis_units
 
     @staticmethod
     def _marginalise(edges, masses, keep):
@@ -1252,7 +1293,7 @@ class Stars(StarsComponent):
             edges, masses, ("ages", "metallicities")
         )
         if mask is not None:
-            mask = np.ascontiguousarray(mask[:2])
+            mask = np.ascontiguousarray(mask[..., :2, :])
 
         # Spread the bins onto the axis points (ages are always log10)
         return compute_parametric_weights(
@@ -1299,19 +1340,12 @@ class Stars(StarsComponent):
                 If there is no value for the axis.
         """
         # Get the name of the axis without any log10 prefix
-        log = axis_name.startswith("log10")
-        axis = axis_name[5:] if log else axis_name
+        axis = axis_name[5:] if axis_name.startswith("log10") else axis_name
 
-        # A model can fix a log10 axis by its linear name, which is looked
-        # up directly so a log10 attribute on this object can't shadow it
-        fixed = getattr(model, "fixed_parameters", {})
-        if log and axis in fixed and axis_name not in fixed:
-            axis_name, log = axis, False
-
-        # Look the value up on the model then this object
+        # Look the linear value up on the model then this object
         try:
-            value = get_param(
-                axis_name, model, None, self, preserve_units=True
+            return get_linear_axis_value(
+                axis_name, grid._axes_units[axis], model, self
             )
         except exceptions.MissingAttribute:
             raise exceptions.MissingAttribute(
@@ -1319,19 +1353,6 @@ class Stars(StarsComponent):
                 "Give it extra_axes, or set a value on the emission model "
                 "or the Stars."
             ) from None
-
-        # Get the linear value in the grid's units (a log10 value has no
-        # units to convert)
-        if isinstance(value, (unyt_array, unyt_quantity)):
-            value = (
-                value.ndview
-                if log
-                else convert_in_place(value, grid._axes_units[axis]).ndview
-            )
-        value = np.atleast_1d(np.asarray(value, dtype=np.float64))
-        if log:
-            value = 10**value
-        return value
 
     def get_fraction_outside_grid(self, grid, model=None):
         """Get the fraction of the mass outside a grid's axes.
@@ -2132,11 +2153,7 @@ class Stars(StarsComponent):
         edges = {"ages": age_edges, "metallicities": metallicity_edges}
         units = {"ages": yr, "metallicities": None}
         for axis, axis_edges in (extra_edges or {}).items():
-            units[axis] = None
-            if isinstance(axis_edges, unyt_array):
-                units[axis] = axis_edges.units
-                axis_edges = axis_edges.ndview
-            edges[axis] = np.asarray(axis_edges, dtype=np.float64)
+            edges[axis], units[axis] = cls._strip_edge_units(axis_edges)
 
         # Get a view of the masses with a leading population axis (a single
         # population has none yet), flipped along the ages if the age edges
@@ -2960,10 +2977,37 @@ class Stars(StarsComponent):
         Returns:
             np.ndarray: The surviving SFZH grid in Msun.
         """
-        return (
-            self._bins_to_grid(grid, self._bin_edges, self._bin_masses)
-            * grid.stellar_fraction
+        return self._get_surviving_sfzh(
+            grid, self._bin_edges, self._bin_masses
         )
+
+    def _get_surviving_sfzh(self, grid, edges, masses):
+        """Get the surviving mass of a set of bins on a grid's age and Z.
+
+        The grid's stellar fraction is defined on its age and metallicity
+        axes only, so the mass on any further grid axes (e.g. the
+        ionisation parameter) is summed over.
+
+        Args:
+            grid (Grid):
+                The grid to map onto, which must have a stellar fraction.
+            edges (dict):
+                The bin edges keyed by axis name.
+            masses (np.ndarray):
+                The bin masses.
+
+        Returns:
+            np.ndarray:
+                The surviving mass (Msun) at each (age, metallicity) point of
+                the grid.
+        """
+        # Sum the mass on the grid over any axes beyond age and metallicity
+        weights = self._bins_to_grid(grid, edges, masses)
+        if weights.ndim > 2:
+            weights = np.sum(weights, axis=tuple(range(2, weights.ndim)))
+
+        # Weight it by the fraction of each population still surviving
+        return weights * grid.stellar_fraction
 
     def calculate_surviving_sfh(self, grid: Grid):
         """Calculate the surviving SFH of the stellar population.
@@ -3066,7 +3110,6 @@ class Stars(StarsComponent):
                 The surviving mass formed prior to this age.
         """
         edges, masses = self._get_bins_at_earlier_time(age)
-        weights = self._bins_to_grid(grid, edges, masses)
-        return (np.sum(weights * grid.stellar_fraction) * Msun).in_base(
-            "galactic"
-        )
+        return (
+            np.sum(self._get_surviving_sfzh(grid, edges, masses)) * Msun
+        ).in_base("galactic")

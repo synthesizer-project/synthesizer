@@ -2943,6 +2943,7 @@ def u_grid(tmp_path, test_grid):
         hf["spectra/incident"].attrs["Units"] = "erg/(Hz*s)"
         hf["spectra/wavelength"] = test_grid.lam.value[::50][:nlam]
         hf["spectra/wavelength"].attrs["Units"] = "Å"
+        hf["star_fraction"] = test_grid.stellar_fraction
     return Grid("u_grid.hdf5", grid_dir=str(tmp_path), ignore_lines=True)
 
 
@@ -3338,3 +3339,211 @@ class TestAgeDependence:
             0.5
         )
         assert stars.get_fraction_outside_grid(test_grid) == 1.0
+
+
+class TestGridAxesEdgeCases:
+    """Tests for parametric populations on grids with extra axes."""
+
+    @staticmethod
+    def _stars(grid, **kwargs):
+        """Make a constant SFH population on a grid's age and Z axes.
+
+        Args:
+            grid (Grid):
+                The grid whose axes to use.
+            **kwargs (dict):
+                Any other arguments for the Stars.
+
+        Returns:
+            Stars:
+                The population.
+        """
+        return Stars(
+            grid.log10ages,
+            grid.metallicities,
+            sf_hist=SFH.Constant(max_age=1e9 * yr),
+            metal_dist=0.01,
+            initial_mass=1e9 * Msun,
+            **kwargs,
+        )
+
+    def test_surviving_mass_with_extra_axes(self, test_grid, u_grid):
+        """Surviving masses on a grid with extra axes sum over them.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        # The same stars on grids with and without the extra axis (which
+        # share their stellar fraction)
+        stars = self._stars(u_grid, ionisation_parameter=1e-3)
+        np.testing.assert_allclose(
+            stars.calculate_surviving_mass(u_grid),
+            stars.calculate_surviving_mass(test_grid),
+        )
+        assert stars.calculate_surviving_sfzh(u_grid).shape == (
+            u_grid.log10ages.size,
+            u_grid.metallicities.size,
+        )
+
+        # Normalising by a surviving mass works too
+        surviving = Stars(
+            u_grid.log10ages,
+            u_grid.metallicities,
+            sf_hist=SFH.Constant(max_age=1e9 * yr),
+            metal_dist=0.01,
+            surviving_mass=1e9 * Msun,
+            grid=u_grid,
+            ionisation_parameter=1e-3,
+        )
+        np.testing.assert_allclose(
+            surviving.calculate_surviving_mass(u_grid), 1e9 * Msun
+        )
+
+    def test_changed_value_is_used(self, u_grid):
+        """Changing a value on the Stars changes the emission.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        # Extract once, then change the ionisation parameter
+        stars = self._stars(u_grid, ionisation_parameter=1e-4)
+        stars.get_spectra(IncidentEmission(u_grid))
+        stars.ionisation_parameter = 1e-2
+        changed = stars.get_spectra(IncidentEmission(u_grid)).lnu
+
+        # It must match a fresh Stars with the new value
+        fresh = self._stars(u_grid, ionisation_parameter=1e-2)
+        np.testing.assert_allclose(
+            changed, fresh.get_spectra(IncidentEmission(u_grid)).lnu
+        )
+
+    def test_particle_fraction_with_model_log10_value(self, u_grid):
+        """A log10 value fixed on the model is used for the fraction.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        # Half the particles have a U beyond the grid
+        particles = ParticleStars(
+            initial_masses=np.ones(2) * Msun,
+            ages=np.full(2, 1e7) * yr,
+            metallicities=np.full(2, 0.01),
+            ionisation_parameter=np.array([1e-3, 1.0]),
+        )
+        assert particles.get_fraction_outside_grid(u_grid) == 0.5
+
+        # Fixing U on the model (by either name) puts them all inside
+        for model in (
+            IncidentEmission(u_grid, ionisation_parameter=1e-3),
+            IncidentEmission(u_grid, log10ionisation_parameter=-3.0),
+        ):
+            assert particles.get_fraction_outside_grid(u_grid, model) == 0.0
+
+    def test_galaxy_without_fitting_component_raises(self, u_grid):
+        """A galaxy with no component fitting the grid says why.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        # Stars with no ionisation parameter can't be placed on the grid
+        galaxy = Galaxy(stars=self._stars(u_grid))
+        with pytest.raises(exceptions.MissingAttribute):
+            galaxy.get_fraction_outside_grid(u_grid)
+
+    def test_age_dependent_distribution_outside_edges_raises(self, test_grid):
+        """An age dependent distribution leaving its edges must raise.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Young stars get a U far beyond the edges
+        dist = ZDist.Normal(
+            mean=lambda age: 5e-3 if float(age.value) > 1e8 else 1.0,
+            sigma=1e-3,
+        )
+        with pytest.raises(exceptions.InconsistentArguments):
+            self._stars(
+                test_grid,
+                extra_axes={
+                    "ionisation_parameter": (
+                        np.array([1e-4, 1e-3, 1e-2]),
+                        dist,
+                    )
+                },
+            )
+
+    def test_scalar_function_of_age(self, test_grid):
+        """A function of age returning one value keeps all the mass.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Every age gets the same U
+        stars = self._stars(
+            test_grid,
+            extra_axes={
+                "ionisation_parameter": (
+                    np.array([1e-4, 1e-3, 1e-2]),
+                    lambda age: 1e-3,
+                )
+            },
+        )
+        np.testing.assert_allclose(stars.bin_masses.sum(), 1e9)
+
+    def test_extra_edges_as_quantities_keep_units(self, test_grid):
+        """Extra edges given as a list of quantities keep their units.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = Stars.from_binned(
+            [1e6, 1e7],
+            [0.001, 0.01],
+            np.ones((1, 1, 1)),
+            extra_edges={"hydrogen_density": [1e7 / m**3, 1e8 / m**3]},
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
+        )
+        assert stars._bin_units["hydrogen_density"] == m**-3
+
+    def test_dimensionless_edges_are_unitless(self, test_grid):
+        """Dimensionless extra edges act like unitless ones.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # The same extra axis with and without dimensionless units
+        kwargs = {
+            "log10ages": test_grid.log10ages,
+            "metallicities": test_grid.metallicities,
+        }
+        dimensionless_edges = Stars.from_binned(
+            [1e6, 1e7],
+            [0.001, 0.01],
+            np.ones((1, 1, 1)),
+            extra_edges={
+                "ionisation_parameter": np.array([1e-4, 1e-3]) * dimensionless
+            },
+            **kwargs,
+        )
+        unitless_edges = Stars.from_binned(
+            [1e6, 1e7],
+            [0.001, 0.01],
+            np.ones((1, 1, 1)),
+            extra_edges={"ionisation_parameter": np.array([1e-4, 1e-3])},
+            **kwargs,
+        )
+
+        # A plain threshold masks them and they can be combined
+        dimensionless_edges.get_mask("ionisation_parameter", 5e-4, ">")
+        assert (dimensionless_edges + unitless_edges).npop == 2

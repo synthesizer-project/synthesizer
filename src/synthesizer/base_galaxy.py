@@ -1208,8 +1208,16 @@ class BaseGalaxy:
             dict:
                 The fraction of each component outside the grid's axes,
                 keyed by the component's attribute name (e.g. "stars").
+
+        Raises:
+            MissingAttribute:
+                If no component has values along every axis of the grid
+                (the error says what the last component was missing).
         """
+        # Get the fraction of each component with values along every axis,
+        # remembering why any others were skipped
         fractions = {}
+        error = None
         for name in ("stars", "gas", "black_holes"):
             component = getattr(self, name, None)
             if component is None:
@@ -1218,8 +1226,12 @@ class BaseGalaxy:
                 fractions[name] = component.get_fraction_outside_grid(
                     grid, model
                 )
-            except exceptions.MissingAttribute:
-                continue
+            except exceptions.MissingAttribute as err:
+                error = err
+
+        # If no component fits the grid, say why rather than return nothing
+        if not fractions and error is not None:
+            raise error
         return fractions
 
     def get_spectra(

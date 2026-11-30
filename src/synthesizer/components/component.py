@@ -36,7 +36,7 @@ from synthesizer.imaging.postprocess import (
     _postprocess_existing_line_maps,
 )
 from synthesizer.synth_warnings import deprecated
-from synthesizer.units import convert_in_place, unit_is_compatible
+from synthesizer.units import unit_is_compatible
 from synthesizer.utils.ascii_table import TableFormatter
 
 
@@ -415,21 +415,22 @@ class Component(ABC):
                 The fraction of the component outside the grid's axes.
         """
         # Imported here to avoid a circular import
-        from synthesizer.emission_models.utils import get_param
+        from synthesizer.emission_models.utils import (
+            get_linear_axis_value,
+            get_param,
+        )
 
-        # Is each element inside the grid along every axis?
+        # Is each element inside the grid along every axis? (comparing the
+        # linear values with the linear axis limits)
         inside = np.ones(1, dtype=bool)
         for axis_name in grid._extract_axes:
-            log = axis_name.startswith("log10")
-            axis = axis_name[5:] if log else axis_name
-            value = get_param(axis, model, None, self, preserve_units=True)
-            if isinstance(value, (unyt_array, unyt_quantity)):
-                value = convert_in_place(value, grid._axes_units[axis]).ndview
-            value = np.atleast_1d(np.asarray(value, dtype=np.float64))
-            if log:
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    value = np.log10(value)
-            values = grid._extract_axes_values[axis_name]
+            axis = (
+                axis_name[5:] if axis_name.startswith("log10") else axis_name
+            )
+            value = get_linear_axis_value(
+                axis_name, grid._axes_units[axis], model, self
+            )
+            values = grid._axes_values[axis]
             inside = inside & (value >= values.min()) & (value <= values.max())
 
         # Weight each element by the grid's weight variable

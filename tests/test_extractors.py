@@ -954,3 +954,31 @@ def test_parametric_mask_on_fixed_axis_raises(test_grid):
     # Extracting must refuse rather than drop the selected mass
     with pytest.raises(UnimplementedFunctionality):
         stars.get_spectra(model)
+
+
+def test_grid_check_counts_partial_bins(test_grid):
+    """Test the grid check only counts the part of a bin outside the grid.
+
+    Args:
+        test_grid (Grid):
+            The test grid fixture.
+    """
+    import warnings
+
+    # A bin from 0 to 100 Myr, 1% of which is younger than the grid
+    stars = ParametricStars.from_binned(
+        np.array([0.0, 100.0]) * Myr,
+        [0.01, 0.01],
+        np.array([[1e9]]) * Msun,
+        log10ages=test_grid.log10ages,
+        metallicities=test_grid.metallicities,
+    )
+
+    # The check must warn about 1% rather than the whole bin
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        IntegratedParametricExtractor(test_grid, "incident").generate_lnu(
+            stars, IncidentEmission(test_grid), None, None, "cic", 1, True
+        )
+    messages = [str(w.message) for w in caught if "outside" in str(w.message)]
+    assert len(messages) == 1 and "1.00%" in messages[0]

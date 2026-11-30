@@ -22,6 +22,7 @@ from unyt import Hz, Unit, c, erg, s, unyt_array, unyt_quantity
 from synthesizer import exceptions
 from synthesizer.emission_models.utils import (
     get_fixed_param_name,
+    get_linear_axis_value,
     get_param,
 )
 from synthesizer.emissions import LineCollection, Sed
@@ -1497,6 +1498,31 @@ class ParametricExtractorBase(Extractor):
     Extractor must inherit from this class.
     """
 
+    def _can_cache_bin_weights(self, emitter, model, mask):
+        """Check whether the emitter's stored grid weights can be used.
+
+        On top of the checks for any emitter (see _can_cache_grid_weights),
+        the weights depend on the value along any grid axis the emitter
+        isn't binned along. That value can be changed on the emitter at any
+        time, so weights depending on one are never stored.
+
+        Args:
+            emitter (Stars):
+                The parametric emitter object.
+            model (EmissionModel):
+                The emission model object.
+            mask (np.ndarray of float):
+                The mask applied to the emitter, or None.
+
+        Returns:
+            bool:
+                True if the stored grid weights can be reused and stored.
+        """
+        return self._can_cache_grid_weights(model, mask) and all(
+            axis.replace("log10", "") in emitter.bin_axes
+            for axis in self._emitter_attributes
+        )
+
     @timed("ParametricExtractorBase.get_emitter_attrs")
     def get_emitter_attrs(self, emitter, model, do_grid_check, mask=None):
         """Get the attributes from the emitter.
@@ -1602,32 +1628,10 @@ class ParametricExtractorBase(Extractor):
                         f"{bin_axis} when the model fixes {axis}."
                     )
 
-            # Otherwise, get the attribute from the model or emitter (a
-            # model can fix a log10 axis by a linear name, which is looked
-            # up directly and logged below once it is in the grid's units)
-            fixed_name = get_fixed_param_name(axis, model)
-            linear_fixed = (
-                log and fixed_name is not None and "log10" not in fixed_name
-            )
-            value = get_param(
-                fixed_name if linear_fixed else axis,
-                model,
-                None,
-                emitter,
-                preserve_units=True,
-            )
-
-            # Convert the units if necessary
-            if isinstance(value, (unyt_array, unyt_quantity)):
-                if (log and not linear_fixed) or units == "dimensionless":
-                    value = value.ndview
-                elif value.units == Unit(units):
-                    value = value.ndview
-                else:
-                    value = convert_in_place(value, units).ndview
-
-            # A linear value for a log10 axis is logged like any other
-            if linear_fixed:
+            # Otherwise, get the linear value in the grid's units from the
+            # model or emitter, logging it for a log10 axis
+            value = get_linear_axis_value(axis, units, model, emitter)
+            if log:
                 value = np.log10(value)
 
             # An axis the emitter isn't binned along can have a value per
@@ -1697,9 +1701,7 @@ class ParametricExtractorBase(Extractor):
 
         # Check if the mass is outside the grid axes if necessary
         if do_grid_check:
-            self.check_emitter_attrs(
-                emitter, extracted, weight, bin_axes, unit_scales
-            )
+            self.check_emitter_attrs(emitter, model)
 
         return tuple(extracted), weight, tuple(bin_axes), tuple(unit_scales)
 
@@ -1834,55 +1836,21 @@ class ParametricExtractorBase(Extractor):
         return weight[include], ranges, include
 
     @timed("ParametricExtractorBase.check_emitter_attrs")
-    def check_emitter_attrs(
-        self,
-        emitter,
-        extracted_attrs,
-        weight,
-        bin_axes,
-        unit_scales,
-    ):
-        """Compute the fraction of the emitter's mass outside the grid axes.
+    def check_emitter_attrs(self, emitter, model):
+        """Warn if any of the emitter's mass lies outside the grid axes.
 
         This is by default not run but can be invoked via the do_grid_check
         argument in the generate_lnu and generate_line methods.
 
         Args:
             emitter (Stars):
-                The emitter from which the attributes were extracted.
-            extracted_attrs (tuple):
-                The extracted bin edges along each grid axis.
-            weight (np.ndarray):
-                The extracted weight variable (the bin masses).
-            bin_axes (tuple):
-                The bin axis matching each grid axis.
-            unit_scales (tuple):
-                The factor converting each grid axis' edges into its units.
+                The emitter being extracted.
+            model (EmissionModel):
+                The emission model, for any values it fixes.
         """
-        # Loop over the extracted edges and flag the bins reaching outside
-        # the grid axes, we'll do this by updating a mask over the bins
-        outside = np.zeros(weight.shape[1:], dtype=bool)
-        for edges, axis, iaxis, scale, log in zip(
-            extracted_attrs,
-            self._grid_axes,
-            bin_axes,
-            unit_scales,
-            self._log_emitter_attr,
-        ):
-            # Get the grid axis' range in the edges' (linear) units
-            lo, hi = axis.min(), axis.max()
-            if log:
-                lo, hi = 10**lo, 10**hi
-            lo, hi = lo / scale, hi / scale
-
-            # Flag the bins along this axis reaching outside the range
-            shape = [1] * outside.ndim
-            shape[iaxis] = edges.size - 1
-            outside |= ((edges[:-1] < lo) | (edges[1:] > hi)).reshape(shape)
-
-        # Compute the fraction of the mass outside the grid axes
-        total = np.sum(weight)
-        frac_outside = np.sum(weight[:, outside]) / total if total > 0 else 0
+        # Get the fraction of the mass outside the grid axes (counting only
+        # the part of a bin that reaches outside)
+        frac_outside = emitter.get_fraction_outside_grid(self._grid, model)
 
         # Warn the user if the fraction is greater than 0.0
         if frac_outside > 0.0:
@@ -1965,7 +1933,7 @@ class IntegratedParametricExtractor(ParametricExtractorBase):
             nthreads = os.cpu_count()
 
         # Get the grid_weights if they exist and can be reused
-        if self._can_cache_grid_weights(model, mask):
+        if self._can_cache_bin_weights(emitter, model, mask):
             grid_weights = emitter._grid_weights.get("bic", {}).get(
                 self._grid.grid_name, None
             )
@@ -1991,7 +1959,7 @@ class IntegratedParametricExtractor(ParametricExtractorBase):
 
         # If the grid weights can be reused then lets store them in case
         # we can make use of them later
-        if self._can_cache_grid_weights(model, mask):
+        if self._can_cache_bin_weights(emitter, model, mask):
             emitter._grid_weights.setdefault("bic", {})[
                 self._grid.grid_name
             ] = grid_weights
@@ -2060,7 +2028,7 @@ class IntegratedParametricExtractor(ParametricExtractorBase):
             nthreads = os.cpu_count()
 
         # Get the grid_weights if they exist and can be reused
-        if self._can_cache_grid_weights(model, mask):
+        if self._can_cache_bin_weights(emitter, model, mask):
             grid_weights = emitter._grid_weights.get("bic", {}).get(
                 self._grid.grid_name, None
             )
@@ -2102,7 +2070,7 @@ class IntegratedParametricExtractor(ParametricExtractorBase):
 
         # If the grid weights can be reused then lets store them in case
         # we can make use of them later
-        if self._can_cache_grid_weights(model, mask):
+        if self._can_cache_bin_weights(emitter, model, mask):
             emitter._grid_weights.setdefault("bic", {})[
                 self._grid.grid_name
             ] = grid_weights
@@ -2178,7 +2146,7 @@ class PopulationExtractor(IntegratedParametricExtractor):
         )
 
         # Get the grid weights if they exist and can be reused
-        can_cache = self._can_cache_grid_weights(model, mask)
+        can_cache = self._can_cache_bin_weights(emitter, model, mask)
         if can_cache:
             pop_weights = emitter._grid_weights.get("bic_populations", {}).get(
                 self._grid.grid_name, None
