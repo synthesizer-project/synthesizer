@@ -1635,7 +1635,8 @@ class TestPopulations:
                 ),
             )
         ]
-        stars = Stars.from_populations(populations, names=["disk", "bulge"])
+        disk, bulge = populations
+        stars = Stars.from_populations(disk=disk, bulge=bulge)
         np.testing.assert_allclose(stars.tau_v, [0.8, 0.2])
         bulge = stars["bulge"]
         assert bulge.npop == 1
@@ -1660,8 +1661,8 @@ class TestPopulationDescription:
                 The combined populations.
         """
         return Stars.from_populations(
-            [
-                Stars(
+            **{
+                name: Stars(
                     test_grid.log10ages,
                     test_grid.metallicities,
                     sf_hist=SFH.Constant(max_age=max_age),
@@ -1670,12 +1671,11 @@ class TestPopulationDescription:
                     temperature=temperature,
                     tau_v=0.3,
                 )
-                for max_age, temperature in (
-                    (50 * Myr, 30 * K),
-                    (1 * Gyr, 50 * K),
+                for name, max_age, temperature in (
+                    ("young", 50 * Myr, 30 * K),
+                    ("old", 1 * Gyr, 50 * K),
                 )
-            ],
-            names=["young", "old"],
+            }
         )
 
     def test_integrated_generator_needs_per_population(
@@ -2365,3 +2365,119 @@ def test_masked_population_lines_match_integrated(test_grid):
     np.testing.assert_allclose(
         pop_lines.continuum.sum(axis=0), int_lines.continuum
     )
+
+
+class TestPopulationInterface:
+    """Tests for naming, indexing and iterating over populations."""
+
+    @staticmethod
+    def _stars(test_grid, max_age):
+        """Make a single population.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            max_age (unyt_quantity):
+                The age of the oldest stars.
+
+        Returns:
+            Stars:
+                The population.
+        """
+        return Stars(
+            test_grid.log10ages,
+            test_grid.metallicities,
+            sf_hist=SFH.Constant(max_age=max_age),
+            metal_dist=0.01,
+            initial_mass=1e9 * Msun,
+        )
+
+    def test_named_populations(self, test_grid):
+        """Keyword populations are named, positional ones keep their names.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Name two populations by keyword
+        stars = Stars.from_populations(
+            disk=self._stars(test_grid, 50 * Myr),
+            bulge=self._stars(test_grid, 1 * Gyr),
+        )
+        assert stars.population_names == ["disk", "bulge"]
+
+        # A positional Stars keeps its names alongside new named ones, and a
+        # single list works as well as positional arguments
+        more = Stars.from_populations(
+            stars, halo=self._stars(test_grid, 5 * Myr)
+        )
+        assert more.population_names == ["disk", "bulge", "halo"]
+        listed = Stars.from_populations([stars, more["halo"]])
+        assert listed.population_names == ["disk", "bulge", "halo"]
+
+        # A named Stars must hold a single population
+        with pytest.raises(exceptions.InconsistentArguments):
+            Stars.from_populations(both=stars)
+
+    def test_lost_names_warn(self, test_grid):
+        """Combining named and unnamed populations warns the names are lost.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Combine a named Stars with an unnamed one
+        named = Stars.from_populations(disk=self._stars(test_grid, 50 * Myr))
+        with pytest.warns(RuntimeWarning, match="unique name"):
+            combined = named + self._stars(test_grid, 1 * Gyr)
+        assert combined.population_names is None
+
+    def test_population_keeps_its_emission(self, test_grid):
+        """A population taken out keeps its row of the emission.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Get the per population spectra and lines of two populations
+        stars = Stars.from_populations(
+            disk=self._stars(test_grid, 50 * Myr),
+            bulge=self._stars(test_grid, 1 * Gyr),
+        )
+        model = IncidentEmission(test_grid, per_population=True)
+        stars.get_spectra(model)
+        stars.get_lines(test_grid.available_lines[:3], model)
+
+        # The bulge's own emission is its row, in its own buffers
+        bulge = stars["bulge"]
+        np.testing.assert_allclose(
+            bulge.spectra["incident"].lnu,
+            stars.population_spectra["incident"].lnu[1],
+        )
+        np.testing.assert_allclose(
+            bulge.lines["incident"].luminosity,
+            stars.population_lines["incident"].luminosity[1],
+        )
+        assert not np.shares_memory(
+            bulge.spectra["incident"].lnu,
+            stars.population_spectra["incident"].lnu,
+        )
+        assert not np.shares_memory(
+            bulge.lines["incident"].luminosity,
+            stars.population_lines["incident"].luminosity,
+        )
+
+    def test_iteration(self, test_grid):
+        """Iterating gives each population in turn.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Iterate over two named populations
+        stars = Stars.from_populations(
+            disk=self._stars(test_grid, 50 * Myr),
+            bulge=self._stars(test_grid, 1 * Gyr),
+        )
+        names = [pop.population_names[0] for pop in stars]
+        assert names == ["disk", "bulge"]

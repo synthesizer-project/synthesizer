@@ -1556,7 +1556,7 @@ class Stars(StarsComponent):
         return stars
 
     @classmethod
-    def from_populations(cls, populations, names=None):
+    def from_populations(cls, *populations, **named_populations):
         """Combine Stars into a single Stars holding all their populations.
 
         Every population is kept separately (along the leading population
@@ -1572,20 +1572,52 @@ class Stars(StarsComponent):
         Populations must share a morphology to keep it, otherwise the
         combined Stars has none.
 
+        Populations passed by keyword are named by it, e.g.
+        Stars.from_populations(disk=disk, bulge=bulge) gives stars["disk"]
+        and stars["bulge"]. Populations passed positionally (or as a single
+        list) keep their own names, if they have any. The combined Stars only
+        has names if every population has a unique one.
+
         This will only work for Stars objects with the same axes.
 
         Args:
-            populations (list of parametric.Stars):
-                The Stars to combine.
-            names (list of str):
-                A name for each population, used to look populations up
-                (e.g. stars["bulge"]). Defaults to the populations' own names
-                if they all have them.
+            *populations (parametric.Stars):
+                The Stars to combine, or a single list of them.
+            **named_populations (parametric.Stars):
+                The Stars to combine keyed by the name of their population.
 
         Returns:
             Stars:
                 A Stars holding every population.
+
+        Raises:
+            InconsistentArguments:
+                If there are no populations, or a named Stars holds more than
+                one population.
         """
+        # Accept a single list in place of several positional arguments
+        if len(populations) == 1 and isinstance(populations[0], (list, tuple)):
+            populations = populations[0]
+
+        # Get a name (or None) for each population, a positional Stars keeps
+        # its own names while a keyword names a single population
+        names = []
+        for stars in populations:
+            names.extend(stars.population_names or [None] * stars.npop)
+        for name, stars in named_populations.items():
+            if stars.npop != 1:
+                raise exceptions.InconsistentArguments(
+                    f"{name} holds {stars.npop} populations, only a single "
+                    "population can be named."
+                )
+            names.append(name)
+
+        # Combine the positional and named populations
+        populations = [*populations, *named_populations.values()]
+        if len(populations) == 0:
+            raise exceptions.InconsistentArguments(
+                "No populations were given to combine."
+            )
         first = populations[0]
         for other in populations[1:]:
             if not (
@@ -1667,19 +1699,19 @@ class Stars(StarsComponent):
         # Combine the morphologies
         params["morphology"] = cls._combine_morphologies(populations)
 
-        # Name the populations
-        if names is None and all(
-            stars.population_names is not None for stars in populations
-        ):
-            names = [
-                n for stars in populations for n in stars.population_names
-            ]
-        masses = np.concatenate(all_masses, axis=0)
-        if names is not None and len(names) != masses.shape[0]:
-            raise exceptions.InconsistentArguments(
-                f"Got {len(names)} names for {masses.shape[0]} populations."
-            )
-        return first._from_bins(edges, masses, names=names, **params)
+        # Keep the names only if every population has a unique one (they are
+        # how populations are looked up), warning if any are lost
+        if None in names or len(set(names)) != len(names):
+            if any(name is not None for name in names):
+                warn(
+                    "Not every population has a unique name, the combined "
+                    "Stars won't have population names."
+                )
+            names = None
+
+        return first._from_bins(
+            edges, np.concatenate(all_masses, axis=0), names=names, **params
+        )
 
     @staticmethod
     def _combine_morphologies(populations):
@@ -1712,7 +1744,9 @@ class Stars(StarsComponent):
 
         Returns:
             Stars:
-                The population, with its bins, parameters and morphology.
+                The population, with its bins, parameters and morphology, and
+                its row of any per population spectra and lines as its own
+                spectra and lines.
         """
         if isinstance(key, str):
             if self.population_names is None or (
@@ -1743,7 +1777,7 @@ class Stars(StarsComponent):
                     value = np.asarray(value)
                 params[name] = value[index]
 
-        return self._from_bins(
+        population = self._from_bins(
             {axis: edges.copy() for axis, edges in self._bin_edges.items()},
             self.bin_masses[index : index + 1].copy(),
             names=None
@@ -1751,6 +1785,33 @@ class Stars(StarsComponent):
             else [self.population_names[index]],
             **params,
         )
+
+        # Imported here to avoid a circular import at module load
+        from synthesizer.emissions import LineCollection, Sed
+
+        # Give the population its row of the per population emission (copied
+        # so scaling one never touches the other)
+        for label, sed in self.population_spectra.items():
+            population.spectra[label] = Sed(sed.lam, sed.lnu[index].copy())
+        for label, lines in self.population_lines.items():
+            population.lines[label] = LineCollection(
+                line_ids=lines.line_ids,
+                lam=lines.lam,
+                lum=lines.luminosity[index].copy(),
+                cont=lines.continuum[index].copy(),
+            )
+
+        return population
+
+    def __iter__(self):
+        """Iterate over the populations, each as its own Stars.
+
+        Yields:
+            Stars:
+                Each population in turn (see __getitem__).
+        """
+        for index in range(self.npop):
+            yield self[index]
 
     def __add__(self, other_stars):
         """Add two Stars instances together.
@@ -1763,7 +1824,7 @@ class Stars(StarsComponent):
             other_stars (parametric.Stars):
                 The other instance of Stars to add to this one.
         """
-        return Stars.from_populations([self, other_stars])
+        return Stars.from_populations(self, other_stars)
 
     def __radd__(self, other_stars):
         """Add two Stars instances together (reflected addition).
