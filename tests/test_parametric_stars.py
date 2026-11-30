@@ -3465,7 +3465,7 @@ class TestGridAxesEdgeCases:
         """
         # Young stars get a U far beyond the edges
         dist = ZDist.Normal(
-            mean=lambda age: 5e-3 if float(age.value) > 1e8 else 1.0,
+            mean=lambda age: np.where(age > 1e8 * yr, 5e-3, 1.0),
             sigma=1e-3,
         )
         with pytest.raises(exceptions.InconsistentArguments):
@@ -3547,3 +3547,184 @@ class TestGridAxesEdgeCases:
         # A plain threshold masks them and they can be combined
         dimensionless_edges.get_mask("ionisation_parameter", 5e-4, ">")
         assert (dimensionless_edges + unitless_edges).npop == 2
+
+
+class TestExtraAxesInterface:
+    """Tests for the forms extra axes can be given in."""
+
+    @staticmethod
+    def _stars(grid, extra_axes):
+        """Return a constant SFH population with extra axes.
+
+        Args:
+            grid (Grid):
+                The grid whose axes the population is defined on.
+            extra_axes (dict):
+                The extra axes to give the population.
+
+        Returns:
+            Stars:
+                The population.
+        """
+        return Stars(
+            grid.log10ages,
+            grid.metallicities,
+            sf_hist=SFH.Constant(max_age=1e8 * yr),
+            metal_dist=0.01,
+            initial_mass=1e9 * Msun,
+            extra_axes=extra_axes,
+        )
+
+    def test_dict_matches_repeated_edges(self, test_grid):
+        """A {value: weight} dict matches zero width bins at the values.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # The dict is unordered, the tuple has the explicit zero width bins
+        from_dict = self._stars(
+            test_grid, {"ionisation_parameter": {1e-1: 1.0, 1e-3: 3.0}}
+        )
+        from_tuple = self._stars(
+            test_grid,
+            {"ionisation_parameter": ([1e-3, 1e-3, 1e-1, 1e-1], [3, 0, 1])},
+        )
+        np.testing.assert_array_equal(
+            from_dict._bin_edges["ionisation_parameter"],
+            from_tuple._bin_edges["ionisation_parameter"],
+        )
+        np.testing.assert_allclose(
+            from_dict._bin_masses, from_tuple._bin_masses
+        )
+
+    def test_list_matches_tuple(self, test_grid):
+        """A list of edges and weights is the same as a tuple.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        edges, weights = [1e-3, 1e-2, 1e-1], [1.0, 2.0]
+        as_list = self._stars(
+            test_grid, {"ionisation_parameter": [edges, weights]}
+        )
+        as_tuple = self._stars(
+            test_grid, {"ionisation_parameter": (edges, weights)}
+        )
+        np.testing.assert_allclose(as_list._bin_masses, as_tuple._bin_masses)
+
+    @pytest.mark.parametrize(
+        "extra_axes",
+        [
+            {"ionisation_parameter": (1e-3, 1e-2, 1e-1)},
+            {"ionisation_parameter": {}},
+            {"log10ionisation_parameter": -2.0},
+            {"metallicities": 0.01},
+            {"ages": 1e7},
+        ],
+    )
+    def test_bad_extra_axes_raise(self, test_grid, extra_axes):
+        """Malformed entries and unusable names raise.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            extra_axes (dict):
+                The malformed extra axes.
+        """
+        with pytest.raises(exceptions.InconsistentArguments):
+            self._stars(test_grid, extra_axes)
+
+    @pytest.mark.parametrize(
+        "axis", ["log10ionisation_parameter", "metallicities"]
+    )
+    def test_bad_extra_edge_names_raise(self, test_grid, axis):
+        """from_binned rejects log10 and repeated extra edge names.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            axis (str):
+                The unusable axis name.
+        """
+        with pytest.raises(exceptions.InconsistentArguments):
+            Stars.from_binned(
+                [1e6, 1e7],
+                [0.001, 0.01],
+                np.ones((1, 1, 1)),
+                extra_edges={axis: [-3.0, -2.0]},
+                log10ages=test_grid.log10ages,
+                metallicities=test_grid.metallicities,
+            )
+
+    def test_age_functions_get_full_array(self, test_grid):
+        """Functions of age are called once with every sample's age.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        shapes = []
+
+        def mean(age):
+            """Record the shape of the ages and return a mean metallicity.
+
+            Args:
+                age (unyt_array):
+                    The ages of the samples.
+
+            Returns:
+                unyt_array:
+                    The mean metallicity at each age.
+            """
+            shapes.append(np.shape(age))
+            return 0.01 + 0.0 * age / yr
+
+        self._stars(
+            test_grid,
+            {"ionisation_parameter": ([1e-4, 1e-2], ZDist.Normal(mean, 1e-3))},
+        )
+        assert len(shapes) == 1 and len(shapes[0]) == 2
+
+    @pytest.mark.parametrize(
+        "dist, kwargs",
+        [
+            (ZDist.Normal, {"mean": 0.01, "sigma": 0.003}),
+            (ZDist.LogNormal, {"log10metallicity": -2.0, "sigma": 0.2}),
+        ],
+    )
+    def test_vectorised_bin_weights_match_per_sample(
+        self, test_grid, dist, kwargs
+    ):
+        """The broadcast closed form CDF matches a per sample evaluation.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            dist (type):
+                The ZDist class.
+            kwargs (dict):
+                Its fixed parameters, the first made a function of age.
+        """
+        # Make the first parameter depend on age
+        name = next(iter(kwargs))
+        value = kwargs[name]
+        age_dist = dist(
+            **{**kwargs, name: lambda age: value * (1 + age / Gyr)}
+        )
+
+        # Compare against evaluating each sample separately
+        ages = np.array([[1e6, 1e8], [1e9, 5e9]])
+        edges = np.array([0.0, 0.003, 0.01, 0.02, 0.05])
+        expected = np.array(
+            [
+                dist(
+                    **{**kwargs, name: value * (1 + age / 1e9)}
+                ).get_bin_weights(edges)
+                for age in ages.ravel()
+            ]
+        ).reshape(ages.shape + (edges.size - 1,))
+        np.testing.assert_allclose(
+            Stars._get_sample_bin_weights(age_dist, ages, edges), expected
+        )

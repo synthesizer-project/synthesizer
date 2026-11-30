@@ -13,8 +13,9 @@ Example usage:
     metal_dist = ZDist.Normal(...)
     metal_dist = ZDist.LogNormal(...)
 
-Any parameter can instead be a function of the stars' age, called with the
-age (a unyt_quantity or unyt_array in yr), e.g. for an enrichment history:
+Any parameter can instead be a function of the stars' age, called once with
+the ages of every sample (a unyt_array in yr), so it must be vectorised (e.g.
+use np.exp rather than math.exp), e.g. for an enrichment history:
 
     metal_dist = ZDist.DeltaConstant(metallicity=lambda age: ...)
 
@@ -85,16 +86,26 @@ class Common:
         """Get this distribution with its parameters evaluated at an age.
 
         Args:
-            age (unyt_quantity):
-                The age of the stars.
+            age (unyt_quantity/unyt_array):
+                The age of the stars. An array of ages gives each evaluated
+                parameter a trailing axis, so get_cdf and get_bin_weights of
+                a closed form distribution (Normal, LogNormal) broadcast to
+                age.shape + (n,).
 
         Returns:
             Common:
                 A distribution of the same type with fixed parameters.
         """
+        # Evaluate every function of age once over all the ages, adding a
+        # trailing axis for the metallicities when given an array of ages
+        trailing = (Ellipsis, None) if np.ndim(age) > 0 else Ellipsis
         return type(self)(
             **{
-                name: value(age) if callable(value) else value
+                name: (
+                    _to_float(value(age))[trailing]
+                    if callable(value)
+                    else value
+                )
                 for name, value in self.parameters.items()
             }
         )
@@ -364,8 +375,8 @@ class Normal(Common):
                 The integrated weight up to each metallicity.
         """
         metals = np.maximum(np.asarray(metals, dtype=np.float64), 0.0)
-        mean = float(self.mean)
-        scale = float(self.sigma) * np.sqrt(2.0)
+        mean = _to_float(self.mean)
+        scale = _to_float(self.sigma) * np.sqrt(2.0)
         return 0.5 * (erf((metals - mean) / scale) - erf(-mean / scale))
 
 
@@ -427,9 +438,9 @@ class LogNormal(Common):
                 The integrated weight up to each metallicity.
         """
         metals = np.asarray(metals, dtype=np.float64)
-        with np.errstate(divide="ignore"):
-            x = (np.log10(metals) - float(self.log10metallicity)) / (
-                float(self.sigma) * np.sqrt(2.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            x = (np.log10(metals) - _to_float(self.log10metallicity)) / (
+                _to_float(self.sigma) * np.sqrt(2.0)
             )
         return np.where(metals > 0, 0.5 * (1.0 + erf(x)), 0.0)
 
