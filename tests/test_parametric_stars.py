@@ -19,8 +19,10 @@ from synthesizer.emission_models import (
     BimodalPacmanEmission,
     IncidentEmission,
     PacmanEmission,
+    StellarEmissionModel,
 )
 from synthesizer.emission_models.attenuation import Calzetti2000
+from synthesizer.emission_models.generators.dust.greybody import Greybody
 from synthesizer.instruments import FilterCollection
 from synthesizer.parametric import (
     SFH,
@@ -1676,6 +1678,37 @@ class TestPopulationDescription:
             names=["young", "old"],
         )
 
+    def test_integrated_generator_needs_per_population(
+        self, combined, test_grid
+    ):
+        """An integrated generator can't use a parameter per population.
+
+        Args:
+            combined (Stars):
+                The combined populations fixture.
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # A greybody taking its temperature from the emitter (one per
+        # population) on an integrated model
+        incident = IncidentEmission(test_grid)
+        attenuated = StellarEmissionModel(
+            "attenuated", apply_to=incident, transformer=Calzetti2000()
+        )
+        model = StellarEmissionModel(
+            "dust",
+            generator=Greybody(
+                emissivity=1.5, intrinsic=incident, attenuated=attenuated
+            ),
+        )
+
+        # This must point to per_population=True rather than fail to
+        # broadcast
+        with pytest.raises(
+            exceptions.InconsistentArguments, match="per_population=True"
+        ):
+            combined.get_spectra(model)
+
     def test_units_survive_combining(self, combined):
         """Parameters with units keep them, per population or shared.
 
@@ -2292,3 +2325,43 @@ def test_combined_parameters_keep_units(test_grid):
 
     # And the originals are untouched
     assert populations[1].timescale.units == Gyr
+
+
+def test_masked_population_lines_match_integrated(test_grid):
+    """Masked per population lines sum to the masked integrated lines.
+
+    Args:
+        test_grid (Grid):
+            The test grid fixture.
+    """
+    # Make two populations spanning the mask's age threshold
+    populations = [
+        Stars(
+            test_grid.log10ages,
+            test_grid.metallicities,
+            sf_hist=SFH.Constant(max_age=max_age),
+            metal_dist=0.01,
+            initial_mass=1e9 * Msun,
+        )
+        for max_age in (50 * Myr, 1 * Gyr)
+    ]
+    lines = test_grid.available_lines[:4]
+    mask = {"mask_attr": "ages", "mask_thresh": 20 * Myr, "mask_op": "<"}
+
+    # Get the masked lines per population and integrated
+    per_pop = Stars.from_populations(populations)
+    per_pop.get_lines(
+        lines, IncidentEmission(test_grid, per_population=True, **mask)
+    )
+    integrated = Stars.from_populations(populations)
+    integrated.get_lines(lines, IncidentEmission(test_grid, **mask))
+
+    # Both the luminosities and continua must agree
+    pop_lines = per_pop.population_lines["incident"]
+    int_lines = integrated.lines["incident"]
+    np.testing.assert_allclose(
+        pop_lines.luminosity.sum(axis=0), int_lines.luminosity
+    )
+    np.testing.assert_allclose(
+        pop_lines.continuum.sum(axis=0), int_lines.continuum
+    )

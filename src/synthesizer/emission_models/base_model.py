@@ -287,6 +287,11 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 and stored in a dictionary. When the model looks to extract
                 parameters needed for an operation, it will first check this
                 dictionary for a fixed override to an emitter parameter.
+
+        Raises:
+            InconsistentArguments:
+                If per_particle and per_population are set to different
+                values.
         """
         # What is the key for the emission that will be produced?
         self.label = label
