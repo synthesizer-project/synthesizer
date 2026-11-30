@@ -611,10 +611,18 @@ class TestAddition:
         assert np.allclose(combined.sfzh, stars1.sfzh + stars2.sfzh)
 
     def test_differing_attributes_become_per_population(self, test_grid):
-        """Escape fractions the Stars disagree on become one per population."""
+        """Escape fractions the Stars disagree on become one per population.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Add two Stars with different escape fractions
         stars1 = self._make_stars(test_grid, fesc=0.1)
         stars2 = self._make_stars(test_grid, fesc=0.2)
         combined = stars1 + stars2
+
+        # Each population keeps its own escape fraction
         np.testing.assert_allclose(combined.fesc, [0.1, 0.2])
 
     def test_galaxy_addition_with_lines(self, test_grid):
@@ -1074,8 +1082,19 @@ class TestMask:
         # Both must agree
         np.testing.assert_allclose(masked, expected, rtol=1e-10)
 
-    def test_masked_weights_are_reused(self, test_grid, stars):
-        """Extractions sharing a mask share one set of stored weights."""
+    def test_masked_weights_are_not_stored(self, test_grid, stars):
+        """Masked extractions don't store their weights for later reuse.
+
+        Masked weights only apply to their own mask, so storing them could
+        give a later extraction the wrong weights.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            stars (Stars):
+                The single 5-20 Myr bin Stars fixture.
+        """
+        # Extract with two identical masks and their complement
         young = IncidentEmission(test_grid, label="young")
         young.add_mask("log10ages", "<", 7 * dimensionless)
         also_young = IncidentEmission(test_grid, label="also_young")
@@ -1084,9 +1103,18 @@ class TestMask:
         old.add_mask("log10ages", ">=", 7 * dimensionless)
         for model in (young, also_young, old):
             stars.get_spectra(model)
-        assert len(stars._grid_weights) == 2
+
+        # Nothing is stored for the parametric weights
+        assert "bic" not in stars._grid_weights
+
+        # The identical masks agree, and the complementary masks sum to the
+        # unmasked emission
         np.testing.assert_allclose(
             stars.spectra["young"].lnu, stars.spectra["also_young"].lnu
+        )
+        np.testing.assert_allclose(
+            stars.spectra["young"].lnu + stars.spectra["old"].lnu,
+            stars.get_spectra(IncidentEmission(test_grid)).lnu,
         )
 
     def test_fixed_parameter_masks_whole_population(self, test_grid, stars):
@@ -1416,7 +1444,13 @@ class TestBinConsumers:
     """Tests for the methods built on the population's bins."""
 
     def test_earlier_time_is_exact(self, test_grid):
-        """A constant SFH 30 Myr earlier is the same SFH 30 Myr shorter."""
+        """A constant SFH 30 Myr earlier is the same SFH 30 Myr shorter.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Make a 100 Myr constant SFH and step it back 30 Myr
         model = IncidentEmission(test_grid)
         stars = Stars(
             test_grid.log10ages,
@@ -1426,6 +1460,8 @@ class TestBinConsumers:
             initial_mass=1e9 * Msun,
         )
         earlier = stars.get_at_earlier_time(30 * Myr)
+
+        # It must match a 70 Myr constant SFH with 70% of the mass
         direct = Stars(
             test_grid.log10ages,
             test_grid.metallicities,
@@ -1444,17 +1480,27 @@ class TestBinConsumers:
         )
 
     def test_surviving_mass_off_grid_matches_particles(self, test_grid):
-        """Surviving mass on axes other than the grid's matches particles."""
+        """Surviving mass on axes other than the grid's matches particles.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # An SFZH on axes that don't match the grid's
         log10ages = np.linspace(6.05, 9.95, 7)
         metallicities = np.array([0.0005, 0.003, 0.017])
         sfzh = np.random.default_rng(3).random((7, 3))
         stars = Stars(log10ages, metallicities, sfzh=sfzh)
+
+        # The same masses as particles at the axis points
         ages, metals = np.meshgrid(10**log10ages, metallicities, indexing="ij")
         particles = ParticleStars(
             initial_masses=sfzh.ravel() * Msun,
             ages=ages.ravel() * yr,
             metallicities=metals.ravel(),
         )
+
+        # Both must give the same surviving mass on the grid
         np.testing.assert_allclose(
             stars.calculate_surviving_mass(test_grid),
             particles.calculate_surviving_mass(test_grid),
@@ -1462,7 +1508,13 @@ class TestBinConsumers:
         )
 
     def test_get_sfzh_is_lossless(self, test_grid):
-        """Remapping keeps the bins so remapping back recovers the SFZH."""
+        """Remapping keeps the bins so remapping back recovers the SFZH.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Make some stars to remap
         model = IncidentEmission(test_grid)
         stars = Stars(
             test_grid.log10ages,
@@ -1471,9 +1523,11 @@ class TestBinConsumers:
             metal_dist=ZDist.Normal(0.01, 0.005),
             initial_mass=1e9 * Msun,
         )
+        # Remapping onto coarse axes keeps all the mass
         coarse = stars.get_sfzh(np.linspace(6, 11, 6), np.array([1e-4, 0.02]))
         assert coarse.sfzh.shape == (6, 2)
         np.testing.assert_allclose(coarse.sfzh.sum(), 1e9, rtol=1e-10)
+        # Remapping back recovers the SFZH and the spectra are unchanged
         back = coarse.get_sfzh(test_grid.log10ages, test_grid.metallicities)
         np.testing.assert_allclose(back.sfzh, stars.sfzh, rtol=1e-10)
         np.testing.assert_allclose(
@@ -1483,7 +1537,13 @@ class TestBinConsumers:
         )
 
     def test_addition_with_different_edges(self, test_grid):
-        """Adding populations binned differently sums their emission."""
+        """Adding populations binned differently sums their emission.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Make three Stars binned in different ways
         model = IncidentEmission(test_grid)
         sfzh = np.random.default_rng(4).random(
             (test_grid.log10ages.size, test_grid.metallicities.size)
@@ -1505,6 +1565,7 @@ class TestBinConsumers:
             ),
             Stars(test_grid.log10ages, test_grid.metallicities, sfzh=sfzh),
         ]
+        # Their sum must emit what they do separately, with all their mass
         combined = components[0] + components[1] + components[2]
         expected = sum(c.get_spectra(model).lnu for c in components)
         np.testing.assert_allclose(
@@ -1515,13 +1576,20 @@ class TestBinConsumers:
         )
 
     def test_average_sfr_with_straddling_bins(self, test_grid):
-        """A unit SFR averages to 1 over a range cutting through bins."""
+        """A unit SFR averages to 1 over a range cutting through bins.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # A constant SFH with no mass given has a unit SFR
         stars = Stars(
             test_grid.log10ages,
             test_grid.metallicities,
             sf_hist=SFH.Constant(max_age=100 * Myr),
             metal_dist=0.01,
         )
+        # The average over a range cutting through bins is 1 Msun/yr
         sfr = stars.calculate_average_sfr(t_range=(25 * Myr, 60 * Myr))
         assert str(sfr.units) == "Msun/yr"
         np.testing.assert_allclose(sfr.value, 1.0, rtol=1e-10)
@@ -1567,7 +1635,16 @@ class TestPopulations:
 
     @pytest.fixture
     def populations(self, test_grid):
-        """Return three differently binned single population Stars."""
+        """Return three differently binned single population Stars.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+
+        Returns:
+            list of Stars:
+                The three populations.
+        """
         return [
             Stars(
                 test_grid.log10ages,
@@ -1593,7 +1670,13 @@ class TestPopulations:
         ]
 
     def test_populations_are_kept(self, populations):
-        """Combining keeps every population and its mass."""
+        """Combining keeps every population and its mass.
+
+        Args:
+            populations (list of Stars):
+                The three populations fixture.
+        """
+        # Each population keeps its own row of the bin masses
         combined = Stars.from_populations(populations)
         assert combined.bin_masses.shape[0] == 3
         np.testing.assert_allclose(
@@ -1606,10 +1689,21 @@ class TestPopulations:
     def test_integrated_emission_is_the_sum(
         self, test_grid, populations, masked
     ):
-        """One extraction of all populations equals the sum of each."""
+        """One extraction of all populations equals the sum of each.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            populations (list of Stars):
+                The three populations fixture.
+            masked (bool):
+                Whether to mask on age.
+        """
+        # Get a model, optionally masked
         model = IncidentEmission(test_grid)
         if masked:
             model.add_mask("log10ages", "<", 7.3 * dimensionless)
+        # The combined emission must be the sum of each population's
         combined = Stars.from_populations(populations)
         expected = sum(p.get_spectra(model).lnu for p in populations)
         np.testing.assert_allclose(
@@ -1617,7 +1711,13 @@ class TestPopulations:
         )
 
     def test_named_access(self, test_grid):
-        """Populations can be looked up by name with their own parameters."""
+        """Populations can be looked up by name with their own parameters.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Make a disk and a bulge with their own tau_v
         populations = [
             Stars(
                 test_grid.log10ages,
@@ -1636,9 +1736,12 @@ class TestPopulations:
                 ),
             )
         ]
+        # Combine them by name, giving one tau_v per population
         disk, bulge = populations
         stars = Stars.from_populations(disk=disk, bulge=bulge)
         np.testing.assert_allclose(stars.tau_v, [0.8, 0.2])
+
+        # Looking a population up gives its own parameters and mass
         bulge = stars["bulge"]
         assert bulge.npop == 1
         assert bulge.tau_v == 0.2
@@ -1805,7 +1908,16 @@ class TestPerPopulationEmission:
     FESC = (0.0, 0.2, 0.4)
 
     def _populations(self, test_grid):
-        """Return three populations with their own tau_v and fesc."""
+        """Return three populations with their own tau_v and fesc.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+
+        Returns:
+            list of Stars:
+                The three populations.
+        """
         sfhs = (
             SFH.Constant(max_age=50 * Myr),
             SFH.DelayedExponential(tau=1e9 * yr, max_age=4e9 * yr),
@@ -1826,7 +1938,13 @@ class TestPerPopulationEmission:
         ]
 
     def test_integrated_model_needs_per_population(self, test_grid):
-        """An integrated model can't apply a parameter per population."""
+        """An integrated model can't apply a parameter per population.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Populations with their own tau_v and fesc must raise
         model = PacmanEmission(test_grid, dust_curve=Calzetti2000())
         combined = Stars.from_populations(self._populations(test_grid))
         with pytest.raises(
@@ -1927,20 +2045,34 @@ class TestPerPopulationEmission:
         assert combined.get_population_mask(mask) is None
 
     def test_per_population_aliases_per_particle(self, test_grid):
-        """per_population is an alias of per_particle."""
+        """per_population is an alias of per_particle.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Setting either flag sets both
         model = PacmanEmission(
             test_grid, dust_curve=Calzetti2000(), per_population=True
         )
         assert model.per_population and model.per_particle
         model.set_per_population(False)
         assert not model.per_population and not model.per_particle
+
+        # Setting them to different values raises
         with pytest.raises(exceptions.InconsistentArguments):
             IncidentEmission(
                 test_grid, per_particle=True, per_population=False
             )
 
     def test_population_photometry(self, test_grid):
-        """A Galaxy gets photometry for each of its Stars' populations."""
+        """A Galaxy gets photometry for each of its Stars' populations.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Get some filters and per population spectra
         filters = FilterCollection(
             tophat_dict={
                 "U": {"lam_eff": 3500 * angstrom, "lam_fwhm": 500 * angstrom},
@@ -1951,9 +2083,9 @@ class TestPerPopulationEmission:
         combined = Stars.from_populations(self._populations(test_grid))
         model = IncidentEmission(test_grid, per_population=True)
         combined.get_spectra(model)
+        # The galaxy's photometry includes each population's
         galaxy = Galaxy(stars=combined, redshift=0.0)
         galaxy.get_photo_lnu(filters)
-
         photo = combined.population_photo_lnu[model.label]
         expected = combined.population_spectra[model.label].get_photo_lnu(
             filters
@@ -1971,9 +2103,25 @@ class TestPerPopulationEmission:
         every emission in the model tree, each population's emission and
         their sum exactly as extracting each population separately with its
         own scalar parameters does.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            bimodal (bool):
+                Whether to use the bimodal (birth cloud and ISM) model.
         """
 
         def make_model(per_population):
+            """Make the model being tested.
+
+            Args:
+                per_population (bool):
+                    Whether the model is per population.
+
+            Returns:
+                EmissionModel:
+                    The model.
+            """
             if bimodal:
                 return BimodalPacmanEmission(
                     test_grid,
@@ -1989,6 +2137,7 @@ class TestPerPopulationEmission:
                 per_population=per_population,
             )
 
+        # Get each population's emission on its own
         expected = {}
         for stars in self._populations(test_grid):
             stars.get_spectra(make_model(False))
@@ -1998,6 +2147,8 @@ class TestPerPopulationEmission:
         combined = Stars.from_populations(self._populations(test_grid))
         combined.tau_v = np.array(self.TAU_V)
         combined.get_spectra(make_model(True))
+
+        # Every emission must match per population and in total
         for label, rows in expected.items():
             rows = np.array(rows)
             scale = np.abs(rows).max()
@@ -2015,7 +2166,13 @@ class TestPerPopulationEmission:
             )
 
     def test_lines_match_separate_populations(self, test_grid):
-        """Per population lines match each population on its own."""
+        """Per population lines match each population on its own.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Get each population's lines on its own
         lines = test_grid.available_lines[:6]
         expected = {}
         for stars in self._populations(test_grid):
@@ -2033,6 +2190,8 @@ class TestPerPopulationEmission:
                 test_grid, dust_curve=Calzetti2000(), per_population=True
             ),
         )
+
+        # Every population's lines must match
         for label, rows in expected.items():
             rows = np.array(rows)
             np.testing.assert_allclose(
@@ -2055,6 +2214,10 @@ class TestFromBinned:
         Lookback (decreasing) age edges with one metallicity per age bin
         (zero width metallicity bins) must give exactly the emission of a
         constant SFH in each bin.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
         """
         model = IncidentEmission(test_grid)
         bin_masses = np.array([3e8, 1e8, 5e7, 1e7])
@@ -2091,7 +2254,13 @@ class TestFromBinned:
         )
 
     def test_populations_and_parameters(self, test_grid):
-        """Several populations can be binned at once with their own names."""
+        """Several populations can be binned at once with their own names.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Bin three named populations with their own tau_v
         masses = np.random.default_rng(5).random((3, 4, 2))
         stars = Stars.from_binned(
             test_grid.log10ages,
@@ -2102,6 +2271,8 @@ class TestFromBinned:
             names=["a", "b", "c"],
             tau_v=np.array([0.1, 0.2, 0.3]),
         )
+
+        # Each population keeps its own parameters and mass
         assert stars.npop == 3
         assert stars["b"].tau_v == 0.2
         np.testing.assert_allclose(
@@ -2134,7 +2305,12 @@ class TestFromBinned:
         stars.get_spectra(IncidentEmission(test_grid))
 
     def test_bad_shapes_raise(self, test_grid):
-        """Masses must match the edges."""
+        """Masses must match the edges.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         with pytest.raises(exceptions.InconsistentArguments):
             Stars.from_binned(
                 test_grid.log10ages,

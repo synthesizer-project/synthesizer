@@ -2160,7 +2160,10 @@ class PopulationExtractor(IntegratedParametricExtractor):
             tuple:
                 The Sed of each population and the integrated Sed.
         """
+        # Resolve the requested output precision
         out_dtype = resolve_out_dtype(out_dtype)
+
+        # If nthreads is -1 then use all available threads
         if nthreads == -1:
             nthreads = os.cpu_count()
 
@@ -2253,7 +2256,10 @@ class PopulationExtractor(IntegratedParametricExtractor):
                 The LineCollection of each population and the integrated
                 LineCollection.
         """
+        # Resolve the requested output precision
         out_dtype = resolve_out_dtype(out_dtype)
+
+        # If nthreads is -1 then use all available threads
         if nthreads == -1:
             nthreads = os.cpu_count()
 

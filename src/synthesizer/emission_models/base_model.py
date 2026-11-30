@@ -280,8 +280,8 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             per_population (bool):
                 An alias of per_particle for parametric emitters. If True,
                 the spectra and lines of a parametric emitter will be stored
-                per population. Setting it to the opposite of per_particle
-                will raise an exception.
+                per population. Passing per_particle=True with
+                per_population=False will raise an exception.
             fixed_parameters (dict):
                 Any extra keyword arguments will be treated as fixed parameters
                 and stored in a dictionary. When the model looks to extract

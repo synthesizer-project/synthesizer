@@ -78,6 +78,16 @@ def union_edges(edges, other_edges):
     values = np.union1d(edges, other_edges)
 
     def count(arr):
+        """Count how many times each value of the union appears in arr.
+
+        Args:
+            arr (np.ndarray of float):
+                A (non-decreasing) set of bin edges.
+
+        Returns:
+            np.ndarray of int:
+                The number of times each union value appears in arr.
+        """
         return np.searchsorted(arr, values, "right") - np.searchsorted(
             arr, values, "left"
         )
@@ -883,6 +893,7 @@ class Stars(StarsComponent):
             ),
         )
 
+    @timed("ParametricStars._bins_to_grid")
     def _bins_to_grid(self, grid, edges, masses):
         """Map bins onto a grid's axes.
 
@@ -994,10 +1005,14 @@ class Stars(StarsComponent):
             Stars:
                 The new Stars.
         """
+        # Default to this object's axes
         if log10ages is None:
             log10ages = self.log10ages
         if metallicities is None:
             metallicities = self.metallicities
+
+        # Make the Stars and give it the bins (the dummy SFZH only sets up
+        # the axes)
         new = Stars(
             log10ages,
             metallicities,
@@ -1460,6 +1475,7 @@ class Stars(StarsComponent):
         return weighted_mean(self.metallicities, self.metal_dist)
 
     @classmethod
+    @timed("ParametricStars.from_binned")
     def from_binned(
         cls,
         log10ages,
@@ -1543,6 +1559,8 @@ class Stars(StarsComponent):
         if mass_units is not None:
             masses *= get_attr_unit_conversion(mass_units, "Msun")
 
+        # The masses must have a value for every bin and the edges must be
+        # in order
         if masses.shape[1:] != (
             age_edges.size - 1,
             metallicity_edges.size - 1,
@@ -1558,6 +1576,8 @@ class Stars(StarsComponent):
                 "The bin edges must be monotonic."
             )
 
+        # Make the Stars and give it the bins (the dummy SFZH only sets up
+        # the axes)
         stars = cls(
             log10ages,
             metallicities,
@@ -1572,6 +1592,8 @@ class Stars(StarsComponent):
             masses,
         )
         stars.initial_mass = np.sum(masses) * Msun
+
+        # Name the populations, one name each
         if names is not None:
             if len(names) != stars.npop:
                 raise exceptions.InconsistentArguments(
@@ -1581,6 +1603,7 @@ class Stars(StarsComponent):
         return stars
 
     @classmethod
+    @timed("ParametricStars.from_populations")
     def from_populations(cls, *populations, **named_populations):
         """Combine Stars into a single Stars holding all their populations.
 
@@ -1619,6 +1642,8 @@ class Stars(StarsComponent):
             InconsistentArguments:
                 If there are no populations, or a named Stars holds more than
                 one population.
+            InconsistentAddition:
+                If the populations don't share the same axes.
         """
         # Accept a single list in place of several positional arguments
         if len(populations) == 1 and isinstance(populations[0], (list, tuple)):
@@ -1643,6 +1668,8 @@ class Stars(StarsComponent):
             raise exceptions.InconsistentArguments(
                 "No populations were given to combine."
             )
+
+        # Every population must share the same axes
         first = populations[0]
         for other in populations[1:]:
             if not (
@@ -1758,6 +1785,7 @@ class Stars(StarsComponent):
                 The shared morphology if every population has the same one,
                 otherwise None.
         """
+        # Keep the morphology only if every population shares it
         morphologies = [stars.morphology for stars in populations]
         if all(morph is morphologies[0] for morph in morphologies):
             return morphologies[0]
@@ -1779,7 +1807,13 @@ class Stars(StarsComponent):
                 The population, with its bins, parameters and morphology, and
                 its row of any per population spectra and lines as its own
                 spectra and lines.
+
+        Raises:
+            InconsistentArguments:
+                If there is no population with that name or index.
         """
+        # Get the population's index from its name or (possibly negative)
+        # index
         if isinstance(key, str):
             if self.population_names is None or (
                 key not in self.population_names
@@ -1855,6 +1889,10 @@ class Stars(StarsComponent):
         Args:
             other_stars (parametric.Stars):
                 The other instance of Stars to add to this one.
+
+        Returns:
+            Stars:
+                A Stars holding the populations of both.
         """
         return Stars.from_populations(self, other_stars)
 
