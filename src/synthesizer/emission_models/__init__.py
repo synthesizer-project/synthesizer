@@ -18,8 +18,10 @@ from synthesizer.emission_models.base_model import (
     BlackHoleEmissionModel,
     EmissionModel,
     GalaxyEmissionModel,
+    GasEmissionModel,
     StellarEmissionModel,
 )
+from synthesizer.emission_models.generators.gas import PowerLawGasEmission
 from synthesizer.emission_models.generators.dust import (
     Blackbody,
     Casey12,
@@ -78,6 +80,11 @@ DUST_GENERATORS = [
     "Casey12",
     "DraineLi07",
     "Greybody",
+]
+
+# List of gas emission generators
+GAS_GENERATORS = [
+    "PowerLawGasEmission",
 ]
 
 # List of premade models
