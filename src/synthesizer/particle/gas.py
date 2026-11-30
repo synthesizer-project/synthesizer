@@ -19,7 +19,7 @@ import numpy as np
 from unyt import Mpc, Msun, km, s
 
 from synthesizer import exceptions
-from synthesizer.components.component import Component
+from synthesizer.components.gas import GasComponent
 from synthesizer.particle.particles import Particles
 from synthesizer.particle.resample_utils import (
     resample_by_mode,
@@ -39,14 +39,14 @@ from synthesizer.utils.precision import scalar_like
 from synthesizer.utils.util_funcs import combine_arrays
 
 
-class Gas(Particles, Component):
+class Gas(Particles, GasComponent):
     """The particle Gas class.
 
     This contains all data a collection of gas particles
     could contain. It inherits from the base Particles class holding
     attributes and methods common to all particle types, and from
-    Component to provide distance calculations (e.g.
-    get_angular_diameter_distance) that are needed for angular imaging.
+    GasComponent holding those common to all gas components (including the
+    emission methods, e.g. get_spectra).
 
     The Gas class can be handed to methods elsewhere to pass information
     about the gas particles needed in other computations. A galaxy object
@@ -180,11 +180,7 @@ class Gas(Particles, Component):
             tau_v=tau_v,
             name="Gas",
         )
-        Component.__init__(self, component_type="Gas", fesc=0.0)
-
-        # Set the metallicites and log10 equivalent
-        self.metallicities = metallicities
-        self.log10metallicities = np.log10(self.metallicities)
+        GasComponent.__init__(self, metallicities=metallicities)
 
         # Set the star forming boolean mask array
         self.star_forming = star_forming
