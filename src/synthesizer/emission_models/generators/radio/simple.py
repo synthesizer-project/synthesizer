@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 import numpy as np
-from unyt import Hz, Msun, Unit, angstrom, c, erg, s, unyt_array, unyt_quantity
+from unyt import Hz, Msun, Unit, angstrom, c, erg, s, unyt_array, unyt_quantity, GHz
 
 from synthesizer import exceptions
 from synthesizer.emission_models.base_model import EmissionModel
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from synthesizer.components.component import Component
 
 
-class RadioPowerLaw(RadioEmission):
+class PowerLaw(RadioEmission):
     """A class to generate a radio power-law emission spectrum.
 
     L_nu = M * normalisation * (nu / nu_0) ** index
@@ -46,7 +46,7 @@ class RadioPowerLaw(RadioEmission):
         self,
         normalisation: Optional[unyt_quantity] = None,
         index: Optional[float] = -1.0,
-        nu_0: Optional[unyt_quantity] = 100.0 * Hz,
+        nu_0: Optional[unyt_quantity] = 1.4 * GHz,
         intrinsic: Optional[EmissionModel] = None,
         attenuated: Optional[EmissionModel] = None,
         scaler: Optional[EmissionModel] = None,
@@ -60,7 +60,7 @@ class RadioPowerLaw(RadioEmission):
             index (float, optional):
                 The power-law index.
             nu_0 (float/unyt_quantity, optional):
-                The characteristic frequency (bare floats assumed Hz).
+                The characteristic frequency (bare floats assumed Hz). Default is 1.4 GHz.
             intrinsic (EmissionModel):
                 The intrinsic emission defining the unattenuated emission
                 for energy balance.
