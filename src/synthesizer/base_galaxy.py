@@ -435,6 +435,35 @@ class BaseGalaxy:
                         emitter=self,
                     )
 
+        # Do we have gas?
+        if self.gas is not None:
+            # Loop over all gas spectra
+            for sed in self.gas.spectra.values():
+                # Calculate the observed spectra
+                sed.get_fnu(
+                    cosmo=cosmo,
+                    z=self.redshift,
+                    igm=igm,
+                    nthreads=nthreads,
+                    out_dtype=out_dtype,
+                    peculiar_velocity=peculiar_velocity,
+                    emitter=self,
+                )
+
+            # Loop over all gas particle spectra
+            if getattr(self.gas, "particle_spectra", None) is not None:
+                for sed in self.gas.particle_spectra.values():
+                    # Calculate the observed spectra
+                    sed.get_fnu(
+                        cosmo=cosmo,
+                        z=self.redshift,
+                        igm=igm,
+                        nthreads=nthreads,
+                        out_dtype=out_dtype,
+                        peculiar_velocity=peculiar_velocity,
+                        emitter=self,
+                    )
+
     def get_observed_lines(
         self,
         cosmo,
