@@ -20,7 +20,10 @@ import numpy as np
 from unyt import Hz, Unit, c, erg, s, unyt_array, unyt_quantity
 
 from synthesizer import exceptions
-from synthesizer.emission_models.utils import get_param
+from synthesizer.emission_models.utils import (
+    get_fixed_param_name,
+    get_param,
+)
 from synthesizer.emissions import LineCollection, Sed
 from synthesizer.extensions.doppler_particle_spectra import (
     compute_part_seds_with_vel_shift,
@@ -1495,7 +1498,7 @@ class ParametricExtractorBase(Extractor):
     """
 
     @timed("ParametricExtractorBase.get_emitter_attrs")
-    def get_emitter_attrs(self, emitter, model, do_grid_check):
+    def get_emitter_attrs(self, emitter, model, do_grid_check, mask=None):
         """Get the attributes from the emitter.
 
         The attributes are the bin edges along each grid axis. A grid axis
@@ -1519,6 +1522,9 @@ class ParametricExtractorBase(Extractor):
                 This is a sanity check that can be used to check the
                 consistency of your populations with the grid. It is False
                 by default.
+            mask (np.ndarray of float):
+                The allowed range along each bin axis (see
+                parametric.Stars.get_mask), or None.
 
         Returns:
             tuple
@@ -1530,6 +1536,8 @@ class ParametricExtractorBase(Extractor):
             InconsistentArguments:
                 If a grid axis the emitter isn't binned along doesn't have a
                 single value or one value per population.
+            UnimplementedFunctionality:
+                If the mask narrows a bin axis the model fixes.
         """
         # Get the bin axis behind each grid axis (without any log10 prefix)
         grid_bin_axes = [
@@ -1564,8 +1572,7 @@ class ParametricExtractorBase(Extractor):
             # fix it) we can use its bin edges as they are
             if (
                 bin_axis in emitter.bin_axes
-                and axis not in model.fixed_parameters
-                and bin_axis not in model.fixed_parameters
+                and get_fixed_param_name(axis, model) is None
             ):
                 # Get the bin edges and the factor converting them into the
                 # grid's units (edges without units need no conversion)
@@ -1581,16 +1588,29 @@ class ParametricExtractorBase(Extractor):
                 )
                 continue
 
+            # A mask narrowing this axis selects on the emitter's own bins,
+            # which are lost once they collapse onto the model's value (an
+            # emptied range excludes the whole population, which still works).
+            # The mask may hold a range per population, so check them all
+            if mask is not None and bin_axis in emitter.bin_axes:
+                ranges = mask[..., emitter.bin_axes.index(bin_axis), :]
+                lo, hi = ranges.reshape(-1, 2).T
+                bound = np.finfo(np.float64).max
+                if np.any((lo <= hi) & ((lo > -bound) | (hi < bound))):
+                    raise exceptions.UnimplementedFunctionality(
+                        f"Can't mask a {emitter.__class__.__name__} on "
+                        f"{bin_axis} when the model fixes {axis}."
+                    )
+
             # Otherwise, get the attribute from the model or emitter (a
-            # model can fix a log10 axis by its linear name, which is looked
-            # up directly so an emitter's log10 attribute can't shadow it)
+            # model can fix a log10 axis by a linear name, which is looked
+            # up directly and logged below once it is in the grid's units)
+            fixed_name = get_fixed_param_name(axis, model)
             linear_fixed = (
-                log
-                and axis not in model.fixed_parameters
-                and bin_axis in model.fixed_parameters
+                log and fixed_name is not None and "log10" not in fixed_name
             )
             value = get_param(
-                bin_axis if linear_fixed else axis,
+                fixed_name if linear_fixed else axis,
                 model,
                 None,
                 emitter,
@@ -1669,7 +1689,7 @@ class ParametricExtractorBase(Extractor):
             extracted.append(
                 np.full(
                     weight.shape[bin_axes[-1] + 1] + 1,
-                    10 ** value[0] if log else value[0],
+                    10.0 ** value[0] if log else value[0],
                     dtype=weight.dtype,
                 )
             )
@@ -1795,8 +1815,8 @@ class ParametricExtractorBase(Extractor):
         if mask.ndim == 2:
             return weight, mask, None
 
-        # A population is excluded if its first range is empty
-        include = mask[:, 0, 0] <= mask[:, 0, 1]
+        # Find which populations the mask includes
+        include = emitter.get_population_mask(mask)
 
         # If every population is excluded any of the (empty) ranges will
         # exclude everything
@@ -1882,8 +1902,8 @@ class IntegratedParametricExtractor(ParametricExtractorBase):
     bin in cell (BIC) approach before being combined with the grid spectra
     (see synthesizer.extensions.parametric_spectra).
 
-    The grid weights for each grid and mask are stored on the emitter and
-    reused, e.g. by the several extractions sharing a mask in a model.
+    If no mask is being used it will reuse any stored grid weights to reduce
+    the computation time.
     """
 
     @timed("IntegratedParametricExtractor.generate_lnu")
@@ -1933,7 +1953,7 @@ class IntegratedParametricExtractor(ParametricExtractorBase):
 
         # Get the attributes and weights from the emitter
         extracted, weight, bin_axes, unit_scales = self.get_emitter_attrs(
-            emitter, model, do_grid_check
+            emitter, model, do_grid_check, mask
         )
 
         # Drop any populations the mask excludes, leaving the ranges along
@@ -2028,7 +2048,7 @@ class IntegratedParametricExtractor(ParametricExtractorBase):
 
         # Get the attributes and weights from the emitter
         extracted, weight, bin_axes, unit_scales = self.get_emitter_attrs(
-            emitter, model, do_grid_check
+            emitter, model, do_grid_check, mask
         )
 
         # Drop any populations the mask excludes, leaving the ranges along
@@ -2115,17 +2135,18 @@ class PopulationExtractor(IntegratedParametricExtractor):
         emitter,
         model,
         mask,
-        grid,
+        grids,
         lam_mask,
         nthreads,
         do_grid_check,
         out_dtype,
     ):
-        """Get the emission of each population from a grid.
+        """Get the emission of each population from one or more grids.
 
-        The per population grid weights are stored on the emitter (keyed by
-        grid) and reused by later extractions, unless they are specific to
-        this extraction (see _can_cache_grid_weights).
+        The per population grid weights are computed once and used for every
+        grid (e.g. the line luminosities and continua). They are stored on
+        the emitter (keyed by grid) and reused by later extractions, unless
+        they are specific to this extraction (see _can_cache_grid_weights).
 
         Args:
             emitter (Stars):
@@ -2135,10 +2156,11 @@ class PopulationExtractor(IntegratedParametricExtractor):
             mask (np.ndarray of float):
                 The allowed range along each bin axis (see
                 parametric.Stars.get_mask), or None.
-            grid (np.ndarray):
-                The grid to extract (spectra or line luminosities).
+            grids (tuple of np.ndarray):
+                The grids to extract (spectra or line luminosities and
+                continua), sharing the same axes.
             lam_mask (np.ndarray of bool):
-                A mask to apply to the grid's last axis.
+                A mask to apply to the grids' last axis.
             nthreads (int):
                 The number of threads to use.
             do_grid_check (bool):
@@ -2147,12 +2169,12 @@ class PopulationExtractor(IntegratedParametricExtractor):
                 Requested floating-point dtype for the result.
 
         Returns:
-            np.ndarray:
-                The (npop, nlam) emission of each population.
+            list of np.ndarray:
+                The (npop, nlam) emission of each population from each grid.
         """
         # Get the attributes and weights from the emitter
         extracted, weight, bin_axes, unit_scales = self.get_emitter_attrs(
-            emitter, model, do_grid_check
+            emitter, model, do_grid_check, mask
         )
 
         # Get the grid weights if they exist and can be reused
@@ -2168,22 +2190,27 @@ class PopulationExtractor(IntegratedParametricExtractor):
         # the bin axes for the extension to apply
         weight, mask, include = self._select_populations(emitter, weight, mask)
 
-        # Compute the emission of each population
-        spec, pop_weights = compute_population_seds(
-            grid,
-            self._grid_axes,
-            extracted,
-            weight,
-            self._log_emitter_attr,
-            bin_axes,
-            unit_scales,
-            nthreads,
-            pop_weights,
-            mask,
-            lam_mask,
-            out_dtype,
-            self._emitter_attributes,
-        )
+        # Compute the emission of each population from each grid, reusing
+        # the weights after the first (they already include any mask)
+        specs = []
+        for grid in grids:
+            spec, pop_weights = compute_population_seds(
+                grid,
+                self._grid_axes,
+                extracted,
+                weight,
+                self._log_emitter_attr,
+                bin_axes,
+                unit_scales,
+                nthreads,
+                pop_weights,
+                mask,
+                lam_mask,
+                out_dtype,
+                self._emitter_attributes,
+            )
+            specs.append(spec)
+            mask = None
 
         # If the grid weights can be reused then lets store them in case
         # we can make use of them later
@@ -2194,11 +2221,12 @@ class PopulationExtractor(IntegratedParametricExtractor):
 
         # Excluded populations don't emit anything
         if include is not None:
-            full_spec = np.zeros((include.size, spec.shape[1]), spec.dtype)
-            full_spec[include] = spec
-            spec = full_spec
+            for ispec, spec in enumerate(specs):
+                full_spec = np.zeros((include.size, spec.shape[1]), spec.dtype)
+                full_spec[include] = spec
+                specs[ispec] = full_spec
 
-        return spec
+        return specs
 
     @timed("PopulationExtractor.generate_lnu")
     @verify_out_precision()
@@ -2243,12 +2271,16 @@ class PopulationExtractor(IntegratedParametricExtractor):
             tuple:
                 The Sed of each population and the integrated Sed.
         """
+        # Resolve the requested output precision
         out_dtype = resolve_out_dtype(out_dtype)
+
+        # If nthreads is -1 then use all available threads
         if nthreads == -1:
             nthreads = os.cpu_count()
 
         # A single population's emission is the integrated emission, which
-        # is cheaper to compute than a one row dense product
+        # is cheaper to compute than a one row dense product (copied so the
+        # two Seds don't share a buffer, scaling both would double count)
         if emitter.npop == 1:
             integrated_sed = IntegratedParametricExtractor.generate_lnu(
                 self,
@@ -2262,17 +2294,17 @@ class PopulationExtractor(IntegratedParametricExtractor):
                 out_dtype=out_dtype,
             )
             return (
-                Sed(model.lam, integrated_sed.lnu[None, :]),
+                Sed(model.lam, integrated_sed.lnu.reshape(1, -1).copy()),
                 integrated_sed,
             )
 
         # Otherwise the integrated emission is the sum of the populations',
         # which is far cheaper than reading the grid again
-        spec = self._get_population_spectra(
+        (spec,) = self._get_population_spectra(
             emitter,
             model,
             mask,
-            self._spectra_grid,
+            (self._spectra_grid,),
             lam_mask,
             nthreads,
             do_grid_check,
@@ -2335,7 +2367,10 @@ class PopulationExtractor(IntegratedParametricExtractor):
                 The LineCollection of each population and the integrated
                 LineCollection.
         """
+        # Resolve the requested output precision
         out_dtype = resolve_out_dtype(out_dtype)
+
+        # If nthreads is -1 then use all available threads
         if nthreads == -1:
             nthreads = os.cpu_count()
 
@@ -2363,21 +2398,11 @@ class PopulationExtractor(IntegratedParametricExtractor):
             )
 
         # Otherwise the integrated lines are the sum of the populations'
-        lum = self._get_population_spectra(
+        lum, cont = self._get_population_spectra(
             emitter,
             model,
             mask,
-            self._line_lum_grid,
-            lam_mask,
-            nthreads,
-            do_grid_check,
-            out_dtype,
-        )
-        cont = self._get_population_spectra(
-            emitter,
-            model,
-            mask,
-            self._line_cont_grid,
+            (self._line_lum_grid, self._line_cont_grid),
             lam_mask,
             nthreads,
             do_grid_check,

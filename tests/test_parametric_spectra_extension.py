@@ -5,6 +5,7 @@ import pytest
 from synthesizer.extensions.integrated_spectra import compute_integrated_sed
 from synthesizer.extensions.parametric_spectra import (
     compute_integrated_parametric_sed,
+    compute_parametric_weights,
     compute_population_seds,
 )
 
@@ -321,6 +322,60 @@ def test_population_seds_sum_to_integrated():
         np.testing.assert_allclose(pop_specs[ipop], single)
 
 
+def _population_seds(masses, pop_weights=None):
+    """Compute the per population spectra on the wide test bins.
+
+    Args:
+        masses (np.ndarray):
+            The (npop, ...) bin masses.
+        pop_weights (np.ndarray):
+            Precomputed per population weights, or None.
+
+    Returns:
+        tuple:
+            The per population spectra and weights.
+    """
+    return compute_population_seds(
+        _grid_spectra(),
+        GRID_AXES,
+        _wide_edges(),
+        masses,
+        LOG_FLAGS,
+        (0, 1, 2),
+        (1.0, 1.0, 1.0),
+        1,
+        pop_weights,
+        None,
+        None,
+        None,
+    )
+
+
+def test_negative_masses_match_integrated():
+    """Negative masses must count in the population spectra too."""
+    # Make one bin mass negative, giving negative weights
+    edges = _wide_edges()
+    masses = _random_masses(edges, npop=2)
+    masses.flat[0] = -0.5
+
+    # The populations must still sum to the integrated spectrum
+    spec, _ = _bic(edges, masses)
+    pop_specs, _ = _population_seds(masses)
+    np.testing.assert_allclose(pop_specs.sum(axis=0), spec)
+
+
+def test_misshapen_weights_raise():
+    """Precomputed weights with the right size but wrong shape must raise."""
+    # Get valid weights then swap their leading axes
+    masses = _random_masses(_wide_edges(), npop=2)
+    _, pop_weights = _population_seds(masses)
+    swapped = np.ascontiguousarray(np.swapaxes(pop_weights, 0, 1))
+
+    # The swapped weights must be rejected
+    with pytest.raises(ValueError):
+        _population_seds(masses, swapped)
+
+
 @pytest.mark.parametrize("nthreads", [2, 4])
 def test_threads_match_serial(nthreads):
     """Threaded results must match the serial results.
@@ -618,3 +673,31 @@ def test_invalid_inputs_name_the_axis():
             None,
             ("log10ages", "log10metallicities", "x"),
         )
+
+
+def test_point_between_adjacent_float32_grid_points():
+    """A float64 point must not be rounded onto a float32 grid point.
+
+    The grid points are one float32 step apart, so rounding the point to
+    float32 would move it onto a grid point and into the wrong interval.
+    """
+    # A float32 grid whose points are adjacent floats
+    eps = float(np.spacing(np.float32(1.0)))
+    grid = (np.array([1.0, 1.0 + eps, 1.0 + 2 * eps], dtype=np.float32),)
+
+    # Spread a unit mass point three quarters of the way to the second point
+    point = 1.0 + 0.75 * eps
+    weights = compute_parametric_weights(
+        grid,
+        (np.array([point, point]),),
+        np.ones((1, 1)),
+        (False,),
+        (0,),
+        (1.0,),
+        1,
+        None,
+        ("axis",),
+    )
+
+    # It must be split linearly between the two points bounding it
+    np.testing.assert_allclose(weights, [0.25, 0.75, 0.0])
