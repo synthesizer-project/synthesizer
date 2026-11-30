@@ -581,6 +581,33 @@ class BaseGalaxy:
                         emitter=self,
                     )
 
+        # Do we have gas?
+        if self.gas is not None:
+            # Loop over all gas lines
+            for line in self.gas.lines.values():
+                # Calculate the observed lines
+                line.get_flux(
+                    cosmo=cosmo,
+                    z=self.redshift,
+                    igm=igm,
+                    nthreads=nthreads,
+                    out_dtype=out_dtype,
+                    emitter=self,
+                )
+
+            # Loop over all gas particle lines
+            if getattr(self.gas, "particle_lines", None) is not None:
+                for line in self.gas.particle_lines.values():
+                    # Calculate the observed lines
+                    line.get_flux(
+                        cosmo=cosmo,
+                        z=self.redshift,
+                        igm=igm,
+                        nthreads=nthreads,
+                        out_dtype=out_dtype,
+                        emitter=self,
+                    )
+
     def get_spectra_combined(self):
         """Combine all common spectra from components onto the galaxy.
 
