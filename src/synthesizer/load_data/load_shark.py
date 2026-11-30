@@ -196,12 +196,12 @@ def load_SHARK(
             masses = np.zeros((ncomp * delta_t.size, 2 * log10zs.size - 1))
             masses[np.flatnonzero(keep), ::2] = m[keep, None] * zw
             stars = ParametricStars.from_binned(
-                grid.log10ages,
-                grid.metallicities,
                 age_edges,
                 metal_edges,
                 masses.reshape(ncomp, delta_t.size, -1),
                 names=list(components),
+                log10ages=grid.log10ages,
+                metallicities=grid.metallicities,
             )
 
         galaxy_cls = (

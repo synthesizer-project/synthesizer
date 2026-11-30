@@ -1478,12 +1478,12 @@ class Stars(StarsComponent):
     @timed("ParametricStars.from_binned")
     def from_binned(
         cls,
-        log10ages,
-        metallicities,
         age_edges,
         metallicity_edges,
         masses,
         names=None,
+        log10ages=None,
+        metallicities=None,
         **kwargs,
     ):
         """Create a Stars from binned masses, e.g. the output of a SAM.
@@ -1493,11 +1493,11 @@ class Stars(StarsComponent):
         onto the axes. A zero width bin (an edge repeated) is a single value,
         e.g. a single metallicity for the mass formed in an age bin.
 
+        The age and metallicity axes are only used to view the bins (the sfzh
+        property, plots and get_sfzh), and default to the distinct positive
+        bin edges.
+
         Args:
-            log10ages (np.ndarray of float):
-                The log10 age axis (used for the sfzh view and plots).
-            metallicities (np.ndarray of float):
-                The metallicity axis (used for the sfzh view and plots).
             age_edges (unyt_array/np.ndarray of float):
                 The age bin edges (in years if unitless), either increasing or
                 decreasing (as lookback time bins often are).
@@ -1509,6 +1509,12 @@ class Stars(StarsComponent):
                 (npop, n_age_bins, n_metallicity_bins) for several.
             names (list of str):
                 A name for each population.
+            log10ages (np.ndarray of float):
+                The log10 age axis to view the bins on, defaults to the log10
+                of the distinct positive age edges.
+            metallicities (np.ndarray of float):
+                The metallicity axis to view the bins on, defaults to the
+                distinct positive metallicity edges.
             **kwargs (dict):
                 Any other arguments for the Stars, e.g. per population
                 parameters such as tau_v (one value per population).
@@ -1520,8 +1526,8 @@ class Stars(StarsComponent):
         Raises:
             InconsistentArguments:
                 If a mass is given, the masses don't match the edges, the
-                edges aren't monotonic or the names don't match the
-                populations.
+                edges aren't monotonic, the names don't match the
+                populations or there are too few edges to default an axis.
         """
         # The mass is set by the bins, so it can't also be given
         for name in ("initial_mass", "surviving_mass"):
@@ -1574,6 +1580,19 @@ class Stars(StarsComponent):
         ):
             raise exceptions.InconsistentArguments(
                 "The bin edges must be monotonic."
+            )
+
+        # Default the axes to the distinct positive edges (an axis needs at
+        # least two points)
+        if log10ages is None:
+            log10ages = np.log10(np.unique(age_edges[age_edges > 0]))
+        if metallicities is None:
+            metallicities = np.unique(metallicity_edges[metallicity_edges > 0])
+        if len(log10ages) < 2 or len(metallicities) < 2:
+            raise exceptions.InconsistentArguments(
+                "The bin edges have fewer than two distinct positive values "
+                "along an axis, pass log10ages and metallicities to view "
+                "the bins on."
             )
 
         # Make the Stars and give it the bins (the dummy SFZH only sets up

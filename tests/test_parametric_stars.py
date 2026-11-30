@@ -2225,11 +2225,11 @@ class TestFromBinned:
         masses = np.zeros((4, z_edges.size - 1))
         masses[np.arange(4), 2 * np.arange(4)] = bin_masses
         binned = Stars.from_binned(
-            test_grid.log10ages,
-            test_grid.metallicities,
             self.EDGES,
             z_edges,
             masses,
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
         )
 
         constant = None
@@ -2263,13 +2263,13 @@ class TestFromBinned:
         # Bin three named populations with their own tau_v
         masses = np.random.default_rng(5).random((3, 4, 2))
         stars = Stars.from_binned(
-            test_grid.log10ages,
-            test_grid.metallicities,
             self.EDGES,
             np.array([0.001, 0.01, 0.03]),
             masses,
             names=["a", "b", "c"],
             tau_v=np.array([0.1, 0.2, 0.3]),
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
         )
 
         # Each population keeps its own parameters and mass
@@ -2287,11 +2287,11 @@ class TestFromBinned:
                 The test grid fixture.
         """
         stars = Stars.from_binned(
-            test_grid.log10ages,
-            test_grid.metallicities,
             (self.EDGES / 1e6).astype(np.float32) * Myr,
             self.METALS.astype(np.float32),
             np.ones((4, 3), dtype=np.float32) * Msun,
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
         )
 
         # The edges are in yr and everything is double precision
@@ -2304,6 +2304,26 @@ class TestFromBinned:
         # So the extraction accepts them
         stars.get_spectra(IncidentEmission(test_grid))
 
+    def test_default_axes(self):
+        """The axes default to the distinct positive bin edges."""
+        # Lookback edges ending at zero with zero width metallicity bins
+        stars = Stars.from_binned(
+            self.EDGES,
+            np.repeat(self.METALS[:2], 2),
+            np.ones((4, 3)),
+        )
+
+        # The axes are the positive edges, and the view holds all the mass
+        np.testing.assert_allclose(stars.log10ages, np.log10(self.EDGES[::-1]))
+        np.testing.assert_allclose(stars.metallicities, self.METALS[:2])
+        np.testing.assert_allclose(stars.sfzh.sum(), 12.0)
+
+        # Too few distinct edges to make an axis must raise
+        with pytest.raises(exceptions.InconsistentArguments):
+            Stars.from_binned(
+                np.array([0.0, 1e7]), np.array([0.01, 0.01]), np.ones((1, 1))
+            )
+
     def test_bad_shapes_raise(self, test_grid):
         """Masses must match the edges.
 
@@ -2313,11 +2333,11 @@ class TestFromBinned:
         """
         with pytest.raises(exceptions.InconsistentArguments):
             Stars.from_binned(
-                test_grid.log10ages,
-                test_grid.metallicities,
                 self.EDGES,
                 np.array([0.001, 0.01]),
                 np.ones((3, 1)),
+                log10ages=test_grid.log10ages,
+                metallicities=test_grid.metallicities,
             )
 
 
@@ -2771,11 +2791,11 @@ class TestPopulationEdgeCases:
         age_edges = np.array([10.0, 1.0, 0.0]) * Myr
         masses = np.array([[1.0], [2.0]]) * 1e30 * kg
         stars = Stars.from_binned(
-            test_grid.log10ages,
-            test_grid.metallicities,
             age_edges,
             np.array([0.001, 0.02]),
             masses,
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
         )
 
         # The inputs are unchanged
@@ -2801,10 +2821,10 @@ class TestPopulationEdgeCases:
         """
         with pytest.raises(exceptions.InconsistentArguments):
             Stars.from_binned(
-                test_grid.log10ages,
-                test_grid.metallicities,
                 np.array([0.0, 1e7]),
                 np.array([0.001, 0.02]),
                 np.ones((1, 1)),
                 initial_mass=1e9 * Msun,
+                log10ages=test_grid.log10ages,
+                metallicities=test_grid.metallicities,
             )

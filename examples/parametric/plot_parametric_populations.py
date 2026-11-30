@@ -192,7 +192,9 @@ for label in ("incident", "young", "dusty"):
 # leading population axis, the populations are named with ``names``, and any
 # per population parameters are given as one value per population. A
 # repeated edge is a zero width bin, here giving each population's mass a
-# single metallicity.
+# single metallicity. The axes the bins are viewed on (e.g. by the ``sfzh``
+# property) default to the distinct bin edges, or can be passed as
+# ``log10ages`` and ``metallicities``.
 
 age_edges = np.array([0, 1e7, 1e8, 1e9, 1e10])
 metal_edges = np.array([0.001, 0.001, 0.01, 0.01, 0.03, 0.03])
@@ -204,8 +206,6 @@ masses[0, :, 0] = [1e8, 1e9, 1e9, 1e9]
 masses[1, :, 4] = [0, 0, 1e9, 5e9]
 
 binned = Stars.from_binned(
-    grid.log10ages,
-    grid.metallicities,
     age_edges,
     metal_edges,
     masses * Msun,
