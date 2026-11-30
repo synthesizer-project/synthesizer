@@ -2292,12 +2292,14 @@ class Stars(StarsComponent):
             unyt_quantity:
                 The average SFR over the specified time range in Msun/yr.
         """
-        # Support unyt quantities in t_range
-        t_start, t_end = t_range
-        if hasattr(t_start, "to"):
-            t_start = t_start.to("yr").value
-        if hasattr(t_end, "to"):
-            t_end = t_end.to("yr").value
+        # Support unyt quantities in t_range (converting the scalars without
+        # touching the caller's quantities)
+        t_start, t_end = (
+            float(t.ndview) * get_attr_unit_conversion(t.units, yr)
+            if isinstance(t, unyt_quantity)
+            else t
+            for t in t_range
+        )
         if t_start >= t_end:
             raise ValueError("Start of t_range must be less than its end.")
 
