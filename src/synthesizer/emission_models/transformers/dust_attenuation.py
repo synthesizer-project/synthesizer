@@ -467,7 +467,7 @@ class PowerLaw(AttenuationLaw):
 
         Args:
             lam (float/np.ndarray of float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths.
 
         Returns:
@@ -485,7 +485,7 @@ class PowerLaw(AttenuationLaw):
 
         Args:
             lam (float/np.ndarray of float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths.
 
         Returns:
@@ -674,7 +674,7 @@ class Calzetti2000(AttenuationLaw):
 
         Args:
             lam (float/np.ndarray of float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
 
         Returns:
@@ -697,7 +697,7 @@ class Calzetti2000(AttenuationLaw):
 
         Args:
             lam (float/array-like, float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
 
         Returns:
@@ -767,7 +767,7 @@ class MWN18(AttenuationLaw):
 
         Args:
             lam (float/array, float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
             interp (str):
                 The type of interpolation to use. Can be 'linear', 'nearest',
@@ -805,7 +805,7 @@ class MWN18(AttenuationLaw):
 
         Args:
             lam (float/array, float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
             interp (str):
                 The type of interpolation to use. Can be 'linear', 'nearest',
@@ -948,7 +948,7 @@ class GrainModels(AttenuationLaw):
 
         Args:
             lam (float/np.ndarray of float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
 
             interp (str):
@@ -974,7 +974,7 @@ class GrainModels(AttenuationLaw):
 
         Args:
             lam (float/array-like, float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
             interp (str):
                 The type of interpolation to use. Can be 'linear', 'nearest',
@@ -1177,7 +1177,7 @@ class ParametricLi08(AttenuationLaw):
 
         Args:
             lam (float/np.ndarray of float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
 
         Returns:
@@ -1200,7 +1200,7 @@ class ParametricLi08(AttenuationLaw):
 
         Args:
             lam (float/array-like, float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
 
         Returns:
@@ -1744,6 +1744,9 @@ class DraineLiGrainCurves(AttenuationLaw):
             The grid to read the dust opacities from.
         populations (dict):
             The populations of each material, as passed in.
+        curve_type (str):
+            The grid group the opacities were read from,
+            "extinction_curves" or "attenuation_curves".
     """
 
     @timed("DraineLiGrainCurves.__init__")
@@ -1838,7 +1841,7 @@ class DraineLiGrainCurves(AttenuationLaw):
         """Return a string representation of the DraineLiGrainCurves object."""
         names = [pop["column"] for pop in self._populations]
         return (
-            f"DraineLiGrainCurves(grid_names={self.grid_names}, "
+            f"DraineLiGrainCurves(grid={self.grid.grid_name}, "
             f"curve_type={self.curve_type}, populations={names})"
         )
 
@@ -2259,16 +2262,16 @@ class DraineLiGrainCurves(AttenuationLaw):
                 An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
             **params:
-                Dust column density sigmalos_{material}_{name} (in
-                Msun/pc**2 units) and the size parameters named by strings in
-                populations (in the axis units if unitless), each a scalar
-                or one value per particle.
+                Dust column density sigmalos_{material}_{name} (mass per
+                area with units, e.g. Msun/pc**2) and the size parameters
+                named by strings in populations (in the axis units if
+                unitless), each a scalar or one value per particle.
 
         Returns:
-            optical depth (unyt_array, float)
-                The optical depth at the given wavlength ((N_dtg, N_lambda)
-                if sigmalos input is array-like, otherwise shape (N_lambda,)).
-                Dimensionless
+            np.ndarray
+                The (dimensionless) optical depth at the given wavelengths,
+                shape (N_particles, N_lambda) if any parameter is array-like,
+                otherwise (N_lambda,).
         """
         params = self._gather_params(params)
         active = [
@@ -2339,7 +2342,7 @@ class DraineLiGrainCurves(AttenuationLaw):
                 )
                 for axis, value in pop["values"].items()
             }
-            kappa = self._interpolate(grid, pop, values, valid)
+            kappa = self._interpolate_opacities(grid, pop, values, valid)
             tau += column[:, np.newaxis] * kappa
 
         if tau.shape[0] == 1:
@@ -2356,7 +2359,7 @@ class DraineLiGrainCurves(AttenuationLaw):
 
         Args:
             lam (unyt_array):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
             **params:
                 The dust columns and size parameters, as in get_tau_at_lam.
