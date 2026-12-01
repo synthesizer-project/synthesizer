@@ -6,316 +6,459 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pytest
-from unyt import Msun, angstrom, cm, g, pc
+from unyt import Msun, angstrom, cm, g, pc, um
 
 from synthesizer import exceptions
 from synthesizer.emission_models.transformers.dust_attenuation import (
     MWN18,
     DraineLiGrainCurves,
 )
+from synthesizer.grid import Grid
+
+LAMS = np.array([1000.0, 2000.0, 3000.0])
+# Base mass opacity (cm^2/g) at the three wavelengths
+KAPPA = np.array([3.0e4, 2.0e4, 1.0e4])
 
 
-def _write_draine_li_grid(path: Path, log_on_read=False):
-    """Write a minimal attenuation grid in the standard Grid format."""
+def _write_opacity_grid(path: Path, axes, kappa, materials=("silicate",)):
+    """Write a minimal mass-opacity grid in the Grid layout.
+
+    Args:
+        path (Path): The output file.
+        axes (dict): Axis name -> (values, units, log_on_read).
+        kappa (np.ndarray): Extinction kappa, shape (*axes, nlam). The
+            attenuation curves are half of it.
+        materials (tuple): The materials (datasets) to write.
+    """
+    with h5py.File(path, "w") as hdf:
+        hdf.attrs["axes"] = np.array(list(axes), dtype=object)
+        model = hdf.create_group("Model")
+        model.attrs["opacity_units"] = "cm**2/g"
+        group = hdf.create_group("axes")
+        for name, (values, units, log) in axes.items():
+            dset = group.create_dataset(name, data=np.asarray(values))
+            dset.attrs["Units"] = units
+            dset.attrs["log_on_read"] = log
+        wav = hdf.create_dataset("wavelength", data=LAMS)
+        wav.attrs["Units"] = "Angstrom"
+        for curve_type, scale in (("extinction", 1.0), ("attenuation", 0.5)):
+            curves = hdf.create_group(f"{curve_type}_curves")
+            curves["wavelength"] = h5py.SoftLink("/wavelength")
+            for material in materials:
+                dset = curves.create_dataset(material, data=scale * kappa)
+                dset.attrs["Units"] = "cm**2/g"
+
+
+def _lognormal_kappa():
+    """Kappa on a 2x2 (a, sigma) grid, linear in log10(a) and sigma."""
+    factor = np.array([[1.0, 3.0], [2.0, 4.0]])  # [a index, sigma index]
+    return factor[..., None] * KAPPA
+
+
+@pytest.fixture
+def lognormal_grid(tmp_path):
+    """A lognormal grid with a = [0.01, 0.1] um and sigma = [0.5, 1.0]."""
+    path = tmp_path / "lognormal_grid.hdf5"
+    _write_opacity_grid(
+        path,
+        {
+            "a": ([0.01, 0.1], "um", True),
+            "sigma": ([0.5, 1.0], "dimensionless", False),
+        },
+        _lognormal_kappa(),
+        materials=("silicate", "graphite"),
+    )
+    return path
+
+
+@pytest.fixture
+def powerlaw_grid(tmp_path):
+    """A power-law grid with an empty (NaN) cell at a_min = a_max."""
+    kappa = np.ones((2, 2))[..., None] * KAPPA
+    kappa[1, 0] = np.nan  # a_min = 0.01 >= a_max = 0.01
+    path = tmp_path / "powerlaw_grid.hdf5"
+    _write_opacity_grid(
+        path,
+        {
+            "a_min": ([0.001, 0.01], "um", True),
+            "a_max": ([0.01, 0.1], "um", True),
+        },
+        kappa,
+        materials=("silicate", "graphite"),
+    )
+    return path
+
+
+def _tau(kappa, column):
+    """Optical depth of kappa (cm^2/g) for a column in Msun/pc^2."""
+    return kappa * (column * Msun / pc**2).to(g / cm**2).value
+
+
+def _grid(path, **kwargs):
+    """Load a test grid."""
+    return Grid(path.stem, str(path.parent), ignore_lines=True, **kwargs)
+
+
+def test_grid_reads_requested_spectra_group(lognormal_grid):
+    """Grid(spectra_group=...) reads the requested curve group."""
+    ext = _grid(lognormal_grid)
+    att = _grid(lognormal_grid, spectra_group="attenuation_curves")
+    np.testing.assert_allclose(
+        att.spectra["silicate"], 0.5 * ext.spectra["silicate"]
+    )
+    with pytest.raises(exceptions.GridError):
+        _grid(lognormal_grid, spectra_group="missing_curves")
+
+
+def test_draine_li_required_params(lognormal_grid):
+    """A column per population, then each distinct string once."""
+    curve = DraineLiGrainCurves(
+        _grid(lognormal_grid),
+        {
+            "silicate": {
+                "names": ["small", "large"],
+                "a": [0.01, "sil_a"],
+                "sigma": "dust_sigma",
+            },
+            "graphite": {"names": ["small"], "a": 0.01, "sigma": "dust_sigma"},
+        },
+    )
+    assert curve._required_params == [
+        "sigmalos_silicate_small",
+        "sigmalos_silicate_large",
+        "sigmalos_graphite_small",
+        "dust_sigma",
+        "sil_a",
+    ]
+    assert curve.curve_type == "extinction_curves"
+
+
+def test_draine_li_fixed_populations_at_grid_nodes(lognormal_grid):
+    """Fixed populations give kappa times the dust column at grid nodes."""
+    curve = DraineLiGrainCurves(
+        _grid(lognormal_grid),
+        {
+            "silicate": {
+                "names": ["small", "large"],
+                "a": [0.01, 0.1] * um,
+                "sigma": [1.0, 0.5],
+            }
+        },
+    )
+    kappa = _lognormal_kappa()
+    tau = curve.get_tau_at_lam(
+        LAMS * angstrom,
+        sigmalos_silicate_small=np.array([0.1, 0.0]) * Msun / pc**2,
+        sigmalos_silicate_large=np.array([0.0, 0.2]) * Msun / pc**2,
+    )
+    expected = np.vstack([_tau(kappa[0, 1], 0.1), _tau(kappa[1, 0], 0.2)])
+    np.testing.assert_allclose(tau, expected, rtol=1e-6)
+
+
+def test_draine_li_values_with_and_without_units(lognormal_grid):
+    """Unitless values are in the axis units; others are converted."""
+    grid = _grid(lognormal_grid)
+    column = dict(sigmalos_silicate_s=0.1 * Msun / pc**2)
+    expected = DraineLiGrainCurves(
+        grid, {"silicate": {"names": ["s"], "a": 0.01, "sigma": 0.5}}
+    ).get_tau_at_lam(LAMS * angstrom, **column)
+    for a in (0.01 * um, 100.0 * angstrom, [0.01 * um], np.array([0.01])):
+        curve = DraineLiGrainCurves(
+            grid, {"silicate": {"names": ["s"], "a": a, "sigma": 0.5}}
+        )
+        np.testing.assert_allclose(
+            curve.get_tau_at_lam(LAMS * angstrom, **column), expected
+        )
+
+
+def test_draine_li_per_particle_sizes(lognormal_grid):
+    """Strings read per-particle sizes, interpolated in log10(a), sigma."""
+    curve = DraineLiGrainCurves(
+        _grid(lognormal_grid),
+        {"silicate": {"names": ["main"], "a": "sil_a", "sigma": "sil_sigma"}},
+    )
+    kappa = _lognormal_kappa()
+    tau = curve.get_tau_at_lam(
+        LAMS * angstrom,
+        sigmalos_silicate_main=np.array([0.1, 0.2, 0.1]) * Msun / pc**2,
+        sil_a=np.array([0.01, 0.1, 10**-1.5]) * um,
+        sil_sigma=np.array([1.0, 0.5, 0.75]),
+    )
+    expected = np.vstack(
+        [
+            _tau(kappa[0, 1], 0.1),
+            _tau(kappa[1, 0], 0.2),
+            _tau(2.5 * KAPPA, 0.1),
+        ]
+    )
+    np.testing.assert_allclose(tau, expected, rtol=1e-6)
+
+
+def test_draine_li_attenuation_curves(lognormal_grid):
+    """A grid loaded from attenuation_curves gives attenuation opacities."""
+    populations = {"silicate": {"names": ["main"], "a": 0.01, "sigma": 0.5}}
+    ext = DraineLiGrainCurves(_grid(lognormal_grid), populations)
+    att = DraineLiGrainCurves(
+        _grid(lognormal_grid, spectra_group="attenuation_curves"),
+        populations,
+    )
+    assert att.curve_type == "attenuation_curves"
+    column = dict(sigmalos_silicate_main=0.1 * Msun / pc**2)
+    np.testing.assert_allclose(
+        att.get_tau_at_lam(LAMS * angstrom, **column),
+        0.5 * ext.get_tau_at_lam(LAMS * angstrom, **column),
+    )
+
+
+def test_draine_li_populations_sum_and_single_population_calls(lognormal_grid):
+    """Populations add up, and one can be evaluated on its own."""
+    curve = DraineLiGrainCurves(
+        _grid(lognormal_grid),
+        {
+            "silicate": {"names": ["s"], "a": 0.01, "sigma": 0.5},
+            "graphite": {"names": ["g"], "a": "gra_a", "sigma": 1.0},
+        },
+    )
+    sil = dict(sigmalos_silicate_s=0.1 * Msun / pc**2)
+    gra = dict(sigmalos_graphite_g=0.3 * Msun / pc**2, gra_a=0.1 * um)
+    lam = LAMS * angstrom
+    np.testing.assert_allclose(
+        curve.get_tau_at_lam(lam, **sil, **gra),
+        curve.get_tau_at_lam(lam, **sil) + curve.get_tau_at_lam(lam, **gra),
+    )
+
+    # A column without the strings its population needs, unknown names
+    # and no column at all
+    with pytest.raises(exceptions.MissingArgument, match="gra_a"):
+        curve.get_tau_at_lam(lam, sigmalos_graphite_g=0.3 * Msun / pc**2)
+    with pytest.raises(exceptions.InconsistentArguments, match="Unknown"):
+        curve.get_tau_at_lam(lam, **sil, silicate_s_a=0.1)
+    with pytest.raises(exceptions.MissingArgument, match="at least one"):
+        curve.get_tau_at_lam(lam, gra_a=0.1 * um)
+
+
+def test_draine_li_masks_zero_nan_and_negative_columns(lognormal_grid):
+    """Zero, NaN and negative columns contribute no optical depth."""
+    curve = DraineLiGrainCurves(
+        _grid(lognormal_grid),
+        {"silicate": {"names": ["main"], "a": 0.01, "sigma": 0.5}},
+    )
+    tau = curve.get_tau_at_lam(
+        LAMS * angstrom,
+        sigmalos_silicate_main=np.array([0.1, 0.0, np.nan, -0.1])
+        * Msun
+        / pc**2,
+    )
+    np.testing.assert_allclose(tau[0], _tau(KAPPA, 0.1), rtol=1e-6)
+    np.testing.assert_array_equal(tau[1:], 0.0)
+
+    with pytest.raises(exceptions.InconsistentArguments, match="units"):
+        curve.get_tau_at_lam(LAMS * angstrom, sigmalos_silicate_main=0.1)
+
+
+def test_draine_li_warns_and_clamps_outside_axes(lognormal_grid):
+    """Values outside the axes warn and are clamped to the axis edges."""
+    grid = _grid(lognormal_grid)
+    with pytest.warns(RuntimeWarning, match="a=0.001, sigma=0.5"):
+        fixed = DraineLiGrainCurves(
+            grid, {"silicate": {"names": ["m"], "a": 0.001, "sigma": 0.5}}
+        )
+    column = 0.1 * Msun / pc**2
+    np.testing.assert_allclose(
+        fixed.get_tau_at_lam(LAMS * angstrom, sigmalos_silicate_m=column),
+        _tau(KAPPA, 0.1),
+        rtol=1e-6,
+    )
+
+    curve = DraineLiGrainCurves(
+        grid, {"silicate": {"names": ["m"], "a": "sil_a", "sigma": 0.5}}
+    )
+    with pytest.warns(RuntimeWarning, match="50.00% of the particles"):
+        tau = curve.get_tau_at_lam(
+            LAMS * angstrom,
+            sigmalos_silicate_m=np.array([0.1, 0.1]) * Msun / pc**2,
+            sil_a=np.array([0.001, 0.01]) * um,
+        )
+    np.testing.assert_allclose(tau[0], tau[1])
+
+
+def test_draine_li_raises_next_to_nan_cells(powerlaw_grid):
+    """Sizes interpolating from empty (NaN) cells raise."""
+    grid = _grid(powerlaw_grid)
+    curve = DraineLiGrainCurves(
+        grid, {"silicate": {"names": ["mrn"], "a_min": 0.001, "a_max": 0.1}}
+    )
+    np.testing.assert_allclose(
+        curve.get_tau_at_lam(
+            LAMS * angstrom, sigmalos_silicate_mrn=0.1 * Msun / pc**2
+        ),
+        _tau(KAPPA, 0.1),
+        rtol=1e-6,
+    )
+
+    # Fixed sizes are checked at construction, per-particle ones per call
+    with pytest.raises(exceptions.InconsistentArguments, match="NaN"):
+        DraineLiGrainCurves(
+            grid,
+            {"silicate": {"names": ["m"], "a_min": 0.005, "a_max": 0.03}},
+        )
+    curve = DraineLiGrainCurves(
+        grid, {"silicate": {"names": ["m"], "a_min": "lo", "a_max": 0.03}}
+    )
+    with pytest.raises(exceptions.InconsistentArguments, match="NaN"):
+        curve.get_tau_at_lam(
+            LAMS * angstrom,
+            sigmalos_silicate_m=0.1 * Msun / pc**2,
+            lo=0.005 * um,
+        )
+
+
+@pytest.mark.parametrize(
+    "populations, message",
+    [
+        ({}, "Provide `populations`"),
+        ({"pahionised": {"names": ["p"]}}, "has no pahionised"),
+        ({"silicate": ["small"]}, "must be a dict"),
+        ({"silicate": {"a": 0.1, "sigma": 0.5}}, "non-empty list"),
+        (
+            {"silicate": {"names": "small", "a": 0.1, "sigma": 0.5}},
+            "non-empty list",
+        ),
+        (
+            {"silicate": {"names": ["s", "s"], "a": 0.1, "sigma": 0.5}},
+            "repeated",
+        ),
+        (
+            {"silicate": {"names": ["1st"], "a": 0.1, "sigma": 0.5}},
+            "identifier",
+        ),
+        ({"silicate": {"names": ["s"], "a": 0.1}}, "missing \\['sigma'\\]"),
+        (
+            {"silicate": {"names": ["s"], "a": 0.1, "sigma": 0.5, "b": 1}},
+            "unknown \\['b'\\]",
+        ),
+        (
+            {"silicate": {"names": ["s"], "a": [0.1, 0.2], "sigma": 0.5}},
+            "2 values for 1",
+        ),
+        (
+            {"silicate": {"names": ["s"], "a": -0.1, "sigma": 0.5}},
+            "finite and positive",
+        ),
+        (
+            {"silicate": {"names": ["s"], "a": 0.1, "sigma": [None]}},
+            "must be a number",
+        ),
+        (
+            {"silicate": {"names": ["s"], "a": 0.1, "sigma": "grid"}},
+            "attribute of DraineLiGrainCurves",
+        ),
+        (
+            {"silicate": {"names": ["s"], "a": 0.1, "sigma": "sigmalos_x"}},
+            "looks like a dust column",
+        ),
+    ],
+)
+def test_draine_li_validates_populations(lognormal_grid, populations, message):
+    """Malformed populations raise clear errors."""
+    error = (exceptions.InconsistentArguments, exceptions.MissingArgument)
+    with pytest.raises(error, match=message):
+        DraineLiGrainCurves(_grid(lognormal_grid), populations)
+
+
+def test_draine_li_needs_a_mass_opacity_grid(tmp_path, lognormal_grid):
+    """Only Grid objects holding mass opacities are accepted."""
+    populations = {"silicate": {"names": ["s"], "a": 0.1, "sigma": 0.5}}
+    with pytest.raises(exceptions.InconsistentArguments, match="Grid"):
+        DraineLiGrainCurves(str(lognormal_grid), populations)
+
+    # This test is based on a grid with that is missing the
+    # required units attribute on the extinction curves
+    path = tmp_path / "different_units_grid.hdf5"
     with h5py.File(path, "w") as hdf:
         hdf.attrs["axes"] = np.array(["dtg"], dtype=object)
-        hdf.attrs["WeightVariable"] = "None"
-
-        axes = hdf.create_group("axes")
-        dtg = axes.create_dataset("dtg", data=np.array([0.1, 0.2]))
-        dtg.attrs["Units"] = "dimensionless"
-        dtg.attrs["log_on_read"] = log_on_read
-
-        spectra = hdf.create_group("spectra")
-        wavelength = spectra.create_dataset(
-            "wavelength", data=np.array([1000.0, 2000.0, 3000.0])
-        )
-        wavelength.attrs["Units"] = "Å"
-        spectra.create_dataset(
-            "graphite_a0.01um",
-            data=np.array([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0]]),
-        )
-        spectra.create_dataset(
-            "silicate_a0.1um",
-            data=np.array([[0.5, 1.0, 1.5], [1.0, 2.0, 3.0]]),
-        )
-
-
-@pytest.fixture
-def draine_li_grid(tmp_path):
-    """Create a temporary Draine-Li attenuation grid."""
-    grid_path = tmp_path / "draine_li_test_grid.hdf5"
-    _write_draine_li_grid(grid_path)
-    return grid_path
-
-
-@pytest.fixture
-def draine_li_log_grid(tmp_path):
-    """Create a temporary Draine-Li attenuation grid with log dtg."""
-    grid_path = tmp_path / "draine_li_log_test_grid.hdf5"
-    _write_draine_li_grid(grid_path, log_on_read=True)
-    return grid_path
-
-
-def _curve_to_tau(curve, hydrogen_col):
-    """Convert a curve in mag cm^2 / H to optical depth."""
-    mu = 1.4
-    m_h = 1.6738e-24 * g
-    gas_mass_per_h = (mu * m_h).to(Msun)
-    return (
-        (((curve / 1.086) * cm**2).to(pc**2) / gas_mass_per_h) * hydrogen_col
-    ).value
-
-
-def test_draine_li_uses_grid_extraction(draine_li_grid):
-    """Particle extraction reproduces the expected attenuation curves."""
-    dust_curve = DraineLiGrainCurves(
-        lam=np.array([1500.0, 2500.0]) * angstrom,
-        grid_name=draine_li_grid.name,
-        grid_dir=draine_li_grid.parent,
-        grain_dict={"graphite": [0.01], "silicate": [0.1]},
-    )
-
-    sigmalos_h = np.array([1.0, 1.0]) * Msun / pc**2
-    graphite = np.array([0.14, 0.28]) * Msun / pc**2
-    silicate = np.array([0.14, 0.14]) * Msun / pc**2
-
-    tau = dust_curve.get_tau_at_lam(
-        np.array([1500.0, 2500.0]) * angstrom,
-        sigmalos_H=sigmalos_h,
-        sigmalos_graphite_a0p01um=graphite,
-        sigmalos_silicate_a0p1um=silicate,
-    )
-
-    expected = np.vstack(
-        [
-            _curve_to_tau(np.array([1.5, 2.5]), 1.0 * Msun / pc**2),
-            _curve_to_tau(np.array([3.0, 5.0]), 1.0 * Msun / pc**2),
-        ]
-    )
-    expected += np.vstack(
-        [
-            _curve_to_tau(np.array([0.75, 1.25]), 1.0 * Msun / pc**2),
-            _curve_to_tau(np.array([0.75, 1.25]), 1.0 * Msun / pc**2),
-        ]
-    )
-
-    np.testing.assert_allclose(tau, expected)
-
-
-def test_draine_li_masks_zero_and_nan_columns(draine_li_grid):
-    """Zero and NaN line-of-sight columns should contribute zero tau."""
-    dust_curve = DraineLiGrainCurves(
-        lam=np.array([1500.0, 2500.0]) * angstrom,
-        grid_name=draine_li_grid.name,
-        grid_dir=draine_li_grid.parent,
-        grain_dict={"graphite": [0.01], "silicate": [0.1]},
-    )
-
-    sigmalos_h = np.array([1.0, 0.0, np.nan, 1.0]) * Msun / pc**2
-    graphite = np.array([0.14, 0.14, 0.14, np.nan]) * Msun / pc**2
-    silicate = np.array([0.14, 0.14, 0.14, 0.14]) * Msun / pc**2
-
-    tau = dust_curve.get_tau_at_lam(
-        np.array([1500.0, 2500.0]) * angstrom,
-        sigmalos_H=sigmalos_h,
-        sigmalos_graphite_a0p01um=graphite,
-        sigmalos_silicate_a0p1um=silicate,
-    )
-
-    expected = np.zeros((4, 2))
-    expected[0] = _curve_to_tau(
-        np.array([1.5, 2.5]), 1.0 * Msun / pc**2
-    ) + _curve_to_tau(np.array([0.75, 1.25]), 1.0 * Msun / pc**2)
-    expected[3] = _curve_to_tau(np.array([0.75, 1.25]), 1.0 * Msun / pc**2)
-
-    np.testing.assert_allclose(tau, expected)
-    assert np.all(np.isfinite(tau))
-
-
-def test_draine_li_resamples_non_native_wavelengths(draine_li_grid):
-    """Non-native wavelength requests should use grid resampling."""
-    dust_curve = DraineLiGrainCurves(
-        lam=np.array([1500.0, 2500.0]) * angstrom,
-        grid_name=draine_li_grid.name,
-        grid_dir=draine_li_grid.parent,
-        grain_dict={"graphite": [0.01], "silicate": [0.1]},
-    )
-
-    tau = dust_curve.get_tau_at_lam(
-        np.array([1500.0, 2500.0]) * angstrom,
-        sigmalos_H=np.array([1.0, 1.0]) * Msun / pc**2,
-        sigmalos_graphite_a0p01um=np.array([0.14, 0.14]) * Msun / pc**2,
-        sigmalos_silicate_a0p1um=np.array([0.14, 0.14]) * Msun / pc**2,
-    )
-
-    expected = _curve_to_tau(
-        np.array([1.5, 2.5]), 1.0 * Msun / pc**2
-    ) + _curve_to_tau(np.array([0.75, 1.25]), 1.0 * Msun / pc**2)
-
-    np.testing.assert_allclose(tau, np.vstack([expected, expected]))
-
-
-def test_draine_li_resamples_scalar_wavelengths(draine_li_grid):
-    """Scalar wavelength requests should also use grid resampling."""
-    dust_curve = DraineLiGrainCurves(
-        lam=np.array([1500.0]) * angstrom,
-        grid_name=draine_li_grid.name,
-        grid_dir=draine_li_grid.parent,
-        grain_dict={"graphite": [0.01], "silicate": [0.1]},
-    )
-
-    tau = dust_curve.get_tau_at_lam(
-        np.array([1500.0]) * angstrom,
-        sigmalos_H=np.array([1.0, 1.0]) * Msun / pc**2,
-        sigmalos_graphite_a0p01um=np.array([0.14, 0.14]) * Msun / pc**2,
-        sigmalos_silicate_a0p1um=np.array([0.14, 0.14]) * Msun / pc**2,
-    )
-
-    expected = _curve_to_tau(
-        np.array([1.5]), 1.0 * Msun / pc**2
-    ) + _curve_to_tau(np.array([0.75]), 1.0 * Msun / pc**2)
-
-    np.testing.assert_allclose(tau, np.vstack([expected, expected]))
-
-
-def test_draine_li_supports_log10_dtg_grids(draine_li_log_grid):
-    """Logarithmic dtg extraction grids should work correctly."""
-    dust_curve = DraineLiGrainCurves(
-        lam=np.array([1500.0, 2500.0]) * angstrom,
-        grid_name=draine_li_log_grid.name,
-        grid_dir=draine_li_log_grid.parent,
-        grain_dict={"graphite": [0.01]},
-    )
-
-    tau = dust_curve.get_tau_at_lam(
-        np.array([1500.0, 2500.0]) * angstrom,
-        sigmalos_H=np.array([1.0, 1.0]) * Msun / pc**2,
-        sigmalos_graphite_a0p01um=np.array([0.14, 0.28]) * Msun / pc**2,
-    )
-
-    expected = np.vstack(
-        [
-            _curve_to_tau(np.array([1.5, 2.5]), 1.0 * Msun / pc**2),
-            _curve_to_tau(np.array([3.0, 5.0]), 1.0 * Msun / pc**2),
-        ]
-    )
-
-    np.testing.assert_allclose(tau, expected)
-
-
-def test_draine_li_ignores_negative_columns(draine_li_grid):
-    """Negative column densities are treated as non-contributing inputs."""
-    dust_curve = DraineLiGrainCurves(
-        lam=np.array([1000.0]) * angstrom,
-        grid_name=draine_li_grid.name,
-        grid_dir=draine_li_grid.parent,
-        grain_dict={"graphite": [0.01]},
-    )
-
-    tau = dust_curve.get_tau_at_lam(
-        np.array([1000.0]) * angstrom,
-        sigmalos_H=np.array([1.0, 1.0]) * Msun / pc**2,
-        sigmalos_graphite_a0p01um=np.array([-0.14, -0.14]) * Msun / pc**2,
-    )
-
-    np.testing.assert_allclose(tau, np.zeros((2, 1)))
-
-
-def test_draine_li_rejects_invalid_grid_axis(tmp_path):
-    """The attenuation grid must expose exactly one dtg-like axis."""
-    grid_path = tmp_path / "bad_draine_li_grid.hdf5"
-    with h5py.File(grid_path, "w") as hdf:
-        hdf.attrs["axes"] = np.array(["size"], dtype=object)
-        hdf.attrs["WeightVariable"] = "None"
-
-        axes = hdf.create_group("axes")
-        size = axes.create_dataset("size", data=np.array([0.1, 0.2]))
-        size.attrs["Units"] = "dimensionless"
-        size.attrs["log_on_read"] = False
-
-        spectra = hdf.create_group("spectra")
-        wavelength = spectra.create_dataset(
-            "wavelength", data=np.array([1000.0, 2000.0, 3000.0])
-        )
-        wavelength.attrs["Units"] = "Å"
-        spectra.create_dataset(
-            "graphite_a0.01um",
-            data=np.array([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0]]),
-        )
-
-    with pytest.raises(exceptions.UnimplementedFunctionality):
-        DraineLiGrainCurves(
-            lam=np.array([1000.0]) * angstrom,
-            grid_name=grid_path.name,
-            grid_dir=grid_path.parent,
-            grain_dict={"graphite": [0.01]},
-        )
-
-
-def test_draine_li_rejects_missing_component_grid(tmp_path):
-    """The attenuation grid must contain every requested grain component."""
-    grid_path = tmp_path / "missing_component_draine_li_grid.hdf5"
-    with h5py.File(grid_path, "w") as hdf:
-        hdf.attrs["axes"] = np.array(["dtg"], dtype=object)
-        hdf.attrs["WeightVariable"] = "None"
-
         axes = hdf.create_group("axes")
         dtg = axes.create_dataset("dtg", data=np.array([0.1, 0.2]))
         dtg.attrs["Units"] = "dimensionless"
         dtg.attrs["log_on_read"] = False
-
-        spectra = hdf.create_group("spectra")
-        wavelength = spectra.create_dataset(
-            "wavelength", data=np.array([1000.0, 2000.0, 3000.0])
-        )
-        wavelength.attrs["Units"] = "Å"
-        spectra.create_dataset(
-            "graphite_a0.01um",
-            data=np.array([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0]]),
-        )
-
-    with pytest.raises(exceptions.InconsistentArguments):
-        DraineLiGrainCurves(
-            lam=np.array([1000.0]) * angstrom,
-            grid_name=grid_path.name,
-            grid_dir=grid_path.parent,
-            grain_dict={"graphite": [0.01], "silicate": [0.1]},
-        )
+        curves = hdf.create_group("extinction_curves")
+        wav = curves.create_dataset("wavelength", data=LAMS)
+        wav.attrs["Units"] = "Angstrom"
+        curves.create_dataset("graphite_a0.01um", data=np.ones((2, 3)))
+    with pytest.raises(exceptions.InconsistentArguments, match="cm\\*\\*2/g"):
+        DraineLiGrainCurves(_grid(path), populations)
 
 
-def test_draine_li_tau_independent_of_hydrogen(draine_li_grid):
-    """Tau should depend only on dust column density, not hydrogen column."""
-    dust_curve = DraineLiGrainCurves(
-        lam=np.array([1500.0, 2500.0]) * angstrom,
-        grid_name=draine_li_grid.name,
-        grid_dir=draine_li_grid.parent,
-        grain_dict={"graphite": [0.01], "silicate": [0.1]},
+def test_draine_li_parameters_from_the_emitter(lognormal_grid):
+    """Columns and strings found by a model are applied to a copy."""
+    curve = DraineLiGrainCurves(
+        _grid(lognormal_grid),
+        {"silicate": {"names": ["main"], "a": 0.01, "sigma": "sil_sigma"}},
     )
+    lam = LAMS * angstrom
+    params = dict(sigmalos_silicate_main=0.1 * Msun / pc**2, sil_sigma=0.5)
+    tau = curve.get_tau_at_lam(lam, **params)
+    np.testing.assert_allclose(tau, _tau(KAPPA, 0.1), rtol=1e-6)
 
+    # As in an emission model: the parameters go to a copy of the curve
+    np.testing.assert_allclose(
+        curve.get_transmission(lam=lam, **params), np.exp(-tau)
+    )
+    assert not hasattr(curve, "sigmalos_silicate_main")
+    assert not hasattr(curve, "sil_sigma")
+
+
+def test_draine_li_resamples_wavelengths(lognormal_grid):
+    """Non-native and scalar wavelengths are interpolated."""
+    grid = _grid(lognormal_grid)
     lam = np.array([1500.0, 2500.0]) * angstrom
-    graphite = np.array([0.14, 0.14]) * Msun / pc**2
-    silicate = np.array([0.14, 0.14]) * Msun / pc**2
-
-    # Case 1: Base hydrogen column density
-    sigmalos_h_1 = np.array([1.0, 1.0]) * Msun / pc**2
-    tau_1 = dust_curve.get_tau_at_lam(
-        lam,
-        sigmalos_H=sigmalos_h_1,
-        sigmalos_graphite_a0p01um=graphite,
-        sigmalos_silicate_a0p1um=silicate,
+    curve = DraineLiGrainCurves(
+        grid,
+        {"silicate": {"names": ["main"], "a": 0.01, "sigma": 0.5}},
+        lam=lam,
     )
+    column = dict(sigmalos_silicate_main=0.1 * Msun / pc**2)
+    tau = curve.get_tau_at_lam(lam, **column)
+    np.testing.assert_allclose(tau, _tau(np.array([2.5e4, 1.5e4]), 0.1))
+    tau_1 = curve.get_tau_at_lam(1500.0 * angstrom, **column)
+    np.testing.assert_allclose(tau_1, _tau(np.array([2.5e4]), 0.1))
 
-    # Case 2: Half hydrogen column density (double the dust-to-gas ratio)
-    sigmalos_h_2 = np.array([0.5, 0.5]) * Msun / pc**2
-    tau_2 = dust_curve.get_tau_at_lam(
-        lam,
-        sigmalos_H=sigmalos_h_2,
-        sigmalos_graphite_a0p01um=graphite,
-        sigmalos_silicate_a0p1um=silicate,
+    # The user's grid is left alone
+    np.testing.assert_array_equal(grid.lam, LAMS)
+
+
+def test_draine_li_interpolates_linearly_in_wavelength(lognormal_grid):
+    """Scalar and array wavelengths agree, also on a fine wavelength grid."""
+    curve = DraineLiGrainCurves(
+        _grid(lognormal_grid),
+        {"silicate": {"names": ["main"], "a": 0.01, "sigma": 0.5}},
     )
+    column = dict(sigmalos_silicate_main=0.1 * Msun / pc**2)
+    fine = np.linspace(1000.0, 3000.0, 2001) * angstrom
+    tau = curve.get_tau_at_lam(fine, **column)
+    np.testing.assert_allclose(
+        tau, _tau(np.interp(fine.value, LAMS, KAPPA), 0.1), rtol=1e-6
+    )
+    for lam in (1234.0, 2500.0):
+        np.testing.assert_allclose(
+            curve.get_tau_at_lam(lam * angstrom, **column),
+            tau[np.argmin(np.abs(fine.value - lam))],
+            rtol=1e-6,
+        )
 
-    np.testing.assert_allclose(tau_1, tau_2)
+
+def test_draine_li_zero_outside_wavelength_range(lognormal_grid):
+    """Wavelengths outside the grid warn and get no optical depth."""
+    curve = DraineLiGrainCurves(
+        _grid(lognormal_grid),
+        {"silicate": {"names": ["main"], "a": 0.01, "sigma": 0.5}},
+    )
+    lam = np.array([500.0, 2000.0, 4000.0]) * angstrom
+    with pytest.warns(RuntimeWarning, match="2 of the 3 wavelengths"):
+        tau = curve.get_tau_at_lam(
+            lam, sigmalos_silicate_main=0.1 * Msun / pc**2
+        )
+    np.testing.assert_allclose(tau, [0.0, _tau(2.0e4, 0.1), 0.0])
 
 
 class TestParameterApplicationIsIsolated:
