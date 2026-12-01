@@ -147,7 +147,7 @@ def main():
     reprocessed_sed = build_reprocessed_sed(galaxy, grid)
 
     # Build the synthetic line-of-sight dust setups we want to compare.
-    dust_columns = make_column_density_setup(draine_li, n_examples)
+    dust_columns = make_column_density_setup(n_examples)
     dust_component_columns = build_dust_component_columns(
         dust_columns,
         DUST_COMPONENT_FRACTIONS,
