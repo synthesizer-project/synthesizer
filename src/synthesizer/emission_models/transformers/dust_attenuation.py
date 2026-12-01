@@ -2319,7 +2319,7 @@ class DraineLiGrainCurves(AttenuationLaw):
                 f"particle (found sizes {sorted(sizes)})."
             )
 
-        grid, kappa_fixed = self._at_lam(lam)
+        grid, kappa_fixed = self._get_opacities_at_lam(lam)
         tau = np.zeros((nparticles, grid.nlam))
         for i, pop in active:
             column = np.broadcast_to(columns[pop["column"]], (nparticles,))
