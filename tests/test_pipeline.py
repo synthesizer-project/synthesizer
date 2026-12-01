@@ -4596,3 +4596,154 @@ def test_buffer_outputs_cover_every_container():
     buffers = PipelineIOBuffers()
     buffers.line_ids = ["H 1 4861.32A"]
     assert buffers.line_ids in buffers.outputs
+
+
+class TestPipelineSeededNoise:
+    """The Pipeline's noise is reproducible from its rng_seed."""
+
+    @pytest.fixture
+    def run_noisy_pipeline(
+        self,
+        random_particle_galaxy,
+        nebular_emission_model,
+        nircam_filters,
+        kernel,
+        tmp_path,
+    ):
+        """Return a function running a pipeline with noisy images.
+
+        Args:
+            random_particle_galaxy (Galaxy): The galaxy to run (copied).
+            nebular_emission_model (EmissionModel): The model to run with.
+            nircam_filters (FilterCollection): The filters to image in.
+            kernel (np.ndarray): The smoothing kernel for the images.
+            tmp_path (Path): The directory to write the outputs to.
+
+        Returns:
+            callable: The function running the pipeline.
+        """
+        # An imaging instrument with noise defined by a depth and SNR
+        instrument = Instrument(
+            "NoisyJWST",
+            filters=nircam_filters,
+            resolution=1 * Mpc,
+            depth={
+                f: 1e27 * erg / s / Hz for f in nircam_filters.filter_codes
+            },
+            snrs={f: 5.0 for f in nircam_filters.filter_codes},
+        )
+
+        def _run(name, **kwargs):
+            """Run a pipeline making noisy images of two galaxies.
+
+            Args:
+                name (str): The name of the output file.
+                **kwargs: Any extra arguments for the Pipeline.
+
+            Returns:
+                tuple: The noise image datasets keyed by their path in the
+                    output file, and the base seed the Pipeline used.
+            """
+            # Set up the pipeline with a per particle model for the images
+            model = copy.deepcopy(nebular_emission_model)
+            model.set_per_particle(True)
+            pipeline = Pipeline(
+                emission_model=model,
+                nthreads=1,
+                verbose=0,
+                outpath=tmp_path / name,
+                **kwargs,
+            )
+
+            # Two copies of the same galaxy, so only the seed sets their
+            # noise apart
+            pipeline.add_galaxies(
+                [copy.deepcopy(random_particle_galaxy) for _ in range(2)]
+            )
+
+            # Ask for noisy images, then run and write them out
+            pipeline.get_spectra()
+            pipeline.get_photometry_luminosities(instrument)
+            pipeline.get_images_luminosity(
+                instrument, fov=100 * Mpc, kernel=kernel
+            )
+            pipeline.run()
+            pipeline.write()
+
+            # Read back only the noise images
+            return {
+                key: data
+                for key, (data, _) in _read_hdf5_datasets(
+                    tmp_path / name
+                ).items()
+                if "NoiseImages" in key
+            }, pipeline.rng_seed
+
+        return _run
+
+    def test_same_seed_same_noise(self, run_noisy_pipeline):
+        """Two runs with the same seed give identical noisy images.
+
+        Args:
+            run_noisy_pipeline (callable): Runs a pipeline with noise.
+        """
+        # Run twice with the same seed
+        first, seed = run_noisy_pipeline("first.hdf5", rng_seed=42)
+        second, _ = run_noisy_pipeline("second.hdf5", rng_seed=42)
+
+        # The seed we gave is the one used and the noise is identical
+        assert seed == 42
+        assert len(first) > 0
+        for key, data in first.items():
+            np.testing.assert_array_equal(second[key], data, err_msg=key)
+
+        # Each galaxy (row) gets its own realisation
+        data = next(iter(first.values()))
+        assert not np.array_equal(data[0], data[1])
+
+    def test_different_seed_different_noise(self, run_noisy_pipeline):
+        """A different seed gives different noise.
+
+        Args:
+            run_noisy_pipeline (callable): Runs a pipeline with noise.
+        """
+        # Run twice with different seeds
+        first, _ = run_noisy_pipeline("first.hdf5", rng_seed=42)
+        second, _ = run_noisy_pipeline("second.hdf5", rng_seed=43)
+
+        # Every noise image should differ
+        for key, data in first.items():
+            assert not np.array_equal(second[key], data), key
+
+    def test_drawn_seed_is_written(self, run_noisy_pipeline, tmp_path):
+        """Without a seed one is drawn and written to the output file.
+
+        Args:
+            run_noisy_pipeline (callable): Runs a pipeline with noise.
+            tmp_path (Path): The directory the outputs were written to.
+        """
+        # Run without a seed, the one drawn should be in the file
+        _, seed = run_noisy_pipeline("out.hdf5")
+        with h5py.File(tmp_path / "out.hdf5") as hdf:
+            assert int(hdf.attrs["rng_seed"]) == seed
+
+    def test_owners_and_labels_get_their_own_seeds(self, nircam_instrument):
+        """Galaxy and component noise, and each label, are independent.
+
+        Args:
+            nircam_instrument (Instrument): The instrument to seed for.
+        """
+        from synthesizer.imaging.postprocess import _derive_noise_seed
+
+        # Derive a seed for each pairing of two owners and two labels
+        stars = SimpleNamespace(component_type="Stars")
+        galaxy = SimpleNamespace()
+        seeds = {
+            _derive_noise_seed(42, owner, nircam_instrument, label)
+            for owner in (stars, galaxy)
+            for label in ("nebular", "transmitted")
+        }
+
+        # Each pairing gets its own seed, and no base seed means no seed
+        assert len(seeds) == 4
+        assert _derive_noise_seed(None, stars, nircam_instrument, "a") is None
