@@ -20,7 +20,13 @@ LAMS = np.array([1000.0, 2000.0, 3000.0])
 KAPPA = np.array([3.0e4, 2.0e4, 1.0e4])
 
 
-def _write_opacity_grid(path: Path, axes, kappa, materials=("silicate",)):
+def _write_opacity_grid(
+    path: Path,
+    axes,
+    kappa,
+    materials=("silicate",),
+    opacity_units="cm**2/g",
+):
     """Write a minimal mass-opacity grid in the Grid layout.
 
     Args:
@@ -29,11 +35,14 @@ def _write_opacity_grid(path: Path, axes, kappa, materials=("silicate",)):
         kappa (np.ndarray): Extinction kappa, shape (*axes, nlam). The
             attenuation curves are half of it.
         materials (tuple): The materials (datasets) to write.
+        opacity_units (str/None): The Model attribute opacity_units, or
+            None to leave it out.
     """
     with h5py.File(path, "w") as hdf:
         hdf.attrs["axes"] = np.array(list(axes), dtype=object)
         model = hdf.create_group("Model")
-        model.attrs["opacity_units"] = "cm**2/g"
+        if opacity_units is not None:
+            model.attrs["opacity_units"] = opacity_units
         group = hdf.create_group("axes")
         for name, (values, units, log) in axes.items():
             dset = group.create_dataset(name, data=np.asarray(values))
@@ -131,6 +140,12 @@ def test_draine_li_required_params(lognormal_grid):
         "sil_a",
     ]
     assert curve.curve_type == "extinction_curves"
+    assert repr(curve) == (
+        "DraineLiGrainCurves(grid=lognormal_grid, "
+        "curve_type=extinction_curves, populations=["
+        "'sigmalos_silicate_small', 'sigmalos_silicate_large', "
+        "'sigmalos_graphite_small'])"
+    )
 
 
 def test_draine_li_fixed_populations_at_grid_nodes(lognormal_grid):
@@ -366,25 +381,27 @@ def test_draine_li_validates_populations(lognormal_grid, populations, message):
         DraineLiGrainCurves(_grid(lognormal_grid), populations)
 
 
-def test_draine_li_needs_a_mass_opacity_grid(tmp_path, lognormal_grid):
-    """Only Grid objects holding mass opacities are accepted."""
+def test_draine_li_needs_a_grid_object(lognormal_grid):
+    """The grid must be a loaded Grid, not e.g. its path."""
     populations = {"silicate": {"names": ["s"], "a": 0.1, "sigma": 0.5}}
     with pytest.raises(exceptions.InconsistentArguments, match="Grid"):
         DraineLiGrainCurves(str(lognormal_grid), populations)
 
-    # This test is based on a grid with that is missing the
-    # required units attribute on the extinction curves
-    path = tmp_path / "different_units_grid.hdf5"
-    with h5py.File(path, "w") as hdf:
-        hdf.attrs["axes"] = np.array(["dtg"], dtype=object)
-        axes = hdf.create_group("axes")
-        dtg = axes.create_dataset("dtg", data=np.array([0.1, 0.2]))
-        dtg.attrs["Units"] = "dimensionless"
-        dtg.attrs["log_on_read"] = False
-        curves = hdf.create_group("extinction_curves")
-        wav = curves.create_dataset("wavelength", data=LAMS)
-        wav.attrs["Units"] = "Angstrom"
-        curves.create_dataset("graphite_a0.01um", data=np.ones((2, 3)))
+
+@pytest.mark.parametrize("opacity_units", [None, "mag cm**2"])
+def test_draine_li_needs_mass_opacity_units(tmp_path, opacity_units):
+    """Grids must declare mass opacities (Model attribute opacity_units)."""
+    path = tmp_path / "grid.hdf5"
+    _write_opacity_grid(
+        path,
+        {
+            "a": ([0.01, 0.1], "um", True),
+            "sigma": ([0.5, 1.0], "dimensionless", False),
+        },
+        _lognormal_kappa(),
+        opacity_units=opacity_units,
+    )
+    populations = {"silicate": {"names": ["s"], "a": 0.1, "sigma": 0.5}}
     with pytest.raises(exceptions.InconsistentArguments, match="cm\\*\\*2/g"):
         DraineLiGrainCurves(_grid(path), populations)
 
