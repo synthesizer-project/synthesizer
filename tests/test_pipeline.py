@@ -4047,6 +4047,11 @@ class TestPipelineFlushing:
             model = copy.deepcopy(nebular_emission_model)
             model.set_per_particle(True)
             outpath = tmp_path / name
+
+            # Each run gets a fresh instrument: imaging converts the units
+            # of its resolution in place, which a resumed run started from
+            # scratch would never see
+            instrument = copy.deepcopy(nircam_instrument_no_psf)
             pipeline = Pipeline(
                 emission_model=model,
                 nthreads=1,
@@ -4063,14 +4068,14 @@ class TestPipelineFlushing:
             )
             pipeline.get_sfh(log10ages=test_grid.log10ages)
             pipeline.get_spectra()
-            pipeline.get_photometry_luminosities(nircam_instrument_no_psf)
+            pipeline.get_photometry_luminosities(instrument)
             pipeline.get_lines(line_ids=test_grid.available_lines)
             pipeline.get_observed_lines(
                 line_ids=test_grid.available_lines,
                 cosmo=cosmo,
             )
             pipeline.get_images_luminosity(
-                nircam_instrument_no_psf,
+                instrument,
                 fov=100 * Mpc,
                 kernel=kernel,
             )
@@ -4743,7 +4748,8 @@ class TestPipelineFlushing:
         assert self._run_files(tmp_path, "ckpt.hdf5") == []
 
     @pytest.mark.parametrize(
-        "change", ["count", "operations", "flags", "analysis"]
+        "change",
+        ["count", "operations", "flags", "analysis", "igm", "max_npart"],
     )
     def test_resume_rejects_different_run(
         self, run_pipeline, make_galaxies, monkeypatch, change
@@ -4756,9 +4762,12 @@ class TestPipelineFlushing:
             monkeypatch (MonkeyPatch): Used to crash the first run.
             change (str): What differs in the resumed run, the number of
                 galaxies ("count"), what is done to them ("operations"),
-                what an operation writes ("flags") or the arguments of an
-                analysis function ("analysis").
+                what an operation writes ("flags"), the arguments of an
+                analysis function ("analysis"), the IGM ("igm") or the
+                size galaxies are split into ("max_npart").
         """
+        from synthesizer.emission_models.attenuation import Madau96
+
         # Crash a checkpointed run
         self._crash(run_pipeline, monkeypatch)
 
@@ -4770,6 +4779,12 @@ class TestPipelineFlushing:
             kwargs["before_run"] = lambda pipeline: setattr(
                 pipeline, "_write_lnu_spectra", False
             )
+        elif change == "igm":
+            kwargs["before_run"] = lambda pipeline: setattr(
+                pipeline, "_igm", Madau96()
+            )
+        elif change == "max_npart":
+            kwargs["max_npart"] = 10
         elif change == "analysis":
             kwargs["before_run"] = lambda pipeline: (
                 pipeline._analysis_kwargs.__setitem__(0, {"extra": 1})

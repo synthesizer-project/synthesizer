@@ -4982,8 +4982,11 @@ class Pipeline:
         # The configuration is the operations signalled (their arguments
         # and what they flagged to compute and write, since some store no
         # arguments), the emission models, the instruments and the extra
-        # analysis functions (with their arguments)
+        # analysis functions (with their arguments, in the order they
+        # run), the IGM (described by what it is compared by) and the
+        # size galaxies are split into (which sets each chunk's noise seed)
         ops = self._operation_kwargs
+        igm = self._igm
         config = (
             sorted(
                 (name, flag)
@@ -5007,15 +5010,26 @@ class Pipeline:
             sorted(
                 (checkpoint.describe(i) for i in self.instruments), key=str
             ),
-            sorted(
+            list(
                 zip(
                     self._analysis_results_keys,
                     self._analysis_funcs,
                     self._analysis_args,
                     self._analysis_kwargs,
-                ),
-                key=lambda analysis: analysis[0],
+                )
             ),
+            None
+            if igm is None
+            else (
+                type(igm).__name__,
+                [
+                    getattr(igm, key)
+                    for key in getattr(
+                        igm, "_equality_params", igm._required_params
+                    )
+                ],
+            ),
+            self._max_npart,
         )
 
         # The galaxies are identified by what we already know of them
