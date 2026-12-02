@@ -108,8 +108,16 @@ def describe(value):
             items = sorted(items, key=str)
         return tuple(items)
 
-    # Anything else (e.g. instruments, kernels, functions) is described by
-    # what it is rather than what it holds
+    # Instruments are described by the settings they are compared by
+    if hasattr(value, "_comparison_state"):
+        return (
+            type(value).__name__,
+            describe(value.label),
+            describe(value._comparison_state()),
+        )
+
+    # Anything else (e.g. kernels, functions) is described by what it is
+    # rather than what it holds
     if hasattr(value, "label"):
         return (type(value).__name__, describe(value.label))
     if callable(value):

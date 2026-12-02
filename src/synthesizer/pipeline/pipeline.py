@@ -4979,11 +4979,17 @@ class Pipeline:
         Returns:
             dict: The configuration and galaxies fingerprints.
         """
-        # The configuration is the operations signalled (and their
+        # The configuration is the operations signalled (their arguments
+        # and what they flagged to compute and write, since some store no
         # arguments), the emission models, the instruments and the extra
-        # analysis functions
+        # analysis functions (with their arguments)
         ops = self._operation_kwargs
         config = (
+            sorted(
+                (name, flag)
+                for name, flag in vars(self).items()
+                if name.startswith(("_do_", "_write_"))
+            ),
             sorted(
                 (
                     name,
@@ -4998,8 +5004,18 @@ class Pipeline:
                 for name, kw in ops._unique_func_map.items()
             ),
             sorted(str(label) for label, _ in self.emission_model.items()),
-            sorted(inst.label for inst in self.instruments),
-            sorted(self._analysis_results_keys),
+            sorted(
+                (checkpoint.describe(i) for i in self.instruments), key=str
+            ),
+            sorted(
+                zip(
+                    self._analysis_results_keys,
+                    self._analysis_funcs,
+                    self._analysis_args,
+                    self._analysis_kwargs,
+                ),
+                key=lambda analysis: analysis[0],
+            ),
         )
 
         # The galaxies are identified by what we already know of them
@@ -5047,6 +5063,7 @@ class Pipeline:
         # A failure on one rank must stop them all, rather than leave the
         # others waiting on it at the next collective
         error = None
+        seed = self.rng_seed
         try:
             n_done = self._restore_checkpoint()
         except Exception as e:
@@ -5057,6 +5074,17 @@ class Pipeline:
             )
         if error is not None:
             raise error
+
+        # Every rank must carry on with the seed the run started with,
+        # including any that had no checkpoint to restore it from (a rank
+        # whose seed didn't change already agrees with those)
+        if self.using_mpi:
+            restored = self.comm.allgather(
+                self.rng_seed if self.rng_seed != seed else None
+            )
+            self.rng_seed = next(
+                (s for s in restored if s is not None), self.rng_seed
+            )
 
         return n_done
 
@@ -5140,6 +5168,12 @@ class Pipeline:
         self.io_buffers.cosmic_fnus = cosmic["Fnu"]
         self.io_buffers.cosmic_lnu_counts = cosmic["LnuCounts"]
         self.io_buffers.cosmic_fnu_counts = cosmic["FnuCounts"]
+
+        # Restore the line wavelengths (set by the first galaxy with
+        # lines), we may have no galaxies left to get them from
+        lines = state["nested"].get("Lines")
+        if lines is not None:
+            self.io_buffers.line_lams = lines["Wavelengths"]
         self._op_counts.update(
             {key: int(value) for key, value in state["op_counts"].items()}
         )
@@ -5222,6 +5256,10 @@ class Pipeline:
         if self.io_buffers.ngalaxies > 0:
             self._flush_outputs()
         if self.io_helper.rows_written > 0:
+            # Without any per-galaxy outputs (e.g. only a cosmic SED)
+            # nothing has created the segment, but it must exist to be
+            # resumed and merged (merging nothing into it creates it empty)
+            checkpoint.merge_segments([], self.io_helper.segment_filepath)
             self._segments.append(
                 (self.io_helper.segment_filepath, self.io_helper.rows_written)
             )
@@ -5244,6 +5282,17 @@ class Pipeline:
                 (merged, sum(nrows for _, nrows in self._segments))
             ]
 
+        # The running state: the cosmic SEDs summed so far and the line
+        # wavelengths (if a galaxy has set them yet)
+        nested = {
+            "CosmicSED/Lnu": self.io_buffers.cosmic_lnus,
+            "CosmicSED/Fnu": self.io_buffers.cosmic_fnus,
+            "CosmicSED/LnuCounts": self.io_buffers.cosmic_lnu_counts,
+            "CosmicSED/FnuCounts": self.io_buffers.cosmic_fnu_counts,
+        }
+        if self.io_buffers.line_lams is not None:
+            nested["Lines"] = {"Wavelengths": self.io_buffers.line_lams}
+
         # Write the checkpoint
         checkpoint.write_checkpoint(
             checkpoint.checkpoint_path(self.io_helper.filepath),
@@ -5261,12 +5310,7 @@ class Pipeline:
             },
             fingerprints=self._fingerprints,
             segments=self._segments,
-            nested={
-                "CosmicSED/Lnu": self.io_buffers.cosmic_lnus,
-                "CosmicSED/Fnu": self.io_buffers.cosmic_fnus,
-                "CosmicSED/LnuCounts": self.io_buffers.cosmic_lnu_counts,
-                "CosmicSED/FnuCounts": self.io_buffers.cosmic_fnu_counts,
-            },
+            nested=nested,
             op_counts=self._op_counts,
         )
 
