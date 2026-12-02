@@ -30,6 +30,7 @@ Example usage:
 
 import glob
 import os
+import re
 import signal
 import threading
 import time
@@ -4984,10 +4985,18 @@ class Pipeline:
         # arguments), the emission models, the instruments and the extra
         # analysis functions (with their arguments, in the order they
         # run), the IGM (described by what it is compared by) and the
-        # size galaxies are split into (which sets each chunk's noise seed)
+        # size galaxies are split into (which sets each chunk's noise
+        # seed) and the precision of each operation's outputs. Each emission
+        # model is described by its label, its summary (what it does and
+        # with which grid, models, transformer or generator, less any
+        # memory addresses), its fixed parameters, masks and scalings.
         ops = self._operation_kwargs
         igm = self._igm
         config = (
+            sorted(
+                (name, str(resolve_out_dtype(dtype)))
+                for name, dtype in self._out_dtypes.items()
+            ),
             sorted(
                 (name, flag)
                 for name, flag in vars(self).items()
@@ -5006,7 +5015,26 @@ class Pipeline:
                 (name, checkpoint.describe(kw.kwargs))
                 for name, kw in ops._unique_func_map.items()
             ),
-            sorted(str(label) for label, _ in self.emission_model.items()),
+            sorted(
+                (
+                    str(label),
+                    re.sub(
+                        r" at 0x[0-9a-f]+",
+                        "",
+                        "\n".join(
+                            [
+                                *model._summary(),
+                                repr(model.transformer),
+                                repr(model.generator),
+                            ]
+                        ),
+                    ),
+                    checkpoint.describe(
+                        (model.fixed_parameters, model.masks, model.scale_by)
+                    ),
+                )
+                for label, model in self.emission_model.items()
+            ),
             sorted(
                 (checkpoint.describe(i) for i in self.instruments), key=str
             ),
@@ -5034,8 +5062,12 @@ class Pipeline:
 
         # The galaxies are identified by what we already know of them
         # without computing anything, in order
+        # ponytail: names, redshifts and counts only, hash the particle
+        # data if swapped lookalike galaxies ever need catching (costs a
+        # pass over every array at each launch)
         galaxies = [
             (
+                getattr(gal, "name", None),
                 gal.redshift,
                 getattr(gal.stars, "nstars", None),
                 getattr(gal.black_holes, "nbh", None),

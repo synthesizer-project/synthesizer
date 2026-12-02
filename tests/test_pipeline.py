@@ -4749,7 +4749,17 @@ class TestPipelineFlushing:
 
     @pytest.mark.parametrize(
         "change",
-        ["count", "operations", "flags", "analysis", "igm", "max_npart"],
+        [
+            "count",
+            "name",
+            "operations",
+            "flags",
+            "analysis",
+            "igm",
+            "max_npart",
+            "dtype",
+            "model",
+        ],
     )
     def test_resume_rejects_different_run(
         self, run_pipeline, make_galaxies, monkeypatch, change
@@ -4763,8 +4773,10 @@ class TestPipelineFlushing:
             change (str): What differs in the resumed run, the number of
                 galaxies ("count"), what is done to them ("operations"),
                 what an operation writes ("flags"), the arguments of an
-                analysis function ("analysis"), the IGM ("igm") or the
-                size galaxies are split into ("max_npart").
+                analysis function ("analysis"), the IGM ("igm"), the
+                size galaxies are split into ("max_npart"), the name of a
+                galaxy ("name"), the precision of an output ("dtype") or a
+                parameter of an emission model ("model").
         """
         from synthesizer.emission_models.attenuation import Madau96
 
@@ -4778,6 +4790,19 @@ class TestPipelineFlushing:
         elif change == "flags":
             kwargs["before_run"] = lambda pipeline: setattr(
                 pipeline, "_write_lnu_spectra", False
+            )
+        elif change == "name":
+            kwargs["galaxies"] = make_galaxies()
+            kwargs["galaxies"][0].name = "another galaxy"
+        elif change == "dtype":
+            kwargs["before_run"] = lambda pipeline: (
+                pipeline._out_dtypes.__setitem__("spectra", np.float32)
+            )
+        elif change == "model":
+            kwargs["before_run"] = lambda pipeline: (
+                pipeline.emission_model.fixed_parameters.__setitem__(
+                    "fesc", 0.5
+                )
             )
         elif change == "igm":
             kwargs["before_run"] = lambda pipeline: setattr(
