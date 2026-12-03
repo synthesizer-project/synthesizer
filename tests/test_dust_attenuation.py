@@ -59,20 +59,27 @@ def _write_opacity_grid(
 
 
 def _lognormal_kappa():
-    """Kappa on a 2x2 (a, sigma) grid, linear in log10(a) and sigma."""
-    factor = np.array([[1.0, 3.0], [2.0, 4.0]])  # [a index, sigma index]
+    """Kappa on a 2x2 (grain_size, grain_size_sigma) grid.
+
+    Linear in log10(grain_size) and grain_size_sigma.
+    """
+    # Indexed [grain_size, grain_size_sigma]
+    factor = np.array([[1.0, 3.0], [2.0, 4.0]])
     return factor[..., None] * KAPPA
 
 
 @pytest.fixture
 def lognormal_grid(tmp_path):
-    """A lognormal grid with a = [0.01, 0.1] um and sigma = [0.5, 1.0]."""
+    """A lognormal grid.
+
+    grain_size is [0.01, 0.1] um and grain_size_sigma is [0.5, 1.0].
+    """
     path = tmp_path / "lognormal_grid.hdf5"
     _write_opacity_grid(
         path,
         {
-            "a": ([0.01, 0.1], "um", True),
-            "sigma": ([0.5, 1.0], "dimensionless", False),
+            "grain_size": ([0.01, 0.1], "um", True),
+            "grain_size_sigma": ([0.5, 1.0], "dimensionless", False),
         },
         _lognormal_kappa(),
         materials=("silicate", "graphite"),
@@ -82,15 +89,18 @@ def lognormal_grid(tmp_path):
 
 @pytest.fixture
 def powerlaw_grid(tmp_path):
-    """A power-law grid with an empty (NaN) cell at a_min = a_max."""
+    """A power-law grid with an empty (NaN) cell.
+
+    The cell has grain_size_min = grain_size_max.
+    """
     kappa = np.ones((2, 2))[..., None] * KAPPA
-    kappa[1, 0] = np.nan  # a_min = 0.01 >= a_max = 0.01
+    kappa[1, 0] = np.nan  # grain_size_min = 0.01 >= grain_size_max = 0.01
     path = tmp_path / "powerlaw_grid.hdf5"
     _write_opacity_grid(
         path,
         {
-            "a_min": ([0.001, 0.01], "um", True),
-            "a_max": ([0.01, 0.1], "um", True),
+            "grain_size_min": ([0.001, 0.01], "um", True),
+            "grain_size_max": ([0.01, 0.1], "um", True),
         },
         kappa,
         materials=("silicate", "graphite"),
@@ -126,10 +136,14 @@ def test_draine_li_required_params(lognormal_grid):
         {
             "silicate": {
                 "names": ["small", "large"],
-                "a": [0.01, "sil_a"],
-                "sigma": "dust_sigma",
+                "grain_size": [0.01, "sil_a"],
+                "grain_size_sigma": "dust_sigma",
             },
-            "graphite": {"names": ["small"], "a": 0.01, "sigma": "dust_sigma"},
+            "graphite": {
+                "names": ["small"],
+                "grain_size": 0.01,
+                "grain_size_sigma": "dust_sigma",
+            },
         },
     )
     assert curve._required_params == [
@@ -155,8 +169,8 @@ def test_draine_li_fixed_populations_at_grid_nodes(lognormal_grid):
         {
             "silicate": {
                 "names": ["small", "large"],
-                "a": [0.01, 0.1] * um,
-                "sigma": [1.0, 0.5],
+                "grain_size": [0.01, 0.1] * um,
+                "grain_size_sigma": [1.0, 0.5],
             }
         },
     )
@@ -175,11 +189,25 @@ def test_draine_li_values_with_and_without_units(lognormal_grid):
     grid = _grid(lognormal_grid)
     column = dict(sigmalos_silicate_s=0.1 * Msun / pc**2)
     expected = DraineLiGrainCurves(
-        grid, {"silicate": {"names": ["s"], "a": 0.01, "sigma": 0.5}}
+        grid,
+        {
+            "silicate": {
+                "names": ["s"],
+                "grain_size": 0.01,
+                "grain_size_sigma": 0.5,
+            }
+        },
     ).get_tau_at_lam(LAMS * angstrom, **column)
     for a in (0.01 * um, 100.0 * angstrom, [0.01 * um], np.array([0.01])):
         curve = DraineLiGrainCurves(
-            grid, {"silicate": {"names": ["s"], "a": a, "sigma": 0.5}}
+            grid,
+            {
+                "silicate": {
+                    "names": ["s"],
+                    "grain_size": a,
+                    "grain_size_sigma": 0.5,
+                }
+            },
         )
         np.testing.assert_allclose(
             curve.get_tau_at_lam(LAMS * angstrom, **column), expected
@@ -187,10 +215,16 @@ def test_draine_li_values_with_and_without_units(lognormal_grid):
 
 
 def test_draine_li_per_particle_sizes(lognormal_grid):
-    """Strings read per-particle sizes, interpolated in log10(a), sigma."""
+    """Strings read per-particle sizes, interpolated in log10(grain_size)."""
     curve = DraineLiGrainCurves(
         _grid(lognormal_grid),
-        {"silicate": {"names": ["main"], "a": "sil_a", "sigma": "sil_sigma"}},
+        {
+            "silicate": {
+                "names": ["main"],
+                "grain_size": "sil_a",
+                "grain_size_sigma": "sil_sigma",
+            }
+        },
     )
     kappa = _lognormal_kappa()
     tau = curve.get_tau_at_lam(
@@ -211,7 +245,13 @@ def test_draine_li_per_particle_sizes(lognormal_grid):
 
 def test_draine_li_attenuation_curves(lognormal_grid):
     """A grid loaded from attenuation_curves gives attenuation opacities."""
-    populations = {"silicate": {"names": ["main"], "a": 0.01, "sigma": 0.5}}
+    populations = {
+        "silicate": {
+            "names": ["main"],
+            "grain_size": 0.01,
+            "grain_size_sigma": 0.5,
+        }
+    }
     ext = DraineLiGrainCurves(_grid(lognormal_grid), populations)
     att = DraineLiGrainCurves(
         _grid(lognormal_grid, spectra_group="attenuation_curves"),
@@ -230,8 +270,16 @@ def test_draine_li_populations_sum_and_single_population_calls(lognormal_grid):
     curve = DraineLiGrainCurves(
         _grid(lognormal_grid),
         {
-            "silicate": {"names": ["s"], "a": 0.01, "sigma": 0.5},
-            "graphite": {"names": ["g"], "a": "gra_a", "sigma": 1.0},
+            "silicate": {
+                "names": ["s"],
+                "grain_size": 0.01,
+                "grain_size_sigma": 0.5,
+            },
+            "graphite": {
+                "names": ["g"],
+                "grain_size": "gra_a",
+                "grain_size_sigma": 1.0,
+            },
         },
     )
     sil = dict(sigmalos_silicate_s=0.1 * Msun / pc**2)
@@ -256,7 +304,13 @@ def test_draine_li_masks_zero_nan_and_negative_columns(lognormal_grid):
     """Zero, NaN and negative columns contribute no optical depth."""
     curve = DraineLiGrainCurves(
         _grid(lognormal_grid),
-        {"silicate": {"names": ["main"], "a": 0.01, "sigma": 0.5}},
+        {
+            "silicate": {
+                "names": ["main"],
+                "grain_size": 0.01,
+                "grain_size_sigma": 0.5,
+            }
+        },
     )
     tau = curve.get_tau_at_lam(
         LAMS * angstrom,
@@ -274,9 +328,18 @@ def test_draine_li_masks_zero_nan_and_negative_columns(lognormal_grid):
 def test_draine_li_warns_and_clamps_outside_axes(lognormal_grid):
     """Values outside the axes warn and are clamped to the axis edges."""
     grid = _grid(lognormal_grid)
-    with pytest.warns(RuntimeWarning, match="a=0.001, sigma=0.5"):
+    with pytest.warns(
+        RuntimeWarning, match=r"grain_size=0.001,\s+grain_size_sigma=0.5"
+    ):
         fixed = DraineLiGrainCurves(
-            grid, {"silicate": {"names": ["m"], "a": 0.001, "sigma": 0.5}}
+            grid,
+            {
+                "silicate": {
+                    "names": ["m"],
+                    "grain_size": 0.001,
+                    "grain_size_sigma": 0.5,
+                }
+            },
         )
     column = 0.1 * Msun / pc**2
     np.testing.assert_allclose(
@@ -286,7 +349,14 @@ def test_draine_li_warns_and_clamps_outside_axes(lognormal_grid):
     )
 
     curve = DraineLiGrainCurves(
-        grid, {"silicate": {"names": ["m"], "a": "sil_a", "sigma": 0.5}}
+        grid,
+        {
+            "silicate": {
+                "names": ["m"],
+                "grain_size": "sil_a",
+                "grain_size_sigma": 0.5,
+            }
+        },
     )
     with pytest.warns(RuntimeWarning, match="50.00% of the particles"):
         tau = curve.get_tau_at_lam(
@@ -301,7 +371,14 @@ def test_draine_li_raises_next_to_nan_cells(powerlaw_grid):
     """Sizes interpolating from empty (NaN) cells raise."""
     grid = _grid(powerlaw_grid)
     curve = DraineLiGrainCurves(
-        grid, {"silicate": {"names": ["mrn"], "a_min": 0.001, "a_max": 0.1}}
+        grid,
+        {
+            "silicate": {
+                "names": ["mrn"],
+                "grain_size_min": 0.001,
+                "grain_size_max": 0.1,
+            }
+        },
     )
     np.testing.assert_allclose(
         curve.get_tau_at_lam(
@@ -315,10 +392,23 @@ def test_draine_li_raises_next_to_nan_cells(powerlaw_grid):
     with pytest.raises(exceptions.InconsistentArguments, match="NaN"):
         DraineLiGrainCurves(
             grid,
-            {"silicate": {"names": ["m"], "a_min": 0.005, "a_max": 0.03}},
+            {
+                "silicate": {
+                    "names": ["m"],
+                    "grain_size_min": 0.005,
+                    "grain_size_max": 0.03,
+                }
+            },
         )
     curve = DraineLiGrainCurves(
-        grid, {"silicate": {"names": ["m"], "a_min": "lo", "a_max": 0.03}}
+        grid,
+        {
+            "silicate": {
+                "names": ["m"],
+                "grain_size_min": "lo",
+                "grain_size_max": 0.03,
+            }
+        },
     )
     with pytest.raises(exceptions.InconsistentArguments, match="NaN"):
         curve.get_tau_at_lam(
@@ -334,42 +424,103 @@ def test_draine_li_raises_next_to_nan_cells(powerlaw_grid):
         ({}, "Provide `populations`"),
         ({"pahionised": {"names": ["p"]}}, "has no pahionised"),
         ({"silicate": ["small"]}, "must be a dict"),
-        ({"silicate": {"a": 0.1, "sigma": 0.5}}, "non-empty list"),
         (
-            {"silicate": {"names": "small", "a": 0.1, "sigma": 0.5}},
+            {"silicate": {"grain_size": 0.1, "grain_size_sigma": 0.5}},
             "non-empty list",
         ),
         (
-            {"silicate": {"names": ["s", "s"], "a": 0.1, "sigma": 0.5}},
+            {
+                "silicate": {
+                    "names": "small",
+                    "grain_size": 0.1,
+                    "grain_size_sigma": 0.5,
+                }
+            },
+            "non-empty list",
+        ),
+        (
+            {
+                "silicate": {
+                    "names": ["s", "s"],
+                    "grain_size": 0.1,
+                    "grain_size_sigma": 0.5,
+                }
+            },
             "repeated",
         ),
         (
-            {"silicate": {"names": ["1st"], "a": 0.1, "sigma": 0.5}},
+            {
+                "silicate": {
+                    "names": ["1st"],
+                    "grain_size": 0.1,
+                    "grain_size_sigma": 0.5,
+                }
+            },
             "identifier",
         ),
-        ({"silicate": {"names": ["s"], "a": 0.1}}, "missing \\['sigma'\\]"),
         (
-            {"silicate": {"names": ["s"], "a": 0.1, "sigma": 0.5, "b": 1}},
+            {"silicate": {"names": ["s"], "grain_size": 0.1}},
+            "missing \\['grain_size_sigma'\\]",
+        ),
+        (
+            {
+                "silicate": {
+                    "names": ["s"],
+                    "grain_size": 0.1,
+                    "grain_size_sigma": 0.5,
+                    "b": 1,
+                }
+            },
             "unknown \\['b'\\]",
         ),
         (
-            {"silicate": {"names": ["s"], "a": [0.1, 0.2], "sigma": 0.5}},
+            {
+                "silicate": {
+                    "names": ["s"],
+                    "grain_size": [0.1, 0.2],
+                    "grain_size_sigma": 0.5,
+                }
+            },
             "2 values for 1",
         ),
         (
-            {"silicate": {"names": ["s"], "a": -0.1, "sigma": 0.5}},
+            {
+                "silicate": {
+                    "names": ["s"],
+                    "grain_size": -0.1,
+                    "grain_size_sigma": 0.5,
+                }
+            },
             "finite and positive",
         ),
         (
-            {"silicate": {"names": ["s"], "a": 0.1, "sigma": [None]}},
+            {
+                "silicate": {
+                    "names": ["s"],
+                    "grain_size": 0.1,
+                    "grain_size_sigma": [None],
+                }
+            },
             "must be a number",
         ),
         (
-            {"silicate": {"names": ["s"], "a": 0.1, "sigma": "grid"}},
+            {
+                "silicate": {
+                    "names": ["s"],
+                    "grain_size": 0.1,
+                    "grain_size_sigma": "grid",
+                }
+            },
             "attribute of DraineLiGrainCurves",
         ),
         (
-            {"silicate": {"names": ["s"], "a": 0.1, "sigma": "sigmalos_x"}},
+            {
+                "silicate": {
+                    "names": ["s"],
+                    "grain_size": 0.1,
+                    "grain_size_sigma": "sigmalos_x",
+                }
+            },
             "looks like a dust column",
         ),
     ],
@@ -383,7 +534,13 @@ def test_draine_li_validates_populations(lognormal_grid, populations, message):
 
 def test_draine_li_needs_a_grid_object(lognormal_grid):
     """The grid must be a loaded Grid, not e.g. its path."""
-    populations = {"silicate": {"names": ["s"], "a": 0.1, "sigma": 0.5}}
+    populations = {
+        "silicate": {
+            "names": ["s"],
+            "grain_size": 0.1,
+            "grain_size_sigma": 0.5,
+        }
+    }
     with pytest.raises(exceptions.InconsistentArguments, match="Grid"):
         DraineLiGrainCurves(str(lognormal_grid), populations)
 
@@ -395,13 +552,19 @@ def test_draine_li_needs_mass_opacity_units(tmp_path, opacity_units):
     _write_opacity_grid(
         path,
         {
-            "a": ([0.01, 0.1], "um", True),
-            "sigma": ([0.5, 1.0], "dimensionless", False),
+            "grain_size": ([0.01, 0.1], "um", True),
+            "grain_size_sigma": ([0.5, 1.0], "dimensionless", False),
         },
         _lognormal_kappa(),
         opacity_units=opacity_units,
     )
-    populations = {"silicate": {"names": ["s"], "a": 0.1, "sigma": 0.5}}
+    populations = {
+        "silicate": {
+            "names": ["s"],
+            "grain_size": 0.1,
+            "grain_size_sigma": 0.5,
+        }
+    }
     with pytest.raises(exceptions.InconsistentArguments, match="cm\\*\\*2/g"):
         DraineLiGrainCurves(_grid(path), populations)
 
@@ -410,7 +573,13 @@ def test_draine_li_parameters_from_the_emitter(lognormal_grid):
     """Columns and strings found by a model are applied to a copy."""
     curve = DraineLiGrainCurves(
         _grid(lognormal_grid),
-        {"silicate": {"names": ["main"], "a": 0.01, "sigma": "sil_sigma"}},
+        {
+            "silicate": {
+                "names": ["main"],
+                "grain_size": 0.01,
+                "grain_size_sigma": "sil_sigma",
+            }
+        },
     )
     lam = LAMS * angstrom
     params = dict(sigmalos_silicate_main=0.1 * Msun / pc**2, sil_sigma=0.5)
@@ -431,7 +600,13 @@ def test_draine_li_resamples_wavelengths(lognormal_grid):
     lam = np.array([1500.0, 2500.0]) * angstrom
     curve = DraineLiGrainCurves(
         grid,
-        {"silicate": {"names": ["main"], "a": 0.01, "sigma": 0.5}},
+        {
+            "silicate": {
+                "names": ["main"],
+                "grain_size": 0.01,
+                "grain_size_sigma": 0.5,
+            }
+        },
         lam=lam,
     )
     column = dict(sigmalos_silicate_main=0.1 * Msun / pc**2)
@@ -448,7 +623,13 @@ def test_draine_li_interpolates_linearly_in_wavelength(lognormal_grid):
     """Scalar and array wavelengths agree, also on a fine wavelength grid."""
     curve = DraineLiGrainCurves(
         _grid(lognormal_grid),
-        {"silicate": {"names": ["main"], "a": 0.01, "sigma": 0.5}},
+        {
+            "silicate": {
+                "names": ["main"],
+                "grain_size": 0.01,
+                "grain_size_sigma": 0.5,
+            }
+        },
     )
     column = dict(sigmalos_silicate_main=0.1 * Msun / pc**2)
     fine = np.linspace(1000.0, 3000.0, 2001) * angstrom
@@ -468,7 +649,13 @@ def test_draine_li_zero_outside_wavelength_range(lognormal_grid):
     """Wavelengths outside the grid warn and get no optical depth."""
     curve = DraineLiGrainCurves(
         _grid(lognormal_grid),
-        {"silicate": {"names": ["main"], "a": 0.01, "sigma": 0.5}},
+        {
+            "silicate": {
+                "names": ["main"],
+                "grain_size": 0.01,
+                "grain_size_sigma": 0.5,
+            }
+        },
     )
     lam = np.array([500.0, 2000.0, 4000.0]) * angstrom
     with pytest.warns(RuntimeWarning, match="2 of the 3 wavelengths"):

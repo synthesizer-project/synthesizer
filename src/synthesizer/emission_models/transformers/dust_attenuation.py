@@ -1718,8 +1718,9 @@ class DraineLiGrainCurves(AttenuationLaw):
     them from Draine's optical tables on a grid of grain-size distribution
     parameters. Each grid holds the materials of one family (silicate and
     graphite, or ionised and neutral PAHs) and one size-distribution shape,
-    with axes (a, sigma) for a lognormal (a being the mass-median radius) or
-    (a_min, a_max) for a power law.
+    with axes (grain_size, grain_size_sigma) for a lognormal (the
+    mass-median radius and the width in ln a) or (grain_size_min,
+    grain_size_max) for a power law (the radius cut-offs).
 
     The grid is loaded by the user and passed in; loading it with
     Grid(..., spectra_group="attenuation_curves") instead of the default
@@ -1770,9 +1771,10 @@ class DraineLiGrainCurves(AttenuationLaw):
                 units, micron for radii, if it has none) or a string naming
                 the attribute holding a per-particle value, e.g.
                 {"silicate": {"names": ["small", "large"],
-                    "a": [0.01, 0.1],
-                    "sigma": [0.75, "silicate_sigma"]}}
-                for a lognormal size distribution grid with axes (a, sigma).
+                    "grain_size": [0.01, 0.1],
+                    "grain_size_sigma": [0.75, "silicate_sigma"]}}
+                for a lognormal size distribution grid with axes
+                (grain_size, grain_size_sigma).
             lam (unyt_array, optional):
                 Wavelengths to resample the grids to once at initialisation,
                 speeding up later calls at these wavelengths.
@@ -2200,8 +2202,8 @@ class DraineLiGrainCurves(AttenuationLaw):
         )
 
         if check:
-            # Cells with no valid size distribution (e.g. a_min >= a_max in
-            # a power-law grid) are NaN in the grid
+            # Cells with no valid size distribution (e.g. grain_size_min >=
+            # grain_size_max in a power-law grid) are NaN in the grid
             bad = valid & ~np.all(np.isfinite(kappa), axis=1)
             if np.any(bad):
                 i = np.flatnonzero(bad)[0]
@@ -2212,7 +2214,7 @@ class DraineLiGrainCurves(AttenuationLaw):
                     f"{np.sum(bad)} particle(s) of {label} fall next to "
                     f"empty (NaN) cells of {grid.grid_name}, e.g. "
                     f"{example}. Power-law grids have no curve where "
-                    "a_min >= a_max."
+                    "grain_size_min >= grain_size_max."
                 )
         return kappa
 

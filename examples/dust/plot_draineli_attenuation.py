@@ -40,17 +40,18 @@ DUST_COLUMN_LIMITS = (1.0e-3, 1.0)  # Msun / pc^2, tau_V ~ 0.007 - 7
 PLOT_X_LIMITS = (900 * angstrom, 1.0e4 * angstrom)
 PLOT_Y_MIN = 1.0e18
 # Small and large lognormal populations of each material (mass-median
-# radius a and width sigma), the same for every line of sight
+# radius grain_size and width grain_size_sigma), the same for every line of
+# sight
 DUST_POPULATIONS = {
     "graphite": {
         "names": ["small", "large"],
-        "a": [0.01, 0.1] * um,
-        "sigma": 0.75,
+        "grain_size": [0.01, 0.1] * um,
+        "grain_size_sigma": 0.75,
     },
     "silicate": {
         "names": ["small", "large"],
-        "a": [0.01, 0.1] * um,
-        "sigma": 0.75,
+        "grain_size": [0.01, 0.1] * um,
+        "grain_size_sigma": 0.75,
     },
 }
 DUST_COMPONENT_FRACTIONS = {
