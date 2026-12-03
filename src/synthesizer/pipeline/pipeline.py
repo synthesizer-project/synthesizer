@@ -28,6 +28,11 @@ Example usage:
 ```
 """
 
+import glob
+import os
+import re
+import signal
+import threading
 import time
 from pathlib import Path
 
@@ -35,9 +40,11 @@ import numpy as np
 from unyt import unyt_array, unyt_quantity
 
 from synthesizer import check_atomic_timing, check_openmp, exceptions
+from synthesizer._version import __version__
 from synthesizer.emissions.utils import alias_to_line_id
 from synthesizer.instruments import InstrumentCollection
 from synthesizer.particle import Galaxy as ParticleGalaxy
+from synthesizer.pipeline import checkpoint
 from synthesizer.pipeline.pipeline_io import PipelineIO, PipelineIOBuffers
 from synthesizer.pipeline.pipeline_utils import (
     NO_MODEL_LABEL,
@@ -160,6 +167,10 @@ class Pipeline:
         flush_ngalaxies=None,
         flush_memory=None,
         nr_model_threads=1,
+        rng_seed=None,
+        checkpoint_interval=None,
+        resume=False,
+        checkpoint_signal=getattr(signal, "SIGUSR1", None),
     ):
         """Initialise the Pipeline object.
 
@@ -225,6 +236,49 @@ class Pipeline:
                 This requires a free-threaded (no-GIL) build of Python; with
                 the GIL enabled a warning is issued and the models are
                 executed serially. Default is 1.
+            rng_seed (int): The base seed for all the noise the
+                Pipeline applies (e.g. to images and line maps).
+                Each galaxy's noise is seeded from this and the
+                galaxy's position in the full set of galaxies, so
+                a run is reproducible regardless of how the
+                galaxies are split across ranks. Default is None,
+                in which case a seed is drawn at random. Either
+                way it is stored as the rng_seed attribute and
+                written to the output file.
+            checkpoint_interval (float): Checkpoint the run every
+                this many seconds of wall time, so it can be
+                resumed if killed. Checkpoints happen between
+                galaxies, so a galaxy taking longer than the
+                interval checkpoints as soon as it finishes. This
+                flushes the outputs at every checkpoint, so an
+                outpath is required. Until write is called the
+                outputs live in segment files next to the output
+                file (e.g. out.seg0.hdf5) and the checkpoint in
+                out.ckpt.hdf5 (with the previous one in
+                out.ckpt.hdf5.prev); write merges the segments
+                into the output file and removes them all.
+                Default is None (no checkpointing).
+            resume (bool): Pick up from the checkpoint left by a
+                previous run with the same outpath, if there is
+                one. The run must have the same number of ranks,
+                galaxies and signalled operations, and reuses the
+                previous run's rng_seed. With no checkpoint the run
+                starts from scratch, so the same script works for
+                the first launch and every restart. If False, any
+                checkpoint left behind is removed (with a warning).
+                Requires checkpoint_interval. Default is False.
+            checkpoint_signal (int): A signal that triggers a
+                checkpoint once the galaxy being processed is done
+                (e.g. sent by Slurm shortly before the walltime with
+                --signal=USR1@300). The run carries on afterwards.
+                Only used when checkpointing, and only installed
+                when run is called from the main thread. Default is
+                SIGUSR1, None disables it.
+
+        Raises:
+            InconsistentArguments:
+                If checkpoint_interval is negative, or resume is set
+                without it.
         """
         # Attributes to track timing
         self._start_time = time.perf_counter()
@@ -356,9 +410,17 @@ class Pipeline:
         self._analysis_kwargs = []
         self._analysis_results_keys = []
 
+        # Attach the checkpointing settings and state
+        self._setup_checkpointing(
+            checkpoint_interval, resume, checkpoint_signal
+        )
+
         # The per-galaxy outputs are held in buffers until they're written
-        # (and flushed to file while running if a threshold is given)
-        self.io_buffers = PipelineIOBuffers(flush_ngalaxies, flush_memory)
+        # (and flushed to file while running if a threshold is given or
+        # we're checkpointing)
+        self.io_buffers = PipelineIOBuffers(
+            flush_ngalaxies, flush_memory, self._checkpointing
+        )
 
         # We'll need to store the timing information to be reported at the
         # end of the pipeline (this will be stored with the operation
@@ -450,6 +512,9 @@ class Pipeline:
             self._say_hello()
             self._report()
 
+        # Attach the base seed for any noise
+        self._setup_rng(rng_seed)
+
         # If we are using MPI we need to make sure everyone agrees on the
         # start time, take the minimum
         if self.using_mpi:
@@ -469,6 +534,98 @@ class Pipeline:
         # Hold back everyone in MPI land until we're all ready to go
         if self.using_mpi:
             comm.Barrier()
+
+    def _setup_checkpointing(
+        self, checkpoint_interval, resume, checkpoint_signal
+    ):
+        """Validate and attach the checkpointing settings and state.
+
+        Args:
+            checkpoint_interval (float):
+                The wall time (in seconds) between checkpoints, or None
+                for no checkpointing.
+            resume (bool):
+                Whether to pick up from a previous run's checkpoint.
+            checkpoint_signal (int):
+                The signal that requests a checkpoint, or None.
+
+        Raises:
+            InconsistentArguments:
+                If the interval is negative (or not finite), or resume is
+                set without an interval.
+        """
+        # An interval of zero is fine, it checkpoints after every galaxy
+        if checkpoint_interval is not None and not (
+            0 <= checkpoint_interval < float("inf")
+        ):
+            raise exceptions.InconsistentArguments(
+                "checkpoint_interval must be >= 0"
+            )
+        self._checkpointing = checkpoint_interval is not None
+        self._checkpoint_interval = checkpoint_interval
+
+        # We can only resume a run that is itself checkpointing
+        if resume and not self._checkpointing:
+            raise exceptions.InconsistentArguments(
+                "resume requires checkpoint_interval to be set."
+            )
+        self._resume = resume
+        self._checkpoint_signal = checkpoint_signal
+
+        # The closed segments holding the galaxies done so far (the path
+        # and number of rows of each), those merged away at the last
+        # checkpoint (still referenced by the previous checkpoint until the
+        # next one is written), and the index of the next segment
+        self._segments = []
+        self._stale_segments = []
+        self._segment_index = 0
+
+        # When we last checkpointed, whether the checkpoint signal has
+        # asked for one, and the hashes identifying this run
+        self._last_checkpoint = None
+        self._checkpoint_requested = False
+        self._fingerprints = None
+
+    def _setup_rng(self, rng_seed):
+        """Attach the base seed for the noise the Pipeline applies.
+
+        Args:
+            rng_seed (int):
+                The base seed, or None to draw one at random.
+        """
+        # Every rank must use the same base seed, so rank 0 draws
+        # one if needed and shares it
+        if rng_seed is None:
+            rng_seed = np.random.SeedSequence().entropy
+            if self.using_mpi:
+                rng_seed = self.comm.bcast(rng_seed, root=0)
+        self.rng_seed = int(rng_seed)
+
+        # The seed of the galaxy (chunk) being processed, set in run
+        self._galaxy_rng_seed = None
+
+    def _get_galaxy_rng_seed(self, igal, ichunk):
+        """Return the noise seed for a galaxy (or one of its chunks).
+
+        The seed depends only on the base seed and the galaxy's
+        position in the full set of galaxies (and the chunk's position
+        if the galaxy was split), not on the rank or how far a
+        previous run got.
+
+        Args:
+            igal (int):
+                The index of the galaxy on this rank.
+            ichunk (int):
+                The index of the chunk within the galaxy.
+
+        Returns:
+            int: The seed.
+        """
+        return int(
+            np.random.SeedSequence(
+                [self.rng_seed, self.n_galaxies_offset + igal, ichunk]
+            ).generate_state(1)[0]
+        )
 
     def _say_hello(self):
         """Print a nice welcome."""
@@ -3040,6 +3197,7 @@ class Pipeline:
                     nthreads=self.nthreads,
                     instrument=inst,
                     cosmo=op_kwargs["cosmo"],
+                    rng_seed=self._galaxy_rng_seed,
                 )
 
         # Honour any requested output dtype for the stored images
@@ -3269,6 +3427,7 @@ class Pipeline:
                     cosmo=op_kwargs.get("cosmo", None),
                     nthreads=self.nthreads,
                     instrument=inst,
+                    rng_seed=self._galaxy_rng_seed,
                 )
 
         # Honour any requested output dtype for the stored images
@@ -3470,6 +3629,7 @@ class Pipeline:
                     nthreads=self.nthreads,
                     instrument=inst,
                     cosmo=op_kwargs["cosmo"],
+                    rng_seed=self._galaxy_rng_seed,
                 )
 
         img_dtype = self._out_dtypes.get("line_maps_luminosity")
@@ -3688,6 +3848,7 @@ class Pipeline:
                     cosmo=op_kwargs.get("cosmo", None),
                     nthreads=self.nthreads,
                     instrument=inst,
+                    rng_seed=self._galaxy_rng_seed,
                 )
 
         img_dtype = self._out_dtypes.get("line_maps_flux")
@@ -4484,6 +4645,53 @@ class Pipeline:
             PipelineNotReady:
                 If the pipeline is not ready to a specific operation.
         """
+        # While checkpointing, the checkpoint signal requests a checkpoint
+        # at the next galaxy boundary. Signal handlers can only be installed
+        # from the main thread.
+        sig = self._checkpoint_signal
+        install = (
+            self._checkpointing
+            and sig is not None
+            and threading.current_thread() is threading.main_thread()
+        )
+        if install:
+            previous = signal.getsignal(sig)
+            signal.signal(sig, self._request_checkpoint)
+
+        # Run, putting back whatever handled the signal before us however
+        # the run ends
+        try:
+            self._run()
+        finally:
+            if install:
+                signal.signal(
+                    sig, previous if previous is not None else signal.SIG_DFL
+                )
+
+    def _request_checkpoint(self, signum, frame):
+        """Handle the checkpoint signal by requesting a checkpoint.
+
+        The checkpoint itself is written by the run loop once the galaxy
+        being processed is done.
+
+        Args:
+            signum (int):
+                The signal received.
+            frame (frame):
+                The stack frame the signal interrupted.
+        """
+        self._checkpoint_requested = True
+
+    def _run(self):
+        """Run the pipeline (see run).
+
+        Raises:
+            PipelineNotReady:
+                If the pipeline is not ready to a specific operation.
+            InconsistentArguments:
+                If a Pipeline flushing its outputs is run twice, or the
+                run can't be resumed from the checkpoint it was left.
+        """
         # Ensure we are ready
         if not self._loaded_galaxies:
             raise exceptions.PipelineNotReady(
@@ -4527,6 +4735,10 @@ class Pipeline:
         # Prewarm instruments before processing galaxies.
         self._prepare_instruments()
 
+        # How many galaxies have already been done? (None unless we resume
+        # from a checkpoint below.)
+        n_done = 0
+
         # If we are flushing outputs while running we need the output file
         # up front. This must happen here, rather than at the first flush,
         # since creating the file is collective and ranks flush at
@@ -4538,6 +4750,14 @@ class Pipeline:
                 raise exceptions.InconsistentArguments(
                     "A Pipeline with flushing enabled cannot run twice."
                 )
+
+            # If we are checkpointing, pick up from the last checkpoint (if
+            # resuming) and send the outputs to segments. This comes before
+            # the file is created since a resumed run reuses the seed
+            # written to it, and before we start consuming galaxies.
+            if self._checkpointing:
+                n_done = self._start_checkpointing()
+
             self._create_output_file()
 
         # Print the header for the pipeline run to the console
@@ -4546,7 +4766,7 @@ class Pipeline:
 
         # Loop over galaxies and compute what has been requested using get_*
         # signalling methods
-        igal = 0
+        igal = n_done
         _gal = None
         while len(self.galaxies) > 0:
             start_gal = time.perf_counter()
@@ -4583,10 +4803,15 @@ class Pipeline:
 
             # Loop over the split galaxies list (which may just be a list
             # containing the original gal above)
+            ichunk = 0
             while len(gals) > 0:
                 # Get the next galaxy
                 with timer("Pipeline.run.pop_chunk"):
                     _gal = gals.pop(0)
+
+                # Seed any noise for this chunk
+                self._galaxy_rng_seed = self._get_galaxy_rng_seed(igal, ichunk)
+                ichunk += 1
 
                 # Are we generating SFZHs?
                 if self._do_sfzh:
@@ -4680,6 +4905,14 @@ class Pipeline:
             if self.io_buffers.should_flush():
                 self._flush_outputs()
 
+            # Checkpoint if it's time (or we've been asked to)
+            if self._checkpointing and (
+                self._checkpoint_requested
+                or time.perf_counter() - self._last_checkpoint
+                >= self._checkpoint_interval
+            ):
+                self._checkpoint(igal + 1)
+
             # Output into the progress table
             self._add_progress_row(gal, igal, start_gal)
             igal += 1
@@ -4687,6 +4920,12 @@ class Pipeline:
             # Now we can remove the galaxy to free up memory
             with timer("Pipeline.run.cleanup_galaxy"):
                 del gal
+
+        # Mark the run complete in a final checkpoint. This must come before
+        # the cosmic SEDs and operation counts are combined across ranks,
+        # since the checkpoint holds this rank's alone.
+        if self._checkpointing:
+            self._checkpoint(igal, status="complete")
 
         # print the footer for the pipeline run to the console
         with timer("Pipeline.run.print_progress_footer"):
@@ -4707,6 +4946,433 @@ class Pipeline:
 
         # Flag that we have run the pipeline
         self._analysis_complete = True
+
+    def _start_checkpointing(self):
+        """Get ready to checkpoint the run, resuming it if asked to.
+
+        This is a collective operation.
+
+        Returns:
+            int: The number of this rank's galaxies already done.
+
+        Raises:
+            InconsistentArguments:
+                If the run can't be resumed from the checkpoint it was left.
+        """
+        # Fingerprint the run before we start consuming galaxies
+        self._fingerprints = self._get_fingerprints()
+
+        # Pick up from the last checkpoint if there is one to resume
+        n_done = self._load_checkpoint()
+
+        # Send the outputs to the first segment and start the clock
+        self._open_segment()
+        self._last_checkpoint = time.perf_counter()
+
+        return n_done
+
+    def _get_fingerprints(self):
+        """Return hashes identifying the run's configuration and inputs.
+
+        A resumed run must match both, otherwise the galaxies already
+        done would not line up with those still to do.
+
+        Returns:
+            dict: The configuration and galaxies fingerprints.
+        """
+        # The configuration is the operations signalled (their arguments
+        # and what they flagged to compute and write, since some store no
+        # arguments), the emission models, the instruments and the extra
+        # analysis functions (with their arguments, in the order they
+        # run), the IGM (described by what it is compared by) and the
+        # size galaxies are split into (which sets each chunk's noise
+        # seed) and the precision of each operation's outputs. Each emission
+        # model is described by its label, its summary (what it does and
+        # with which grid, models, transformer or generator, less any
+        # memory addresses), its fixed parameters, masks and scalings.
+        ops = self._operation_kwargs
+        igm = self._igm
+        config = (
+            sorted(
+                (name, str(resolve_out_dtype(dtype)))
+                for name, dtype in self._out_dtypes.items()
+            ),
+            sorted(
+                (name, flag)
+                for name, flag in vars(self).items()
+                if name.startswith(("_do_", "_write_"))
+            ),
+            sorted(
+                (
+                    name,
+                    sorted(map(str, labels)),
+                    checkpoint.describe(kw.kwargs),
+                )
+                for name, entries in ops._func_map.items()
+                for kw, labels in entries.items()
+            ),
+            sorted(
+                (name, checkpoint.describe(kw.kwargs))
+                for name, kw in ops._unique_func_map.items()
+            ),
+            sorted(
+                (
+                    str(label),
+                    re.sub(
+                        r" at 0x[0-9a-f]+",
+                        "",
+                        "\n".join(
+                            [
+                                *model._summary(),
+                                repr(model.transformer),
+                                repr(model.generator),
+                            ]
+                        ),
+                    ),
+                    checkpoint.describe(
+                        (model.fixed_parameters, model.masks, model.scale_by)
+                    ),
+                )
+                for label, model in self.emission_model.items()
+            ),
+            sorted(
+                (checkpoint.describe(i) for i in self.instruments), key=str
+            ),
+            list(
+                zip(
+                    self._analysis_results_keys,
+                    self._analysis_funcs,
+                    self._analysis_args,
+                    self._analysis_kwargs,
+                )
+            ),
+            None
+            if igm is None
+            else (
+                type(igm).__name__,
+                [
+                    getattr(igm, key)
+                    for key in getattr(
+                        igm, "_equality_params", igm._required_params
+                    )
+                ],
+            ),
+            self._max_npart,
+        )
+
+        # The galaxies are identified by what we already know of them
+        # without computing anything, in order
+        # ponytail: names, redshifts and counts only, hash the particle
+        # data if swapped lookalike galaxies ever need catching (costs a
+        # pass over every array at each launch)
+        galaxies = [
+            (
+                getattr(gal, "name", None),
+                gal.redshift,
+                getattr(gal.stars, "nstars", None),
+                getattr(gal.black_holes, "nbh", None),
+            )
+            for gal in self.galaxies
+        ]
+
+        return {
+            "config": checkpoint.fingerprint(config),
+            "galaxies": checkpoint.fingerprint(galaxies),
+        }
+
+    def _open_segment(self):
+        """Send the galaxy outputs to the next segment file."""
+        self.io_helper.open_segment(
+            checkpoint.segment_path(
+                self.io_helper.filepath, self._segment_index
+            )
+        )
+        self._segment_index += 1
+
+    def _load_checkpoint(self):
+        """Pick up from the last checkpoint, if resuming.
+
+        Without a usable checkpoint (or when not resuming) this clears out
+        anything a previous run left behind instead.
+
+        This is a collective operation.
+
+        Returns:
+            int: The number of this rank's galaxies already done.
+
+        Raises:
+            InconsistentArguments:
+                If the checkpoint can't be resumed by this run.
+            RuntimeError:
+                If resuming failed on another rank.
+        """
+        # A failure on one rank must stop them all, rather than leave the
+        # others waiting on it at the next collective
+        error = None
+        seed = self.rng_seed
+        try:
+            n_done = self._restore_checkpoint()
+        except Exception as e:
+            error = e
+        if self.using_mpi and any(self.comm.allgather(error is not None)):
+            raise error or RuntimeError(
+                "Resuming from a checkpoint failed on another rank."
+            )
+        if error is not None:
+            raise error
+
+        # Every rank must carry on with the seed the run started with,
+        # including any that had no checkpoint to restore it from (a rank
+        # whose seed didn't change already agrees with those)
+        if self.using_mpi:
+            restored = self.comm.allgather(
+                self.rng_seed if self.rng_seed != seed else None
+            )
+            self.rng_seed = next(
+                (s for s in restored if s is not None), self.rng_seed
+            )
+
+        return n_done
+
+    def _restore_checkpoint(self):
+        """Load, validate and restore this rank's checkpoint.
+
+        Returns:
+            int: The number of this rank's galaxies already done.
+
+        Raises:
+            InconsistentArguments:
+                If neither the checkpoint nor the previous one is intact
+                and written by this run.
+        """
+        # Which checkpoints did a previous run leave behind?
+        filepath = self.io_helper.filepath
+        ckpt = checkpoint.checkpoint_path(filepath)
+        candidates = [p for p in (ckpt, f"{ckpt}.prev") if os.path.exists(p)]
+
+        # If we aren't resuming we start again without them
+        state = None
+        if candidates and not self._resume:
+            warn(
+                f"Removing the checkpoint left by a previous run in "
+                f"{ckpt}. Pass resume=True to pick up from it instead."
+            )
+            for path in candidates:
+                os.remove(path)
+
+        # Otherwise, load the newest checkpoint that is intact and matches
+        # this run, falling back to the previous one
+        elif candidates:
+            errors = []
+            for path in candidates:
+                try:
+                    state = checkpoint.read_checkpoint(path)
+                    self._validate_checkpoint(state)
+                    break
+                except Exception as e:
+                    errors.append(f"{path}: {e}")
+                    state = None
+            if state is None:
+                raise exceptions.InconsistentArguments(
+                    "Cannot resume from a checkpoint:\n" + "\n".join(errors)
+                )
+
+            # Make sure a broken checkpoint never becomes our fallback
+            if path != ckpt and os.path.exists(ckpt):
+                os.remove(ckpt)
+
+        # Nothing to resume from, so this is the first launch
+        elif self._resume:
+            self._print("No checkpoint found, starting from scratch.")
+
+        # Anything the checkpoint doesn't reference (the segment open when
+        # the run was killed, those merged away) is not needed
+        keep = (
+            {os.path.basename(p) for p, _ in state["segments"]}
+            if state is not None
+            else set()
+        )
+        stem, ext = os.path.splitext(filepath)
+        for path in glob.glob(f"{glob.escape(stem)}.seg*{ext}*"):
+            if os.path.basename(path) not in keep:
+                os.remove(path)
+
+        # Without a checkpoint we have nothing to restore
+        if state is None:
+            return 0
+
+        # Reuse the seed so the galaxies still to do get the noise they
+        # would have had
+        attrs = state["attrs"]
+        n_done = int(attrs["n_done"])
+        self.rng_seed = int(attrs["rng_seed"])
+
+        # Restore the running state: the cosmic SEDs summed so far and the
+        # number of each operation done
+        cosmic = state["nested"]["CosmicSED"]
+        self.io_buffers.cosmic_lnus = cosmic["Lnu"]
+        self.io_buffers.cosmic_fnus = cosmic["Fnu"]
+        self.io_buffers.cosmic_lnu_counts = cosmic["LnuCounts"]
+        self.io_buffers.cosmic_fnu_counts = cosmic["FnuCounts"]
+
+        # Restore the line wavelengths (set by the first galaxy with
+        # lines), we may have no galaxies left to get them from
+        lines = state["nested"].get("Lines")
+        if lines is not None:
+            self.io_buffers.line_lams = lines["Wavelengths"]
+        self._op_counts.update(
+            {key: int(value) for key, value in state["op_counts"].items()}
+        )
+
+        # Carry on numbering segments after those we keep
+        self._segments = state["segments"]
+        self._segment_index = 1 + max(
+            (checkpoint.segment_index(p) for p, _ in self._segments),
+            default=-1,
+        )
+
+        # Drop the galaxies already done
+        self.galaxies = self.galaxies[n_done:]
+        self._print(
+            f"Resuming from {path} after {n_done} galaxies "
+            f"({attrs['status']})."
+        )
+
+        return n_done
+
+    def _validate_checkpoint(self, state):
+        """Make sure a checkpoint belongs to this run.
+
+        Args:
+            state (dict): The checkpoint (see checkpoint.read_checkpoint).
+
+        Raises:
+            InconsistentArguments:
+                If the checkpoint was written by a different run.
+        """
+        # The galaxies must be partitioned over the ranks as they were
+        attrs = state["attrs"]
+        expected = {
+            "nranks": self.size,
+            "n_galaxies_local": self.n_galaxies_local,
+            "n_galaxies_offset": self.n_galaxies_offset,
+        }
+        for key, value in expected.items():
+            if attrs[key] != value:
+                raise exceptions.InconsistentArguments(
+                    f"The checkpoint has {key}={attrs[key]} but this run "
+                    f"has {value}."
+                )
+
+        # The run must be doing the same things to the same galaxies
+        for key, value in self._fingerprints.items():
+            if state["fingerprints"][key] != value:
+                raise exceptions.InconsistentArguments(
+                    f"The checkpoint was written for different {key} "
+                    "(the signalled operations, emission model, "
+                    "instruments or the galaxies and their order must "
+                    "match)."
+                )
+
+        # The galaxies already done must still be on disk
+        for path, _ in state["segments"]:
+            if not os.path.exists(path):
+                raise exceptions.InconsistentArguments(
+                    f"The checkpoint's segment {path} is missing."
+                )
+
+    @timed("Pipeline._checkpoint")
+    def _checkpoint(self, n_done, status="running"):
+        """Checkpoint the run so it can be resumed from here.
+
+        This flushes the outputs, closes the open segment (merging the
+        closed segments into one if there are too many), writes the
+        checkpoint and opens the next segment. Checkpoints are local to
+        each rank.
+
+        Args:
+            n_done (int):
+                The number of this rank's galaxies done so far.
+            status (str):
+                "running", or "complete" once every galaxy is done.
+        """
+        start = time.perf_counter()
+
+        # Flush and close the open segment
+        if self.io_buffers.ngalaxies > 0:
+            self._flush_outputs()
+        if self.io_helper.rows_written > 0:
+            # Without any per-galaxy outputs (e.g. only a cosmic SED)
+            # nothing has created the segment, but it must exist to be
+            # resumed and merged (merging nothing into it creates it empty)
+            checkpoint.merge_segments([], self.io_helper.segment_filepath)
+            self._segments.append(
+                (self.io_helper.segment_filepath, self.io_helper.rows_written)
+            )
+
+        # Merge the closed segments if there are too many. The merged away
+        # files are still referenced by the previous checkpoint (our
+        # fallback) so they can only go once the next one is written.
+        # ponytail: full-merge compaction, tiered merging if long runs with
+        # frequent checkpoints make the rewrite cost bite
+        merged_away = []
+        if len(self._segments) >= checkpoint._MAX_SEGMENTS:
+            merged = checkpoint.segment_path(
+                self.io_helper.filepath, self._segment_index
+            )
+            self._segment_index += 1
+            checkpoint.merge_segments(self._segments, f"{merged}.tmp")
+            os.replace(f"{merged}.tmp", merged)
+            merged_away = [path for path, _ in self._segments]
+            self._segments = [
+                (merged, sum(nrows for _, nrows in self._segments))
+            ]
+
+        # The running state: the cosmic SEDs summed so far and the line
+        # wavelengths (if a galaxy has set them yet)
+        nested = {
+            "CosmicSED/Lnu": self.io_buffers.cosmic_lnus,
+            "CosmicSED/Fnu": self.io_buffers.cosmic_fnus,
+            "CosmicSED/LnuCounts": self.io_buffers.cosmic_lnu_counts,
+            "CosmicSED/FnuCounts": self.io_buffers.cosmic_fnu_counts,
+        }
+        if self.io_buffers.line_lams is not None:
+            nested["Lines"] = {"Wavelengths": self.io_buffers.line_lams}
+
+        # Write the checkpoint
+        checkpoint.write_checkpoint(
+            checkpoint.checkpoint_path(self.io_helper.filepath),
+            attrs={
+                "synthesizer_version": __version__,
+                "nranks": self.size,
+                "rank": self.rank,
+                "n_galaxies_local": self.n_galaxies_local,
+                "n_galaxies_offset": self.n_galaxies_offset,
+                "n_done": n_done,
+                "rng_seed": str(self.rng_seed),
+                "timestamp": time.time(),
+                "outpath": str(self.io_helper.outpath),
+                "status": status,
+            },
+            fingerprints=self._fingerprints,
+            segments=self._segments,
+            nested=nested,
+            op_counts=self._op_counts,
+        )
+
+        # Nothing references the segments merged away last time now
+        for path in self._stale_segments:
+            if os.path.exists(path):
+                os.remove(path)
+        self._stale_segments = merged_away
+
+        # Carry on into a new segment, unless we're done
+        if status == "running":
+            self._open_segment()
+        self._last_checkpoint = time.perf_counter()
+        self._checkpoint_requested = False
+
+        self._took(start, f"Checkpointing after {n_done} galaxies")
 
     @timed("Pipeline._flush_outputs")
     def _flush_outputs(self):
@@ -4954,7 +5620,14 @@ class Pipeline:
         # Write the per-galaxy data, unless an earlier attempt that failed
         # later on already appended it to the flushed file
         if not self.io_helper.galaxy_outputs_written:
-            self._write_galaxy_outputs()
+            # A checkpointed run has already flushed every galaxy to its
+            # segments, so merge those into the file instead
+            if self._checkpointing:
+                checkpoint.merge_segments(
+                    self._segments, self.io_helper.filepath
+                )
+            else:
+                self._write_galaxy_outputs()
             self.io_helper.galaxy_outputs_written = True
 
         # Write the data that isn't per galaxy
@@ -4964,6 +5637,20 @@ class Pipeline:
         # A flushed file cannot be written again: its earlier galaxies no
         # longer live on the Pipeline for a second pass.
         self.io_helper.finalised = True
+
+        # The output file is complete, so the run no longer needs its
+        # segments or checkpoints
+        if self._checkpointing:
+            ckpt = checkpoint.checkpoint_path(self.io_helper.filepath)
+            for path in [
+                *(path for path, _ in self._segments),
+                *self._stale_segments,
+                ckpt,
+                f"{ckpt}.prev",
+            ]:
+                if os.path.exists(path):
+                    os.remove(path)
+
         self._took(write_start, "Writing data")
 
         # Totally done!
@@ -4995,6 +5682,7 @@ class Pipeline:
             self.instruments,
             self.emission_model,
             include_lines=self._write_lines or self._write_flux_lines,
+            rng_seed=self.rng_seed,
         )
 
     @property
