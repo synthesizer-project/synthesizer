@@ -55,10 +55,10 @@ DUST_POPULATIONS = {
     },
 }
 DUST_COMPONENT_FRACTIONS = {
-    "sigmalos_graphite_a0p01um": 0.18,
-    "sigmalos_graphite_a0p1um": 0.32,
-    "sigmalos_silicate_a0p01um": 0.12,
-    "sigmalos_silicate_a0p1um": 0.38,
+    "sigmalos_graphite_small": 0.18,
+    "sigmalos_graphite_large": 0.32,
+    "sigmalos_silicate_small": 0.12,
+    "sigmalos_silicate_large": 0.38,
 }
 
 
