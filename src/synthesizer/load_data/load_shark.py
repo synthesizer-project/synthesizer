@@ -41,11 +41,7 @@ import numpy as np
 from unyt import Msun, yr
 
 from synthesizer import exceptions
-from synthesizer.load_data.utils import (
-    bin_overlap_matrix,
-    cic_matrix,
-    split_age_bins,
-)
+from synthesizer.load_data.utils import cic_matrix, split_age_bins
 from synthesizer.parametric.galaxy import Galaxy as ParametricGalaxy
 from synthesizer.parametric.stars import Stars as ParametricStars
 from synthesizer.particle.galaxy import Galaxy as ParticleGalaxy
@@ -79,12 +75,10 @@ def load_SHARK(
             'particle' (default) returns particle galaxies with one
             particle per non-zero bin per component, split at every grid
             age the bin contains so young star formation is resolved.
-            'parametric' spreads each bin onto the grid ages with the bin
-            in cell approach (the ``parametric.Stars`` convention) and
-            returns parametric galaxies. Note the per-particle component
-            tags are lost in the combined SFZH; pass e.g.
-            ``components=("disks",)`` for per-component parametric
-            galaxies.
+            'parametric' returns parametric galaxies holding the bins
+            exactly (via ``parametric.Stars.from_binned``), with each
+            component a named population (e.g. ``stars["disks"]``) and
+            each bin's metallicity a single value.
         components (tuple):
             SHARK components to include, a subset of
             ('disks', 'bulges_mergers', 'bulges_diskins').
@@ -162,14 +156,12 @@ def load_SHARK(
         b, age, frac = split_age_bins(lo, hi, grid_ages)
         mass, zmet, tags = mass[:, b] * frac, zmet[:, b], tags[b]
     else:
-        # Every component shares the same bins, so spread them onto the
-        # grid ages once and repeat the result for each component
-        nbin = delta_t.size
-        overlap = np.tile(
-            bin_overlap_matrix(lo[:nbin], hi[:nbin], grid.log10ages),
-            (ncomp, 1),
-        )
+        # Ages of the bin edges, oldest first, ending at the output
+        age_edges = np.append(hi[: delta_t.size], 0.0)
+
+        # Each grid metallicity is a single value (a zero width bin)
         log10zs = np.log10(grid.metallicities)
+        metal_edges = np.repeat(grid.metallicities, 2)
 
     if verbose:
         print(
@@ -195,13 +187,21 @@ def load_SHARK(
                 star_component=tags[keep],
             )
         else:
-            # Z = 0 bins clamp to the lowest grid metallicity
+            # Spread each bin's metallicity onto the grid metallicities
+            # (exactly as the bin in cell weights spread a single value), so
+            # the bins only need the grid's metallicities; Z = 0 clamps to
+            # the lowest grid metallicity
             with np.errstate(divide="ignore"):
                 zw = cic_matrix(np.log10(z[keep]), log10zs)
-            stars = ParametricStars(
-                grid.log10ages,
-                grid.metallicities,
-                sfzh=overlap[keep].T @ (m[keep, None] * zw),
+            masses = np.zeros((ncomp * delta_t.size, 2 * log10zs.size - 1))
+            masses[np.flatnonzero(keep), ::2] = m[keep, None] * zw
+            stars = ParametricStars.from_binned(
+                age_edges,
+                metal_edges,
+                masses.reshape(ncomp, delta_t.size, -1),
+                names=list(components),
+                log10ages=grid.log10ages,
+                metallicities=grid.metallicities,
             )
 
         galaxy_cls = (

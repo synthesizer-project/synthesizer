@@ -823,17 +823,191 @@ void weight_loop_bic(GridProps *grid_props, Populations *pops, int out_size,
   toc("weight_loop_bic");
 }
 
+/**
+ * @brief Calculate the grid weights of a single population using a bin in
+ *        cell (BIC) approach.
+ *
+ * @tparam PopReal The floating-point type of the population arrays.
+ * @tparam OutT The floating-point type stored in the output buffer.
+ * @param tables: The per axis BIC tables.
+ * @param grid_props: A struct containing the properties along each grid axis.
+ * @param pops: A struct containing the population properties.
+ * @param ipop: The population to spread onto the grid.
+ * @param accum: A grid sized double precision accumulation buffer.
+ * @param out: The (npop, grid size) output array.
+ */
+template <typename PopReal, typename OutT>
+static void weight_population_bic(
+    const std::array<BicAxisTable, MAX_GRID_NDIM> &tables,
+    GridProps *grid_props, Populations *pops, const int ipop,
+    std::vector<double> &accum, OutT *out) {
+
+  /* Get this population's masses and somewhere to store each bin's N
+   * dimensional index. */
+  const PopReal *masses =
+      pops->get_masses<PopReal>() + static_cast<size_t>(ipop) * pops->ncells;
+  std::array<int, MAX_GRID_NDIM> bin_inds;
+
+  /* Accumulate in double regardless of the requested output precision. */
+  std::fill(accum.begin(), accum.end(), 0.0);
+
+  /* Loop over the population's bins. */
+  for (int cell = 0; cell < pops->ncells; cell++) {
+
+    /* Skip empty bins (masked out bins have empty table runs). */
+    const double mass = static_cast<double>(masses[cell]);
+    if (mass == 0.0) {
+      continue;
+    }
+
+    /* Get the bin's index along each grid axis and spread its mass onto
+     * the grid. */
+    pops->get_bin_inds(cell, bin_inds);
+    spread_bin_bic(tables, pops->ndim, grid_props->dims, bin_inds, mass,
+                   accum.data());
+  }
+
+  /* Fold the double precision accumulation into the population's row. */
+  const int grid_size = grid_props->size;
+  OutT *row = out + static_cast<size_t>(ipop) * grid_size;
+  for (int i = 0; i < grid_size; i++) {
+    row[i] += static_cast<OutT>(accum[i]);
+  }
+}
+
+/**
+ * @brief This calculates the grid weights of each population separately
+ *        using a bin in cell (BIC) approach.
+ *
+ * This is the serial version of the function.
+ *
+ * @tparam PopReal The floating-point type of the population arrays.
+ * @tparam OutT The floating-point type stored in the output buffer.
+ * @param tables: The per axis BIC tables.
+ * @param grid_props: A struct containing the properties along each grid axis.
+ * @param pops: A struct containing the population properties.
+ * @param out: The (npop, grid size) output array.
+ */
+template <typename PopReal, typename OutT>
+static void weight_loop_bic_per_population_serial(
+    const std::array<BicAxisTable, MAX_GRID_NDIM> &tables,
+    GridProps *grid_props, Populations *pops, OutT *out) {
+
+  /* Loop over the populations, reusing one accumulation buffer. */
+  std::vector<double> accum(grid_props->size);
+  for (int ipop = 0; ipop < pops->npop; ipop++) {
+    weight_population_bic<PopReal, OutT>(tables, grid_props, pops, ipop, accum,
+                                         out);
+  }
+}
+
+/**
+ * @brief This calculates the grid weights of each population separately
+ *        using a bin in cell (BIC) approach.
+ *
+ * This is the parallel version of the function. The populations are split
+ * between threads, each writing only its own populations' rows.
+ *
+ * @tparam PopReal The floating-point type of the population arrays.
+ * @tparam OutT The floating-point type stored in the output buffer.
+ * @param tables: The per axis BIC tables.
+ * @param grid_props: A struct containing the properties along each grid axis.
+ * @param pops: A struct containing the population properties.
+ * @param out: The (npop, grid size) output array.
+ * @param nthreads: The number of threads to use.
+ */
+#ifdef WITH_OPENMP
+template <typename PopReal, typename OutT>
+static void weight_loop_bic_per_population_omp(
+    const std::array<BicAxisTable, MAX_GRID_NDIM> &tables,
+    GridProps *grid_props, Populations *pops, OutT *out, int nthreads) {
+
+  /* There is no work for more threads than populations (each would only
+   * allocate a buffer). */
+#pragma omp parallel num_threads(std::min(nthreads, pops->npop))
+  {
+    /* Each thread needs its own accumulation buffer. */
+    std::vector<double> accum(grid_props->size);
+
+    /* Loop over the populations assigned to this thread. */
+#pragma omp for schedule(static)
+    for (int ipop = 0; ipop < pops->npop; ipop++) {
+      weight_population_bic<PopReal, OutT>(tables, grid_props, pops, ipop,
+                                           accum, out);
+    }
+  }
+}
+#endif /* WITH_OPENMP */
+
+/**
+ * @brief This calculates the grid weights of each population separately
+ *        using a bin in cell (BIC) approach.
+ *
+ * The output has one grid sized row per population.
+ *
+ * This is a wrapper which calls the correct function based on the number of
+ * threads requested and whether OpenMP is available.
+ *
+ * @tparam PopReal The floating-point type of the population arrays.
+ * @tparam GridReal The floating-point type of the grid axis arrays.
+ * @tparam OutT The floating-point type stored in the output buffer.
+ * @param grid_props: A struct containing the properties along each grid axis.
+ * @param pops: A struct containing the population properties.
+ * @param out: The (npop, grid size) output array.
+ * @param nthreads: The number of threads to use.
+ */
+template <typename PopReal, typename GridReal, typename OutT>
+void weight_loop_bic_per_population(GridProps *grid_props, Populations *pops,
+                                    OutT *out, const int nthreads) {
+
+  tic("weight_loop_bic_per_population");
+
+  /* Compute each axis' grid points and fractions once. */
+  std::array<BicAxisTable, MAX_GRID_NDIM> tables;
+  build_bic_tables<PopReal, GridReal>(grid_props, pops, tables);
+
+  /* Call the correct function for the configuration/number of threads. */
+
+#ifdef WITH_OPENMP
+
+  /* If we have multiple threads and OpenMP we can parallelise (as long as
+   * there are populations to split between the threads). */
+  if (nthreads > 1 && pops->npop > 1) {
+    weight_loop_bic_per_population_omp<PopReal, OutT>(tables, grid_props, pops,
+                                                      out, nthreads);
+  }
+  /* Otherwise there's no point paying the OpenMP overhead. */
+  else {
+    weight_loop_bic_per_population_serial<PopReal, OutT>(tables, grid_props,
+                                                         pops, out);
+  }
+
+#else
+
+  (void)nthreads;
+
+  /* We don't have OpenMP, just call the serial version. */
+  weight_loop_bic_per_population_serial<PopReal, OutT>(tables, grid_props,
+                                                       pops, out);
+
+#endif
+
+  toc("weight_loop_bic_per_population");
+}
+
 /* Explicit instantiations to satisfy multi-extension linking. All
  * (PartReal, GridReal, OutT) combinations are required by the dtype
  * dispatchers in sfzh and integrated_spectra (and, for weight_loop_bic,
  * parametric_spectra). */
-#define INSTANTIATE_WEIGHT_LOOPS(PartReal, GridReal, OutT) \
-  template void weight_loop_cic<PartReal, GridReal, OutT>( \
-      GridProps *, Particles *, int, OutT *, const int);   \
-  template void weight_loop_ngp<PartReal, GridReal, OutT>( \
-      GridProps *, Particles *, int, OutT *, const int);   \
-  template void weight_loop_bic<PartReal, GridReal, OutT>( \
-      GridProps *, Populations *, int, OutT *, const int);
+#define INSTANTIATE_WEIGHT_LOOPS(PartReal, GridReal, OutT)                \
+  template void weight_loop_cic<PartReal, GridReal, OutT>(                \
+      GridProps *, Particles *, int, OutT *, const int);                  \
+  template void weight_loop_ngp<PartReal, GridReal, OutT>(                \
+      GridProps *, Particles *, int, OutT *, const int);                  \
+  template void weight_loop_bic<PartReal, GridReal, OutT>(                \
+      GridProps *, Populations *, int, OutT *, const int);                \
+  template void weight_loop_bic_per_population<PartReal, GridReal, OutT>( \
+      GridProps *, Populations *, OutT *, const int);
 
 INSTANTIATE_WEIGHT_LOOPS(float, float, float)
 INSTANTIATE_WEIGHT_LOOPS(float, float, double)

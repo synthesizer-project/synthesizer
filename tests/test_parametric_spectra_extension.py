@@ -6,6 +6,7 @@ from synthesizer.extensions.integrated_spectra import compute_integrated_sed
 from synthesizer.extensions.parametric_spectra import (
     compute_integrated_parametric_sed,
     compute_parametric_weights,
+    compute_population_seds,
 )
 
 # An irregular 3D grid: a log10 age axis, a log10 metallicity axis and a
@@ -274,6 +275,140 @@ def test_out_of_range_mass_is_clamped_to_edge_points():
     np.testing.assert_allclose(weights, expected)
 
 
+def test_population_seds_sum_to_integrated():
+    """Per population spectra must sum to the integrated spectrum."""
+    edges = _wide_edges()
+    masses = _random_masses(edges, npop=4)
+    spec, _ = _bic(edges, masses)
+    pop_specs, pop_weights = compute_population_seds(
+        _grid_spectra(),
+        GRID_AXES,
+        edges,
+        masses,
+        LOG_FLAGS,
+        (0, 1, 2),
+        (1.0, 1.0, 1.0),
+        1,
+        None,
+        None,
+        None,
+        None,
+    )
+    assert pop_specs.shape == (4, NLAM)
+    np.testing.assert_allclose(pop_specs.sum(axis=0), spec)
+
+    # The per population weights sum to the integrated weights and can be
+    # passed back in to skip computing them
+    np.testing.assert_allclose(pop_weights.sum(axis=0), _bic(edges, masses)[1])
+    again, _ = compute_population_seds(
+        _grid_spectra(),
+        GRID_AXES,
+        edges,
+        np.zeros_like(masses),
+        LOG_FLAGS,
+        (0, 1, 2),
+        (1.0, 1.0, 1.0),
+        1,
+        pop_weights,
+        None,
+        None,
+        None,
+    )
+    np.testing.assert_allclose(again, pop_specs)
+
+    # Each population on its own must match the integrated function
+    for ipop in range(masses.shape[0]):
+        single, _ = _bic(edges, masses[ipop : ipop + 1])
+        np.testing.assert_allclose(pop_specs[ipop], single)
+
+
+def _population_seds(masses, pop_weights=None):
+    """Compute the per population spectra on the wide test bins.
+
+    Args:
+        masses (np.ndarray):
+            The (npop, ...) bin masses.
+        pop_weights (np.ndarray):
+            Precomputed per population weights, or None.
+
+    Returns:
+        tuple:
+            The per population spectra and weights.
+    """
+    return compute_population_seds(
+        _grid_spectra(),
+        GRID_AXES,
+        _wide_edges(),
+        masses,
+        LOG_FLAGS,
+        (0, 1, 2),
+        (1.0, 1.0, 1.0),
+        1,
+        pop_weights,
+        None,
+        None,
+        None,
+    )
+
+
+def test_negative_weights_are_skipped_like_integrated():
+    """Negative weights must be skipped as the integrated spectra do."""
+    # Make one bin mass negative, giving negative weights (the other bins
+    # are the positive control)
+    edges = _wide_edges()
+    masses = _random_masses(edges, npop=1)
+    masses.flat[0] = -2.0
+
+    # The population must match the integrated spectrum, which skips the
+    # negative weights it was given
+    spec, weights = _bic(edges, masses)
+    pop_specs, _ = _population_seds(masses)
+    assert np.any(weights < 0)
+    np.testing.assert_allclose(pop_specs[0], spec)
+
+
+def test_misshapen_weights_raise():
+    """Precomputed weights with the right size but wrong shape must raise."""
+    # Get valid weights then swap their leading axes
+    masses = _random_masses(_wide_edges(), npop=2)
+    _, pop_weights = _population_seds(masses)
+    swapped = np.ascontiguousarray(np.swapaxes(pop_weights, 0, 1))
+
+    # The swapped weights must be rejected
+    with pytest.raises(ValueError):
+        _population_seds(masses, swapped)
+
+    # As must weights that aren't in the native byte order
+    with pytest.raises(ValueError):
+        _population_seds(
+            masses, pop_weights.astype(pop_weights.dtype.newbyteorder())
+        )
+
+
+def test_no_populations_threaded():
+    """No populations must give empty outputs, even with threads."""
+    # Compute the spectra of no populations with two threads
+    masses = _random_masses(_wide_edges(), npop=2)[:0]
+    pop_specs, pop_weights = compute_population_seds(
+        _grid_spectra(),
+        GRID_AXES,
+        _wide_edges(),
+        masses,
+        LOG_FLAGS,
+        (0, 1, 2),
+        (1.0, 1.0, 1.0),
+        2,
+        None,
+        None,
+        None,
+        None,
+    )
+
+    # Both outputs must be empty
+    assert pop_specs.shape[0] == 0
+    assert pop_weights.shape[0] == 0
+
+
 @pytest.mark.parametrize("nthreads", [2, 4])
 def test_threads_match_serial(nthreads):
     """Threaded results must match the serial results.
@@ -291,6 +426,19 @@ def test_threads_match_serial(nthreads):
     # Both must agree
     np.testing.assert_allclose(weights_t, weights)
     np.testing.assert_allclose(spec_t, spec)
+    args = (
+        _grid_spectra(),
+        GRID_AXES,
+        edges,
+        masses,
+        LOG_FLAGS,
+        (0, 1, 2),
+        (1.0, 1.0, 1.0),
+    )
+    np.testing.assert_allclose(
+        compute_population_seds(*args, nthreads, None, None, None, None)[0],
+        compute_population_seds(*args, 1, None, None, None, None)[0],
+    )
 
 
 def test_mask_clips_bins():
@@ -354,6 +502,21 @@ def test_lam_mask_zeroes_masked_wavelengths():
     # Unmasked wavelengths must match and masked wavelengths must be zero
     np.testing.assert_allclose(spec_masked[lam_mask], spec[lam_mask])
     assert np.all(spec_masked[~lam_mask] == 0)
+    pop_specs, _ = compute_population_seds(
+        _grid_spectra(),
+        GRID_AXES,
+        edges,
+        masses,
+        LOG_FLAGS,
+        (0, 1, 2),
+        (1.0, 1.0, 1.0),
+        1,
+        None,
+        None,
+        lam_mask,
+        None,
+    )
+    assert np.all(pop_specs[:, ~lam_mask] == 0)
 
 
 def test_precomputed_weights_are_reused():

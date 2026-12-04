@@ -2101,6 +2101,7 @@ class Sed:
             self._lnu.ndim == 2
             and isinstance(transmission, np.ndarray)
             and transmission.ndim == 1
+            and mask is None
         ):
             # This is the wavelength-only case: every row sees the same vector,
             # so the last-axis multiply kernel is the natural fit.
