@@ -2346,11 +2346,12 @@ class TestFromBinned:
         [
             (np.ones(4), None),
             (np.full((4, 2), np.nan), None),
+            (np.full((4, 2), -1.0), None),
             (np.ones((2, 4, 2)), ["disk", "disk"]),
         ],
     )
     def test_bad_masses_and_names_raise(self, test_grid, masses, names):
-        """Masses without an age axis, NaNs and repeated names are refused.
+        """Bad masses (1D, NaN or negative) and repeated names are refused.
 
         Args:
             test_grid (Grid):

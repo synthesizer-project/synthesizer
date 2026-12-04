@@ -450,6 +450,13 @@ class Stars(StarsComponent):
                 "Please check the input parameters."
             )
 
+        # Negative masses are unphysical
+        if np.any(masses < 0):
+            raise exceptions.InconsistentArguments(
+                "SFZH grid contains negative masses! "
+                "Please check the input parameters."
+            )
+
         # We can't normalise bins with no mass (e.g. an SFH or ZDist peaking
         # far outside the axes), doing so would silently make them NaN
         if (
@@ -1526,9 +1533,9 @@ class Stars(StarsComponent):
         Raises:
             InconsistentArguments:
                 If a mass is given, the masses don't match the edges, the
-                edges aren't monotonic, the masses aren't finite, the names
-                don't match the populations (or aren't unique) or there are
-                too few edges to default an axis.
+                edges aren't monotonic, the masses are negative or not
+                finite, the names don't match the populations (or aren't
+                unique) or there are too few edges to default an axis.
         """
         # The mass is set by the bins, so it can't also be given
         for name in ("initial_mass", "surviving_mass"):
@@ -1577,10 +1584,11 @@ class Stars(StarsComponent):
         if mass_units is not None:
             masses *= get_attr_unit_conversion(mass_units, "Msun")
 
-        # Nonfinite masses would poison everything downstream
-        if np.any(~np.isfinite(masses)):
+        # Nonfinite masses would poison everything downstream and negative
+        # masses are unphysical
+        if np.any(~np.isfinite(masses)) or np.any(masses < 0):
             raise exceptions.InconsistentArguments(
-                "from_binned masses contain NaN or Inf values."
+                "from_binned masses contain NaN, Inf or negative values."
             )
 
         # The edges must be in order
