@@ -248,7 +248,6 @@ class Stars(StarsComponent):
         metal_dist=None,
         fesc=None,
         fesc_ly_alpha=None,
-        extra_axes=None,
         **kwargs,
     ):
         """Initialise the parametric stellar population.
@@ -304,31 +303,37 @@ class Stars(StarsComponent):
                 The escape fraction of incident radiation from the stars.
             fesc_ly_alpha (float):
                 The escape fraction of Ly-alpha radiation from the stars.
-            extra_axes (dict):
-                Distributions along axes other than age and metallicity
-                (e.g. ionisation_parameter), keyed by the axis name, each
-                combined with the age and metallicity bins as an outer
-                product (see _add_extra_axes). Each is a single value
-                (float or unyt_quantity), a dict of discrete values and
-                their weights ({value: weight}), or a tuple (or list) of
-                bin edges and either the weight in each bin or a
-                distribution with a get_bin_weights(edges) method (e.g. a
-                ZDist). Names are linear (e.g. ionisation_parameter, not
-                log10ionisation_parameter). Grid axes
-                with no bins are otherwise taken from the emission model or
-                this object at extraction, like particle attributes.
             **kwargs (dict):
                 Arbitrary keyword arguments to be set as attributes on the
-                Stars instance.
+                Stars instance, exactly as for particles. A grid axis other
+                than age and metallicity (e.g. ionisation_parameter) takes
+                its value from these at extraction (or from the emission
+                model).
+
+                To instead distribute the mass along such an axis, pass the
+                axis (the increasing points defining it, like log10ages and
+                metallicities, named linearly, e.g. ionisation_parameter
+                not log10ionisation_parameter) together with
+                <axis>_dist, the distribution along it (like sf_hist and
+                metal_dist). The distribution is either:
+                    - An array of the weight at each point of the axis.
+                    - A distribution object (e.g. Dist.LogNormal), whose
+                      parameters can be functions of age.
+                    - A function of age returning the value at each age.
+                Each is combined with the age and metallicity bins as an
+                outer product (use from_binned for a joint distribution).
 
         Raises:
             InconsistentArguments:
                 If sf_hist or metal_dist is an unrecognised type, both
                 initial_mass and surviving_mass are given, surviving_mass
                 is given without a grid with a stellar_fraction, the bins
-                aren't finite or hold no mass to normalise, or extra_axes
-                is malformed (see _add_extra_axes).
+                aren't finite or hold no mass to normalise, or an axis
+                and its distribution are malformed (see _add_axes).
         """
+        # Separate the axes given with a distribution from the attributes
+        axes = self._pop_axis_dists(kwargs)
+
         # Instantiate the parent
         StarsComponent.__init__(
             self,
@@ -467,11 +472,11 @@ class Stars(StarsComponent):
         else:
             edges, masses = self._get_bins()
 
-        # Add any distributions along other axes
-        edges, masses, self._bin_units = self._add_extra_axes(
+        # Add the distributions along any further axes
+        edges, masses, self._bin_units = self._add_axes(
             edges,
             masses,
-            extra_axes,
+            axes,
             age_samples=lambda: self._get_age_samples(
                 edges["ages"], self.sf_hist_func
             ),
@@ -759,9 +764,7 @@ class Stars(StarsComponent):
                 # Add points for any metallicities beyond the axis (where
                 # mass forms), so they keep their value (as a constant one
                 # does) and aren't clamped onto its ends
-                values = np.broadcast_to(
-                    dist.get_metallicities(ages * yr), ages.shape
-                )
+                values = dist.get_metallicities(ages * yr)
                 formed = values[weights * age_masses[:, None] > 0]
                 ends = (
                     np.array([formed.min(), formed.max()])
@@ -948,35 +951,68 @@ class Stars(StarsComponent):
         weights[(*index, 2 * j + 2)] += frac
         return weights
 
+    @staticmethod
+    def _pop_axis_dists(kwargs):
+        """Remove the axes with a distribution from a set of arguments.
+
+        A distribution along an axis is given as <axis>_dist alongside the
+        axis itself (e.g. ionisation_parameter and
+        ionisation_parameter_dist), just as sf_hist and metal_dist go with
+        the ages and metallicities. An argument without a distribution is
+        left alone, it is an attribute of the Stars (as for particles).
+
+        Args:
+            kwargs (dict):
+                The arguments, the axes and their distributions are removed
+                from it.
+
+        Returns:
+            dict:
+                The (points, distribution) of each axis keyed by axis name,
+                in the order the distributions were given.
+
+        Raises:
+            InconsistentArguments:
+                If a distribution is given without its axis.
+        """
+        axes = {}
+        for key in [key for key in kwargs if key.endswith("_dist")]:
+            axis = key[: -len("_dist")]
+            if axis not in kwargs:
+                raise exceptions.InconsistentArguments(
+                    f"{key} needs the axis it is defined along, give "
+                    f"{axis} too."
+                )
+            axes[axis] = (kwargs.pop(axis), kwargs.pop(key))
+        return axes
+
     @classmethod
-    def _add_extra_axes(
-        cls, edges, masses, extra_axes, units=None, age_samples=None
-    ):
-        """Add distributions along other axes to a set of bins.
+    def _add_axes(cls, edges, masses, axes, units=None, age_samples=None):
+        """Add distributions along further axes to a set of bins.
 
         Each distribution is combined with the existing bins as an outer
         product, so it is the same for every existing bin (use from_binned
-        with extra_edges for a joint distribution).
+        for a joint distribution).
 
         Args:
             edges (dict):
                 The existing bin edges keyed by axis name.
             masses (np.ndarray):
                 The existing bin masses.
-            extra_axes (dict):
-                The distribution along each new axis keyed by its (linear)
-                name. Each is a single value (float or unyt_quantity), a
-                dict of discrete values and their weights ({value: weight},
-                zero width bins at the values), or a tuple (or list) of bin
-                edges and either the weight in each bin or a distribution
-                with a get_bin_weights(edges) method. Weights are
-                normalised, so the mass is unchanged. A value that depends
-                on age is a tuple of points and a function of age, split
-                linearly between the points, and a distribution can depend
-                on age (see ZDist); both are averaged over the mass formed
-                in each age bin. A function of age is called once with the
-                ages of every sample (a unyt_array), so it must be
-                vectorised.
+            axes (dict):
+                The (points, distribution) of each new axis keyed by its
+                (linear) name (see _pop_axis_dists). The points are the
+                increasing values defining the axis (with or without
+                units), and the distribution is one of: the weight at each
+                point (zero width bins at the points), a distribution with
+                a get_bin_weights(edges) method (e.g. a Dist, integrated
+                over fine bins between the points), or a function of age
+                returning the value at each age (split linearly between the
+                points). Weights are normalised, so the mass is unchanged.
+                Functions of age and distributions that depend on age are
+                averaged over the mass formed in each age bin. A function
+                of age is called once with the ages of every sample (a
+                unyt_array), so it must be vectorised.
             units (dict):
                 The units of the existing edges keyed by axis name (ages
                 default to yr).
@@ -992,12 +1028,11 @@ class Stars(StarsComponent):
 
         Raises:
             InconsistentArguments:
-                If an axis name is log10 prefixed or repeats an axis, an
-                entry isn't one of the forms above, the edges aren't
-                increasing, the weights don't match the bins or don't have
-                a positive sum, an age dependence is given where there are
-                no ages to sample, or an age dependent distribution puts no
-                weight inside its edges at an age with mass.
+                If an axis name is log10 prefixed or repeats an axis, the
+                points aren't increasing, the weights don't match the
+                points, are negative or don't have a positive sum, or an
+                age dependent distribution puts no weight on the axis at an
+                age with mass.
         """
         # Copy the edges and units so the caller's are left alone
         edges = dict(edges)
@@ -1008,59 +1043,27 @@ class Stars(StarsComponent):
 
         # The age samples are only computed once, when first needed
         samples = None
-        for axis, dist in (extra_axes or {}).items():
-            cls._check_extra_axis_name(axis, edges)
+        for axis, (points, dist) in axes.items():
+            cls._check_axis_name(axis, edges)
 
-            # Split the distribution into edges and weights
-            if callable(dist):
+            # Strip (and remember) any units of the points defining the axis
+            points, axis_units = cls._strip_edge_units(
+                points if np.ndim(points) > 0 else [points]
+            )
+            if points.ndim != 1 or np.any(np.diff(points) <= 0):
                 raise exceptions.InconsistentArguments(
-                    f"An age dependent {axis} needs the points to place it "
-                    "on: give (points, function) instead."
-                )
-            if isinstance(dist, dict):
-                # Discrete values are zero width bins at the sorted values,
-                # with empty bins between them
-                if len(dist) == 0:
-                    raise exceptions.InconsistentArguments(
-                        f"Got no {axis} values."
-                    )
-                keys = list(dist)
-                order = np.argsort(cls._strip_edge_units(keys)[0])
-                axis_edges = [keys[i] for i in order for _ in range(2)]
-                weights = np.zeros(len(axis_edges) - 1)
-                weights[::2] = np.asarray(
-                    list(dist.values()), dtype=np.float64
-                )[order]
-            elif isinstance(dist, (tuple, list)):
-                if len(dist) != 2:
-                    raise exceptions.InconsistentArguments(
-                        f"Give {axis} as a single value, {{value: weight}}, "
-                        "(edges, weights), (edges, distribution) or "
-                        f"(points, function of age), got {len(dist)} items."
-                    )
-                axis_edges, weights = dist
-            else:
-                axis_edges, weights = [dist, dist], np.ones(1)
-
-            # Strip (and remember) any units
-            axis_edges, axis_units = cls._strip_edge_units(axis_edges)
-            if np.any(np.diff(axis_edges) < 0):
-                raise exceptions.InconsistentArguments(
-                    f"The {axis} bin edges must be increasing."
+                    f"The {axis} axis must be 1D and increasing."
                 )
 
-            # An age dependent value or distribution differs between age
-            # bins, so it is averaged over the mass formed in each
-            if callable(weights) or getattr(weights, "depends_on_age", False):
-                if age_samples is None:
-                    raise exceptions.InconsistentArguments(
-                        f"Can't give {axis} an age dependence here."
-                    )
+            # A function of age or a distribution that depends on age
+            # differs between age bins, so it is averaged over the mass
+            # formed in each
+            if callable(dist) or getattr(dist, "depends_on_age", False):
                 if samples is None:
                     samples = age_samples()
                 ages, sample_weights = samples
-                if callable(weights):
-                    values = weights(ages * yr)
+                if callable(dist):
+                    values = dist(ages * yr)
                     if isinstance(values, unyt_array):
                         values = convert_in_place(
                             values, axis_units or "dimensionless"
@@ -1068,24 +1071,25 @@ class Stars(StarsComponent):
 
                     # A function may return a single value for every age
                     values = np.broadcast_to(values, ages.shape)
-                    per_sample = cls._deposit_on_points(values, axis_edges)
-                    axis_edges = np.repeat(axis_edges, 2)
+                    per_sample = cls._deposit_on_points(values, points)
+                    axis_edges = np.repeat(points, 2)
                 else:
+                    axis_edges = cls._get_fine_edges(points)
                     per_sample = cls._get_sample_bin_weights(
-                        weights, ages, axis_edges
+                        dist, ages, axis_edges
                     )
                 age_weights = cls._average_over_samples(
                     per_sample, sample_weights
                 )
 
-                # An age bin with mass but no weight inside the edges would
-                # lose its mass, as for a distribution without age dependence
+                # An age bin with mass but no weight on the axis would lose
+                # its mass, as for a distribution without age dependence
                 lost = ~np.any(age_weights > 0, axis=1)
                 formed = np.sum(masses, axis=(0, *range(2, masses.ndim))) > 0
                 if np.any(lost & formed):
                     raise exceptions.InconsistentArguments(
-                        f"The {axis} distribution puts no weight inside its "
-                        "edges at some ages, so their mass would be lost."
+                        f"The {axis} distribution puts no weight on the "
+                        "axis at some ages, so their mass would be lost."
                     )
                 shape = (1, age_weights.shape[0]) + (1,) * (masses.ndim - 2)
                 edges[axis] = axis_edges
@@ -1095,20 +1099,26 @@ class Stars(StarsComponent):
                 )
                 continue
 
-            # Get the weights of a distribution in the bins
-            if hasattr(weights, "get_bin_weights"):
-                weights = weights.get_bin_weights(axis_edges)
-            weights = np.asarray(weights, dtype=np.float64)
-            if weights.shape != (axis_edges.size - 1,):
-                raise exceptions.InconsistentArguments(
-                    f"Got {weights.size} {axis} weights for "
-                    f"{axis_edges.size - 1} bins."
-                )
+            # A distribution is integrated exactly over fine bins of the
+            # axis, and weights are defined at the points of the axis
+            if hasattr(dist, "get_bin_weights"):
+                axis_edges = cls._get_fine_edges(points)
+                weights = dist.get_bin_weights(axis_edges)
+            else:
+                weights = np.asarray(dist, dtype=np.float64)
+                if weights.shape != points.shape:
+                    raise exceptions.InconsistentArguments(
+                        f"Got {weights.size} {axis} weights for "
+                        f"{points.size} points."
+                    )
+                axis_edges, weights = cls._points_to_bins(points, weights)
 
-            # The weights are normalised, so they need a positive sum
-            if not np.sum(weights) > 0:
+            # The weights are normalised, so they need a positive sum, and
+            # none can be negative (which would give negative masses)
+            if np.any(weights < 0) or not np.sum(weights) > 0:
                 raise exceptions.InconsistentArguments(
-                    f"The {axis} weights must have a positive sum."
+                    f"The {axis} weights can't be negative and must have a "
+                    "positive sum."
                 )
 
             edges[axis] = axis_edges
@@ -1118,12 +1128,12 @@ class Stars(StarsComponent):
         return edges, masses, units
 
     @staticmethod
-    def _check_extra_axis_name(axis, edges):
-        """Check the name of an extra axis is usable.
+    def _check_axis_name(axis, edges):
+        """Check the name of a new bin axis is usable.
 
         Args:
             axis (str):
-                The name of the extra axis.
+                The name of the new axis.
             edges (dict):
                 The existing bin edges keyed by axis name.
 
@@ -1441,8 +1451,8 @@ class Stars(StarsComponent):
         except exceptions.MissingAttribute:
             raise exceptions.MissingAttribute(
                 f"This parametric Stars has no bins or value along {axis}. "
-                "Give it extra_axes, or set a value on the emission model "
-                "or the Stars."
+                f"Give it {axis} and {axis}_dist, or set a value on the "
+                "emission model or the Stars."
             ) from None
 
     def get_fraction_outside_grid(self, grid, model=None):
@@ -1492,11 +1502,9 @@ class Stars(StarsComponent):
             # Without bins along this axis (or with a value fixed on the
             # model, which overrides them) each population is entirely
             # inside or outside at its value
-            fixed = getattr(model, "fixed_parameters", {})
             if (
                 axis not in self._bin_edges
-                or axis in fixed
-                or axis_name in fixed
+                or get_fixed_param_name(axis_name, model) is not None
             ):
                 # Sum over the bins the fixed value replaces
                 if axis in self._bin_edges:
@@ -2217,8 +2225,6 @@ class Stars(StarsComponent):
         names=None,
         log10ages=None,
         metallicities=None,
-        extra_edges=None,
-        extra_axes=None,
         **kwargs,
     ):
         """Create a Stars from binned masses, e.g. the output of a SAM.
@@ -2242,7 +2248,7 @@ class Stars(StarsComponent):
                 The mass formed in each bin (in Msun if unitless), with shape
                 (n_age_bins, n_metallicity_bins, ...) for one population or
                 (npop, n_age_bins, n_metallicity_bins, ...) for several, with
-                a trailing axis for each of extra_edges.
+                a trailing axis for each further <axis>_edges.
             names (list of str):
                 A name for each population.
             log10ages (np.ndarray of float):
@@ -2251,15 +2257,6 @@ class Stars(StarsComponent):
             metallicities (np.ndarray of float):
                 The metallicity axis to view the bins on, defaults to the
                 distinct positive metallicity edges.
-            extra_edges (dict):
-                The increasing bin edges along any other axes the masses are
-                binned on jointly (e.g. ionisation_parameter), keyed by axis
-                (linear) name in the order of the masses' trailing axes.
-                Edges with units are converted to the grid's units at
-                extraction.
-            extra_axes (dict):
-                Distributions along further axes combined with the bins as an
-                outer product (see Stars).
             **kwargs (dict):
                 Any other arguments for the Stars, e.g. per population
                 parameters such as tau_v (one value per population).
@@ -2267,6 +2264,15 @@ class Stars(StarsComponent):
                 populations is taken to hold one value per population. A
                 single property made of several values (a list, tuple or
                 array) should be passed as individual arguments instead.
+
+                The masses can be binned jointly along further axes (e.g.
+                the ionisation parameter) by passing <axis>_edges, the
+                increasing bin edges along each (named linearly, e.g.
+                ionisation_parameter_edges), in the order of the masses'
+                trailing axes. Edges with units are converted to the grid's
+                units at extraction. An axis can also be given with a
+                distribution (<axis> and <axis>_dist), which is combined
+                with the bins as an outer product (see Stars).
 
         Returns:
             Stars:
@@ -2277,8 +2283,8 @@ class Stars(StarsComponent):
                 If a mass is given, the masses don't match the edges, the
                 edges aren't monotonic, the masses are negative or
                 infinite, the names don't match the populations (or aren't
-                unique), an extra axis name is log10 prefixed or repeats an
-                axis, or there are too few edges to default an axis.
+                unique), a further axis' name is log10 prefixed or repeats
+                an axis, or there are too few edges to default an axis.
         """
         # The mass is set by the bins, so it can't also be given
         for name in ("initial_mass", "surviving_mass"):
@@ -2300,9 +2306,13 @@ class Stars(StarsComponent):
         # Collect the edges (and their units) along every axis
         edges = {"ages": age_edges, "metallicities": metallicity_edges}
         units = {"ages": yr, "metallicities": None}
-        for axis, axis_edges in (extra_edges or {}).items():
-            cls._check_extra_axis_name(axis, edges)
-            edges[axis], units[axis] = cls._strip_edge_units(axis_edges)
+        for key in [key for key in kwargs if key.endswith("_edges")]:
+            axis = key[: -len("_edges")]
+            cls._check_axis_name(axis, edges)
+            edges[axis], units[axis] = cls._strip_edge_units(kwargs.pop(key))
+
+        # Separate the axes given with a distribution from the attributes
+        axes = cls._pop_axis_dists(kwargs)
 
         # Get a view of the masses with a leading population axis (a single
         # population has none yet), flipped along the ages if the age edges
@@ -2369,10 +2379,10 @@ class Stars(StarsComponent):
             )
 
         # Add any distributions along further axes
-        edges, masses, units = cls._add_extra_axes(
+        edges, masses, units = cls._add_axes(
             edges,
             masses,
-            extra_axes,
+            axes,
             units,
             age_samples=lambda: cls._get_age_samples(edges["ages"]),
         )

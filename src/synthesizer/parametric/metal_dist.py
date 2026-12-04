@@ -13,13 +13,13 @@ Example usage:
     metal_dist = ZDist.Normal(...)
     metal_dist = ZDist.LogNormal(...)
 
+    metal_dist.get_dist_weight(metals)
+
 Any parameter can instead be a function of the stars' age, called once with
 the ages of every sample (a unyt_array in yr), so it must be vectorised (e.g.
 use np.exp rather than math.exp), e.g. for an enrichment history:
 
     metal_dist = ZDist.DeltaConstant(metallicity=lambda age: ...)
-
-    metal_dist.get_dist_weight(metals)
 
 """
 
@@ -27,7 +27,8 @@ import numpy as np
 from scipy.special import erf
 
 from synthesizer import exceptions
-from synthesizer.utils.util_funcs import get_attr_unit_conversion
+from synthesizer.parametric import dist as _dist
+from synthesizer.parametric.dist import _to_float
 
 # The number of log spaced panels the numerical CDF integrates the
 # distribution over (spanning 8 decades below the highest metallicity needed)
@@ -43,7 +44,7 @@ parametrisations = (
 )
 
 
-class Common:
+class Common(_dist.Common):
     """The parent class for all ZDist parametrisations.
 
     Attributes:
@@ -71,44 +72,6 @@ class Common:
 
         # Store the model parameters (defined as kwargs)
         self.parameters = kwargs
-
-    @property
-    def depends_on_age(self):
-        """Whether any parameter is a function of the stars' age.
-
-        Returns:
-            bool:
-                True if any parameter is callable.
-        """
-        return any(callable(value) for value in self.parameters.values())
-
-    def at_age(self, age):
-        """Get this distribution with its parameters evaluated at an age.
-
-        Args:
-            age (unyt_quantity/unyt_array):
-                The age of the stars. An array of ages gives each evaluated
-                parameter a trailing axis, so get_cdf and get_bin_weights of
-                a closed form distribution (Normal, LogNormal) broadcast to
-                age.shape + (n,).
-
-        Returns:
-            Common:
-                A distribution of the same type with fixed parameters.
-        """
-        # Evaluate every function of age once over all the ages, adding a
-        # trailing axis for the metallicities when given an array of ages
-        trailing = (Ellipsis, None) if np.ndim(age) > 0 else Ellipsis
-        return type(self)(
-            **{
-                name: (
-                    _to_float(value(age))[trailing]
-                    if callable(value)
-                    else value
-                )
-                for name, value in self.parameters.items()
-            }
-        )
 
     def __str__(self):
         """Print basic summary of the metallicity distribution."""
@@ -384,8 +347,10 @@ class Normal(Common):
         return 0.5 * (erf((metals - mean) / scale) - erf(-mean / scale))
 
 
-class LogNormal(Common):
+class LogNormal(_dist.LogNormal, Common):
     """A log-normal metallicity distribution.
+
+    This is the generic Dist.LogNormal with metallicity named parameters.
 
     Attributes:
         log10metallicity (float):
@@ -410,7 +375,7 @@ class LogNormal(Common):
             log10metallicity=log10metallicity,
             sigma=sigma,
         )
-        self.log10metallicity = log10metallicity
+        self.log10metallicity = self.log10mean = log10metallicity
         self.sigma = sigma
 
     def _weight(self, metal):
@@ -433,42 +398,3 @@ class LogNormal(Common):
         return np.exp(-0.5 * x**2) / (
             metal * np.log(10) * self.sigma * np.sqrt(2 * np.pi)
         )
-
-    def get_cdf(self, metals):
-        """Get the weight between a metallicity of zero and each metallicity.
-
-        Args:
-            metals (np.ndarray of float):
-                The (linear) metallicities at which to evaluate the CDF.
-
-        Returns:
-            np.ndarray of float:
-                The integrated weight up to each metallicity.
-        """
-        # The CDF of a normal in log10 Z (log10 of zero or less is ignored,
-        # the CDF is zero there)
-        metals = np.asarray(metals, dtype=np.float64)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            x = (np.log10(metals) - _to_float(self.log10metallicity)) / (
-                _to_float(self.sigma) * np.sqrt(2.0)
-            )
-        return np.where(metals > 0, 0.5 * (1.0 + erf(x)), 0.0)
-
-
-def _to_float(value):
-    """Convert a (possibly dimensionless unyt) value to floats.
-
-    Args:
-        value (float/np.ndarray/unyt_array):
-            The value.
-
-    Returns:
-        np.ndarray of float:
-            The value without units.
-    """
-    # Strip any (dimensionless) units without copying, scaling if needs be
-    if hasattr(value, "units"):
-        value = value.ndview * get_attr_unit_conversion(
-            value.units, "dimensionless"
-        )
-    return np.asarray(value, dtype=np.float64)

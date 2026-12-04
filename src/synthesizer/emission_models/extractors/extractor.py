@@ -1610,10 +1610,8 @@ class ParametricExtractorBase(Extractor):
                     )
 
             # Otherwise, get the linear value in the grid's units from the
-            # model or emitter, logging it for a log10 axis
+            # model or emitter
             value = get_linear_axis_value(axis, units, model, emitter)
-            if log:
-                value = np.log10(value)
 
             # An axis the emitter isn't binned along can have a value per
             # population: give each distinct value a zero width bin holding
@@ -1646,11 +1644,7 @@ class ParametricExtractorBase(Extractor):
 
                 # Store the edges (linear and already in the grid's units)
                 # and move on to the next axis
-                extracted.append(
-                    np.repeat(10**points if log else points, 2).astype(
-                        weight.dtype
-                    )
-                )
+                extracted.append(np.repeat(points, 2).astype(weight.dtype))
                 bin_axes.append(next_axis)
                 unit_scales.append(1.0)
                 next_axis += 1
@@ -1677,7 +1671,7 @@ class ParametricExtractorBase(Extractor):
             extracted.append(
                 np.full(
                     weight.shape[bin_axes[-1] + 1] + 1,
-                    10.0 ** value[0] if log else value[0],
+                    value[0],
                     dtype=weight.dtype,
                 )
             )
@@ -1820,7 +1814,7 @@ class ParametricExtractorBase(Extractor):
 
         Args:
             emitter (Stars):
-                The parametric emitter object.
+                The parametric emitter.
             weight (np.ndarray):
                 The extracted weight variable (the bin masses), with one
                 row per population.
