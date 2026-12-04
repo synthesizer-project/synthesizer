@@ -1302,7 +1302,8 @@ class Stars(StarsComponent):
         points, units = self._strip_edge_units(
             points if np.ndim(points) > 0 else [points]
         )
-        units = units or getattr(self, "_bin_units", {}).get(axis)
+        if units is None:
+            units = getattr(self, "_bin_units", {}).get(axis)
         setattr(
             self,
             axis,
@@ -1590,12 +1591,12 @@ class Stars(StarsComponent):
         return float(1.0 - np.sum(inside) / total)
 
     @timed("ParametricStars._bins_to_grid")
-    def _bins_to_grid(self, grid, edges, masses):
+    def _bins_to_grid(self, grid, edges, masses, naxes=None):
         """Map bins onto a grid's axes.
 
-        Bin axes the grid doesn't have are summed over, and a grid axis with
-        no bins has all the mass at a single value (see
-        _get_unbinned_axis_value).
+        Bin axes the grid doesn't have (or that aren't mapped onto) are
+        summed over, and a grid axis with no bins has all the mass at a
+        single value (see _get_unbinned_axis_value).
 
         Args:
             grid (Grid):
@@ -1605,10 +1606,13 @@ class Stars(StarsComponent):
                 The bin edges keyed by axis name.
             masses (np.ndarray):
                 The bin masses.
+            naxes (int):
+                The number of the grid's leading axes to map onto, defaults
+                to all of them.
 
         Returns:
             np.ndarray:
-                The mass (Msun) at each grid point.
+                The mass (Msun) at each point of the grid's axes.
 
         Raises:
             MissingAttribute:
@@ -1622,9 +1626,11 @@ class Stars(StarsComponent):
             compute_parametric_weights,
         )
 
-        # Sum over the bin axes the grid doesn't have
+        # Sum over the bin axes the grid doesn't have (or we aren't mapping
+        # onto)
+        grid_axes = grid._extract_axes[:naxes]
         grid_bin_axes = [
-            a[5:] if a.startswith("log10") else a for a in grid._extract_axes
+            a[5:] if a.startswith("log10") else a for a in grid_axes
         ]
         edges, masses = self._marginalise(edges, masses, grid_bin_axes)
         axes = list(edges)
@@ -1638,7 +1644,7 @@ class Stars(StarsComponent):
         unit_scales = []
 
         # Loop over the grid's axes matching each to a bin axis
-        for axis_name, bin_axis in zip(grid._extract_axes, grid_bin_axes):
+        for axis_name, bin_axis in zip(grid_axes, grid_bin_axes):
             log_flags.append(axis_name.startswith("log10"))
 
             # Without bins along this axis all the mass is at one value
@@ -1675,7 +1681,7 @@ class Stars(StarsComponent):
 
         # Spread the bins onto the grid points
         return compute_parametric_weights(
-            tuple(grid._extract_axes_values[a] for a in grid._extract_axes),
+            tuple(grid._extract_axes_values[a] for a in grid_axes),
             tuple(grid_edges),
             np.ascontiguousarray(masses, dtype=np.float64),
             tuple(log_flags),
@@ -1683,7 +1689,7 @@ class Stars(StarsComponent):
             tuple(unit_scales),
             1,
             None,
-            tuple(grid._extract_axes),
+            tuple(grid_axes),
         )
 
     def _get_population_params(self):
@@ -2335,7 +2341,8 @@ class Stars(StarsComponent):
                 edges aren't monotonic, the masses are negative or
                 infinite, the names don't match the populations (or aren't
                 unique), a further axis' name is log10 prefixed or repeats
-                an axis, or there are too few edges to default an axis.
+                an axis (or is given both edges and a value), or there are
+                too few edges to default an axis.
         """
         # The mass is set by the bins, so it can't also be given
         for name in ("initial_mass", "surviving_mass"):
@@ -2360,6 +2367,11 @@ class Stars(StarsComponent):
         for key in [key for key in kwargs if key.endswith("_edges")]:
             axis = key[: -len("_edges")]
             cls._check_axis_name(axis, edges)
+            if axis in kwargs:
+                raise exceptions.InconsistentArguments(
+                    f"Got both {key} and {axis}, the masses are either "
+                    f"binned along {axis} or have a value for it."
+                )
             edges[axis], units[axis] = cls._strip_edge_units(kwargs.pop(key))
 
         # Separate the axes given with a distribution from the attributes
@@ -3250,8 +3262,9 @@ class Stars(StarsComponent):
         """Get the surviving mass of a set of bins on a grid's age and Z.
 
         The grid's stellar fraction is defined on its age and metallicity
-        axes only, so the mass on any further grid axes (e.g. the
-        ionisation parameter) is summed over.
+        axes only (its first two), so the bins are only mapped onto those
+        and no value is needed along any further grid axes (e.g. the
+        ionisation parameter).
 
         Args:
             grid (Grid):
@@ -3266,13 +3279,11 @@ class Stars(StarsComponent):
                 The surviving mass (Msun) at each (age, metallicity) point of
                 the grid.
         """
-        # Sum the mass on the grid over any axes beyond age and metallicity
-        weights = self._bins_to_grid(grid, edges, masses)
-        if weights.ndim > 2:
-            weights = np.sum(weights, axis=tuple(range(2, weights.ndim)))
-
-        # Weight it by the fraction of each population still surviving
-        return weights * grid.stellar_fraction
+        # Weight the mass at each age and metallicity by the fraction of it
+        # still surviving
+        return (
+            self._bins_to_grid(grid, edges, masses, 2) * grid.stellar_fraction
+        )
 
     def calculate_surviving_sfh(self, grid: Grid):
         """Calculate the surviving SFH of the stellar population.

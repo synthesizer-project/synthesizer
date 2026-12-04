@@ -3881,6 +3881,13 @@ class TestGridAxesEdgeCases:
             u_grid.metallicities.size,
         )
 
+        # No ionisation parameter is needed, the stellar fraction is only
+        # defined on the ages and metallicities
+        np.testing.assert_allclose(
+            self._stars(u_grid).calculate_surviving_mass(u_grid),
+            stars.calculate_surviving_mass(test_grid),
+        )
+
         # Normalising by a surviving mass works too
         surviving = Stars(
             u_grid.log10ages,
@@ -4161,6 +4168,17 @@ class TestAxisInterface:
         np.testing.assert_array_equal(
             zdist.get_cdf(edges), lognormal.get_cdf(edges)
         )
+
+    def test_from_binned_edges_and_value_raise(self):
+        """from_binned can't take both edges and a value for an axis."""
+        with pytest.raises(exceptions.InconsistentArguments):
+            Stars.from_binned(
+                [1e6, 1e7],
+                [0.01, 0.01],
+                np.ones((1, 1, 2)),
+                ionisation_parameter_edges=[1e-3, 1e-2, 1e-1],
+                ionisation_parameter=1e-2,
+            )
 
     def test_from_binned_takes_a_distribution(self):
         """from_binned combines an axis and its distribution with the bins."""
