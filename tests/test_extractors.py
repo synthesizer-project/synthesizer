@@ -69,7 +69,7 @@ def test_get_emitter_attrs(
 
     # Call get_emitter_attrs
     extracted, weight = extractor.get_emitter_attrs(
-        particle_stars_A, nebular_emission_model, False
+        particle_stars_A, nebular_emission_model
     )
 
     # Check that the extracted values and weight are correct
@@ -91,41 +91,6 @@ def test_get_emitter_attrs(
         f"Weights not equal (extracted: {weight}, "
         f"expected: {particle_stars_A.initial_masses.value})"
     )
-
-
-def test_check_emitter_attrs(test_grid, particle_stars_A):
-    """Test that check_emitter_attrs identifies out-of-bounds attributes."""
-    # Create a mock extractor
-    extractor = MockExtractor(test_grid, "incident")
-
-    # Create mock grid axes with known bounds
-    mock_axis1 = np.array(
-        [0.5, 1.5]
-    )  # Some values of extracted_attrs[0] will be outside bounds
-    mock_axis2 = np.array(
-        [0.01, 0.02]
-    )  # Some values of extracted_attrs[1] will be outside bounds
-
-    extractor._grid_axes = (mock_axis1, mock_axis2)
-
-    # Create mock extracted attributes
-    extracted_attrs = (
-        np.array([1.0, 2.0, 3.0]),  # Last two outside bounds of mock_axis1
-        np.array(
-            [0.01, 0.02, 0.03]
-        ),  # Last value outside bounds of mock_axis2
-    )
-
-    # Patch warn function to check it's called
-    with patch(
-        "synthesizer.emission_models.extractors.extractor.warn"
-    ) as mock_warn:
-        extractor.check_emitter_attrs(particle_stars_A, extracted_attrs)
-
-        # Check that warn was called with a message about attributes
-        # outside bounds
-        mock_warn.assert_called_once()
-        assert "outside the grid axes" in mock_warn.call_args[0][0]
 
 
 # Tests for IntegratedParticleExtractor
@@ -153,7 +118,7 @@ def test_integrated_particle_generate_lnu(
 
     # Call generate_lnu
     result = extractor.generate_lnu(
-        particle_stars_A, nebular_emission_model, None, None, "cic", 1, False
+        particle_stars_A, nebular_emission_model, None, None, "cic", 1
     )
 
     # Check that compute_integrated_sed was called with the right parameters
@@ -197,7 +162,6 @@ def test_integrated_particle_empty_case(test_grid, nebular_emission_model):
             None,
             "cic",
             1,
-            False,
             np.float32,
         )
 
@@ -235,7 +199,6 @@ def test_integrated_particle_masked_empty_case(
             None,
             "cic",
             1,
-            False,
             np.float32,
         )
 
@@ -281,7 +244,7 @@ def test_doppler_shifted_generate_lnu(
 
     # Call generate_lnu
     result, _ = extractor.generate_lnu(
-        random_part_stars, nebular_emission_model, None, None, "cic", 1, False
+        random_part_stars, nebular_emission_model, None, None, "cic", 1
     )
 
     # Check that compute_part_seds_with_vel_shift was called with the
@@ -318,7 +281,6 @@ def test_doppler_shifted_empty_case(test_grid, nebular_emission_model):
             None,
             "cic",
             1,
-            False,
         )
 
     mock_warn.assert_called_once()
@@ -348,7 +310,6 @@ def test_doppler_shifted_masked_empty_case(
             None,
             "cic",
             1,
-            False,
         )
 
     mock_warn.assert_called_once()
@@ -384,7 +345,6 @@ def test_doppler_shifted_no_velocities(
             None,
             "cic",
             1,
-            False,
         )
 
     # Check the exception message
@@ -428,7 +388,6 @@ def test_integrated_doppler_shifted_generate_lnu(
         None,
         "cic",
         1,
-        False,
     )
 
     # Check that compute_part_seds_with_vel_shift was called with the
@@ -479,7 +438,7 @@ def test_particle_generate_lnu(
 
     # Call generate_lnu
     part_spec, spec = extractor.generate_lnu(
-        particle_stars_A, nebular_emission_model, None, None, "cic", 1, False
+        particle_stars_A, nebular_emission_model, None, None, "cic", 1
     )
 
     # Check that compute_particle_seds was called with the right parameters
@@ -543,7 +502,6 @@ def test_integrated_parametric_generate_lnu(test_grid, nebular_emission_model):
             None,
             "cic",
             1,
-            False,
         )
 
     # Check that get_mask was called with the right parameters
@@ -585,7 +543,6 @@ def test_integrated_parametric_axis_mismatch(
             None,
             "cic",
             1,
-            False,
         )
 
 
@@ -644,34 +601,70 @@ def test_grid_weights_not_cached_for_fixed_aliases(test_grid, fixed):
     assert not extractor._can_cache_grid_weights(model, None)
 
 
-def test_do_grid_check_warns(test_grid, nebular_emission_model):
-    """Test do_grid_check warns with the fraction outside the grid.
+class TestGridCheck:
+    """Tests for the fraction of an emitter outside the grid axes."""
 
-    Args:
-        test_grid (Grid):
-            The test grid fixture.
-        nebular_emission_model (EmissionModel):
-            The nebular emission model fixture.
-    """
-    # One particle inside the grid and one outside along the age axis only
-    stars = ParticleStars(
-        initial_masses=np.ones(2) * Msun,
-        ages=np.array([1e7, 10 ** (test_grid.log10ages.max() + 1)]) * yr,
-        metallicities=np.full(2, 0.01),
-    )
+    def test_particles_outside_grid(self, test_grid):
+        """The mass of particles older than the grid is reported.
 
-    # Extracting with the check must warn about half the particles
-    with patch(
-        "synthesizer.emission_models.extractors.extractor.warn"
-    ) as mock_warn:
-        IntegratedParticleExtractor(test_grid, "incident").generate_lnu(
-            stars,
-            nebular_emission_model,
-            None,
-            None,
-            "cic",
-            1,
-            True,
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = ParticleStars(
+            initial_masses=np.array([1e6, 1e6, 2e6]) * Msun,
+            ages=np.array([1e7, 1e8, 1e12]) * yr,  # the last is too old
+            metallicities=np.full(3, 0.01),
         )
-    mock_warn.assert_called_once()
-    assert "50.00%" in mock_warn.call_args[0][0]
+        assert np.isclose(stars.get_fraction_outside_grid(test_grid), 0.5)
+
+    def test_particles_inside_grid(self, test_grid):
+        """Particles inside the grid on every axis aren't reported.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = ParticleStars(
+            initial_masses=np.full(2, 1e6) * Msun,
+            ages=np.array([1e7, 1e8]) * yr,
+            metallicities=np.full(2, 0.01),
+        )
+        assert stars.get_fraction_outside_grid(test_grid) == 0.0
+
+    def test_parametric_outside_grid(self, test_grid):
+        """Parametric mass in an age bin older than the grid is reported.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # An SFZH with one age bin beyond the oldest grid age, holding a
+        # quarter of the mass
+        log10ages = np.append(
+            test_grid.log10ages, test_grid.log10ages.max() + 1
+        )
+        sfzh = np.zeros((log10ages.size, test_grid.metallicities.size))
+        sfzh[0, 0] = 3.0
+        sfzh[-1, 0] = 1.0
+        stars = ParametricStars(log10ages, test_grid.metallicities, sfzh=sfzh)
+        assert np.isclose(stars.get_fraction_outside_grid(test_grid), 0.25)
+
+    def test_galaxy_components(self, test_grid):
+        """A galaxy reports each component with the grid's axes.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        from synthesizer.particle import Galaxy
+
+        stars = ParticleStars(
+            initial_masses=np.array([1e6, 3e6]) * Msun,
+            ages=np.array([1e7, 1e12]) * yr,
+            metallicities=np.full(2, 0.01),
+        )
+        galaxy = Galaxy(stars=stars)
+        fractions = galaxy.get_fraction_outside_grid(test_grid)
+        assert set(fractions) == {"stars"}
+        assert np.isclose(fractions["stars"], 0.75)

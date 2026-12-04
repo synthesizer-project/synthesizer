@@ -731,6 +731,40 @@ class Stars(StarsComponent):
 
         return new_mask
 
+    def get_fraction_outside_grid(self, grid, model=None):
+        """Get the fraction of the mass outside a grid's axes.
+
+        Mass outside the grid is clamped onto the grid's edges when the
+        emission is extracted, so this is the fraction of the mass in the
+        SFZH whose emission is only approximate.
+
+        Args:
+            grid (Grid):
+                The grid to compare to.
+            model (EmissionModel):
+                Unused, the SFZH defines the ages and metallicities.
+
+        Returns:
+            float:
+                The fraction of the mass outside the grid's axes.
+        """
+        # Nothing is outside the grid if there is no mass
+        total = np.sum(self.sfzh)
+        if total == 0.0:
+            return 0.0
+
+        # Flag the ages and metallicities inside the grid's range
+        ages_inside = (self.log10ages >= grid.log10ages.min()) & (
+            self.log10ages <= grid.log10ages.max()
+        )
+        metals_inside = (self.metallicities >= grid.metallicities.min()) & (
+            self.metallicities <= grid.metallicities.max()
+        )
+
+        # Sum the mass in the bins inside along both axes
+        inside = np.sum(self.sfzh, where=np.outer(ages_inside, metals_inside))
+        return float(1.0 - inside / total)
+
     def calculate_median_age(self):
         """Calculate the median age of the stellar population."""
         return weighted_median(self.ages, self.sf_hist) * self.ages.units
