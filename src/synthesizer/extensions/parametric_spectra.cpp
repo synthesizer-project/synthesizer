@@ -388,7 +388,7 @@ static inline void integrated_spectra_block(GridProps *grid_props,
   for (int grid_ind = 0; grid_ind < grid_size; grid_ind++) {
     /* Skip grid points the populations put no mass on. */
     const double weight = static_cast<double>(weights[grid_ind]);
-    if (weight <= 0.0) {
+    if (weight == 0.0) {
       continue;
     }
 
@@ -817,12 +817,13 @@ PyObject *compute_population_seds(PyObject *self, PyObject *args) {
     if (PyArray_TYPE(np_pop_weights) != grid_typenum ||
         PyArray_NDIM(np_pop_weights) != grid_props->ndim + 1 ||
         !PyArray_IS_C_CONTIGUOUS(np_pop_weights) ||
+        !PyArray_ISBEHAVED_RO(np_pop_weights) ||
         !PyArray_CompareLists(PyArray_DIMS(np_pop_weights), np_weight_dims,
                               grid_props->ndim + 1)) {
       Py_DECREF(np_pop_spectra);
       PyErr_SetString(PyExc_ValueError,
-                      "pop_weights must be a contiguous (npop, *grid_shape) "
-                      "array with the grid's dtype.");
+                      "pop_weights must be a contiguous, aligned (npop, "
+                      "*grid_shape) array with the grid's (native) dtype.");
       return NULL;
     }
     Py_INCREF(np_pop_weights);

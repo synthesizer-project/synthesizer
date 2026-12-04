@@ -1331,7 +1331,7 @@ class Stars(StarsComponent):
         # A failing population level condition excludes a whole population,
         # which we mark by emptying its first axis' range. Unless every
         # population agrees this needs a range per population
-        include = np.atleast_1d(np.asarray(include, dtype=bool))
+        include = np.ravel(np.asarray(include, dtype=bool))
         if include.all():
             return new_mask
         if include.size > 1 and include.any() and new_mask.ndim == 2:
@@ -1526,8 +1526,9 @@ class Stars(StarsComponent):
         Raises:
             InconsistentArguments:
                 If a mass is given, the masses don't match the edges, the
-                edges aren't monotonic, the names don't match the
-                populations or there are too few edges to default an axis.
+                edges aren't monotonic, the masses aren't finite, the names
+                don't match the populations (or aren't unique) or there are
+                too few edges to default an axis.
         """
         # The mass is set by the bins, so it can't also be given
         for name in ("initial_mass", "surviving_mass"):
@@ -1555,6 +1556,17 @@ class Stars(StarsComponent):
         )
         if masses.ndim == 2:
             masses = masses[None]
+
+        # The masses must have a value for every bin (checked before the
+        # flip, which needs an age axis)
+        if masses.shape[1:] != (
+            age_edges.size - 1,
+            metallicity_edges.size - 1,
+        ):
+            raise exceptions.InconsistentArguments(
+                f"masses has shape {masses.shape} but the edges define "
+                f"({age_edges.size - 1}, {metallicity_edges.size - 1}) bins."
+            )
         if age_edges.size > 1 and age_edges[0] > age_edges[-1]:
             age_edges = age_edges[::-1]
             masses = masses[:, ::-1, :]
@@ -1565,16 +1577,13 @@ class Stars(StarsComponent):
         if mass_units is not None:
             masses *= get_attr_unit_conversion(mass_units, "Msun")
 
-        # The masses must have a value for every bin and the edges must be
-        # in order
-        if masses.shape[1:] != (
-            age_edges.size - 1,
-            metallicity_edges.size - 1,
-        ):
+        # Nonfinite masses would poison everything downstream
+        if np.any(~np.isfinite(masses)):
             raise exceptions.InconsistentArguments(
-                f"masses has shape {masses.shape} but the edges define "
-                f"({age_edges.size - 1}, {metallicity_edges.size - 1}) bins."
+                "from_binned masses contain NaN or Inf values."
             )
+
+        # The edges must be in order
         if np.any(np.diff(age_edges) < 0) or np.any(
             np.diff(metallicity_edges) < 0
         ):
@@ -1605,8 +1614,10 @@ class Stars(StarsComponent):
         )
         stars._set_bins(
             {
-                "ages": np.ascontiguousarray(age_edges),
-                "metallicities": np.ascontiguousarray(metallicity_edges),
+                "ages": np.array(age_edges, dtype=np.float64, order="C"),
+                "metallicities": np.array(
+                    metallicity_edges, dtype=np.float64, order="C"
+                ),
             },
             masses,
         )
@@ -1617,6 +1628,10 @@ class Stars(StarsComponent):
             if len(names) != stars.npop:
                 raise exceptions.InconsistentArguments(
                     f"Got {len(names)} names for {stars.npop} populations."
+                )
+            if len(set(names)) != len(names):
+                raise exceptions.InconsistentArguments(
+                    f"Population names must be unique (got {list(names)})."
                 )
             stars.population_names = list(names)
         return stars
@@ -1878,6 +1893,13 @@ class Stars(StarsComponent):
         # so scaling one never touches the other)
         for label, sed in self.population_spectra.items():
             population.spectra[label] = Sed(sed.lam, sed.lnu[index].copy())
+
+            # Keep its row of any observed spectra too
+            if sed.fnu is not None:
+                population.spectra[label].redshift = sed.redshift
+                population.spectra[label].obslam = sed.obslam
+                population.spectra[label].obsnu = sed.obsnu
+                population.spectra[label].fnu = sed.fnu[index].copy()
         for label, lines in self.population_lines.items():
             population.lines[label] = LineCollection(
                 line_ids=lines.line_ids,
@@ -1885,6 +1907,14 @@ class Stars(StarsComponent):
                 lum=lines.luminosity[index].copy(),
                 cont=lines.continuum[index].copy(),
             )
+
+            # Keep its row of any observed lines too
+            if lines.flux is not None:
+                population.lines[label].obslam = lines.obslam
+                population.lines[label].flux = lines.flux[index].copy()
+                population.lines[label].continuum_flux = lines.continuum_flux[
+                    index
+                ].copy()
 
         return population
 
@@ -1981,6 +2011,12 @@ class Stars(StarsComponent):
             if self.particle_spectra[key]._fnu is not None:
                 self.particle_spectra[key]._fnu *= conversion
 
+            # Any photometry of the unscaled spectra is now stale
+            self.particle_spectra[key].photo_lnu = None
+            self.particle_spectra[key].photo_fnu = None
+        self.particle_photo_lnu = {}
+        self.particle_photo_fnu = {}
+
         # Apply correction to the SFZH
         self._bin_masses *= np.asarray(conversion)
         self._set_bins(self._bin_edges, self._bin_masses)
@@ -2045,6 +2081,12 @@ class Stars(StarsComponent):
             self.particle_spectra[key]._lnu *= conversion
             if self.particle_spectra[key]._fnu is not None:
                 self.particle_spectra[key]._fnu *= conversion
+
+            # Any photometry of the unscaled spectra is now stale
+            self.particle_spectra[key].photo_lnu = None
+            self.particle_spectra[key].photo_fnu = None
+        self.particle_photo_lnu = {}
+        self.particle_photo_fnu = {}
 
         # Apply correction to the SFZH
         self._bin_masses *= np.asarray(conversion)

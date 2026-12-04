@@ -10,6 +10,7 @@ Tests cover:
 
 import numpy as np
 import pytest
+from astropy.cosmology import Planck18
 from scipy.integrate import quad
 from unyt import Gyr, K, Msun, Myr, angstrom, dimensionless, kg, kpc, yr
 
@@ -1104,8 +1105,8 @@ class TestMask:
         for model in (young, also_young, old):
             stars.get_spectra(model)
 
-        # Nothing is stored for the parametric weights
-        assert "bic" not in stars._grid_weights
+        # Nothing is stored in any of the weight caches
+        assert stars._grid_weights == {"cic": {}, "ngp": {}}
 
         # The identical masks agree, and the complementary masks sum to the
         # unmasked emission
@@ -2340,6 +2341,35 @@ class TestFromBinned:
                 metallicities=test_grid.metallicities,
             )
 
+    @pytest.mark.parametrize(
+        "masses, names",
+        [
+            (np.ones(4), None),
+            (np.full((4, 2), np.nan), None),
+            (np.ones((2, 4, 2)), ["disk", "disk"]),
+        ],
+    )
+    def test_bad_masses_and_names_raise(self, test_grid, masses, names):
+        """Masses without an age axis, NaNs and repeated names are refused.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            masses (np.ndarray):
+                The bin masses to try.
+            names (list of str):
+                The population names to try, or None.
+        """
+        with pytest.raises(exceptions.InconsistentArguments):
+            Stars.from_binned(
+                self.EDGES,
+                np.array([0.001, 0.01, 0.03]),
+                masses,
+                names=names,
+                log10ages=test_grid.log10ages,
+                metallicities=test_grid.metallicities,
+            )
+
 
 def test_scale_mass_by_luminosity_rescales_sfh(test_grid, filters_UVJ):
     """Rescaling the mass keeps the SFH and metal dist in step with SFZH."""
@@ -2392,6 +2422,10 @@ def test_scale_mass_rescales_population_spectra(test_grid, filters_UVJ):
     model = IncidentEmission(test_grid, per_population=True)
     stars.get_spectra(model)
 
+    # Get the photometry of each population (from a single label)
+    stars.get_population_photo_lnu(filters_UVJ, limit_to=model.label)
+    assert model.label in stars.population_photo_lnu
+
     # Scale the mass to double the luminosity in the V band
     lum = stars.spectra[model.label].get_photo_lnu(filters_UVJ)["V"]
     stars.scale_mass_by_luminosity(2 * lum, filters_UVJ["V"], model.label)
@@ -2401,6 +2435,10 @@ def test_scale_mass_rescales_population_spectra(test_grid, filters_UVJ):
         stars.population_spectra[model.label].lnu.sum(axis=0),
         stars.spectra[model.label].lnu,
     )
+
+    # And the photometry of the unscaled spectra is gone
+    assert stars.population_photo_lnu == {}
+    assert stars.population_spectra[model.label].photo_lnu is None
 
 
 def test_sfzh_shape_is_validated(test_grid):
@@ -2664,6 +2702,28 @@ class TestPopulationInterface:
             stars.population_lines["incident"].luminosity,
         )
 
+    def test_population_keeps_its_observed_emission(self, test_grid):
+        """A population taken out keeps its row of the observed spectra.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Get the observed per population spectra of two populations
+        stars = Stars.from_populations(
+            disk=self._stars(test_grid, 50 * Myr),
+            bulge=self._stars(test_grid, 1 * Gyr),
+        )
+        stars.get_spectra(IncidentEmission(test_grid, per_population=True))
+        sed = stars.population_spectra["incident"]
+        sed.get_fnu(Planck18, 1.0)
+
+        # The bulge's observed spectra is its row, at the same redshift
+        bulge = stars["bulge"].spectra["incident"]
+        assert bulge.redshift == 1.0
+        np.testing.assert_allclose(bulge.fnu, sed.fnu[1])
+        np.testing.assert_allclose(bulge.obslam, sed.obslam)
+
     def test_iteration(self, test_grid):
         """Iterating gives each population in turn.
 
@@ -2779,6 +2839,53 @@ class TestPopulationEdgeCases:
         per_pop = stars.population_spectra["per_pop"].lnu
         np.testing.assert_allclose(per_pop[0], alone.lnu)
         assert not np.any(per_pop[1])
+
+    def test_fixed_axis_with_every_population_excluded(self, test_grid):
+        """Excluded populations don't trip the fixed axis mask check.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Two populations, neither passing the tau_v mask
+        stars = self._stars(test_grid, tau_v=0.3) + self._stars(
+            test_grid, tau_v=0.7
+        )
+
+        # Fix the metallicity and also mask the emitter's metallicities,
+        # which is only refused for populations that still contribute
+        model = IncidentEmission(
+            test_grid, log10metallicities=-2.0, per_population=True
+        )
+        model.add_mask("tau_v", ">", 5.0 * dimensionless)
+        model.add_mask("metallicities", "<", 0.02 * dimensionless)
+        stars.get_spectra(model)
+
+        # Nothing emits
+        assert not np.any(stars.population_spectra["incident"].lnu)
+
+    def test_population_mask_flattens_values(self, test_grid):
+        """One value per population is compared as a vector.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Two populations with their tau_v in a column
+        stars = Stars.from_binned(
+            np.array([0.0, 1e7]),
+            np.array([0.001, 0.02]),
+            np.ones((2, 1, 1)),
+            tau_v=np.array([[0.3], [0.7]]),
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
+        )
+
+        # Only the first passes
+        np.testing.assert_array_equal(
+            stars.get_population_mask(stars.get_mask("tau_v", 0.5, "<")),
+            [True, False],
+        )
 
     def test_from_binned_leaves_inputs_alone(self, test_grid):
         """Binning doesn't convert the caller's arrays.

@@ -1589,13 +1589,15 @@ class ParametricExtractorBase(Extractor):
 
             # A mask narrowing this axis selects on the emitter's own bins,
             # which are lost once they collapse onto the model's value (an
-            # emptied range excludes the whole population, which still works).
-            # The mask may hold a range per population, so check them all
+            # emptied range on any axis excludes the whole population, which
+            # still works). The mask may hold a range per population, so
+            # check them all
             if mask is not None and bin_axis in emitter.bin_axes:
                 ranges = mask[..., emitter.bin_axes.index(bin_axis), :]
                 lo, hi = ranges.reshape(-1, 2).T
                 bound = np.finfo(np.float64).max
-                if np.any((lo <= hi) & ((lo > -bound) | (hi < bound))):
+                included = ~np.any(mask[..., 0] > mask[..., 1], axis=-1)
+                if np.any(np.ravel(included) & ((lo > -bound) | (hi < bound))):
                     raise exceptions.UnimplementedFunctionality(
                         f"Can't mask a {emitter.__class__.__name__} on "
                         f"{bin_axis} when the model fixes {axis}."

@@ -290,8 +290,9 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
 
         Raises:
             InconsistentArguments:
-                If per_particle and per_population are set to different
-                values.
+                If per_particle is True while per_population is False
+                (per_population=True alone just enables per population
+                emission).
         """
         # What is the key for the emission that will be produced?
         self.label = label
