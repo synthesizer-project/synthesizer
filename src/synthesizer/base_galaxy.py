@@ -3988,7 +3988,7 @@ class BaseGalaxy:
                 )
             sigma_sfr = sfr / (np.pi * radius**2)
         elif not hasattr(sigma_sfr, "units"):
-            sigma_sfr = sigma_sfr * Msun / yr / kpc**2
+            sigma_sfr = (sigma_sfr * Msun).in_base("galactic") / yr / kpc**2
 
         # Sample an inclination if a specific one was not provided
         if inclination is None:
