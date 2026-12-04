@@ -1533,8 +1533,8 @@ class Stars(StarsComponent):
         Raises:
             InconsistentArguments:
                 If a mass is given, the masses don't match the edges, the
-                edges aren't monotonic, the masses are negative or not
-                finite, the names don't match the populations (or aren't
+                edges aren't monotonic, the masses are negative or
+                infinite, the names don't match the populations (or aren't
                 unique) or there are too few edges to default an axis.
         """
         # The mass is set by the bins, so it can't also be given
@@ -1584,11 +1584,20 @@ class Stars(StarsComponent):
         if mass_units is not None:
             masses *= get_attr_unit_conversion(mass_units, "Msun")
 
-        # Nonfinite masses would poison everything downstream and negative
+        # A NaN mass (e.g. an empty bin in a SAM file) holds no mass
+        nans = np.isnan(masses)
+        if nans.any():
+            warn(
+                f"from_binned masses contain {nans.sum()} NaN values, "
+                "these have been set to zero."
+            )
+            masses[nans] = 0.0
+
+        # Infinite masses would poison everything downstream and negative
         # masses are unphysical
-        if np.any(~np.isfinite(masses)) or np.any(masses < 0):
+        if np.any(np.isinf(masses)) or np.any(masses < 0):
             raise exceptions.InconsistentArguments(
-                "from_binned masses contain NaN, Inf or negative values."
+                "from_binned masses contain Inf or negative values."
             )
 
         # The edges must be in order

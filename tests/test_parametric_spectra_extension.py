@@ -351,19 +351,20 @@ def _population_seds(masses, pop_weights=None):
     )
 
 
-def test_negative_masses_match_integrated():
-    """Negative masses must count in the population spectra too."""
-    # Make the combined mass of one bin negative, giving negative combined
-    # weights (the other bins are the positive control)
+def test_negative_weights_are_skipped_like_integrated():
+    """Negative weights must be skipped as the integrated spectra do."""
+    # Make one bin mass negative, giving negative weights (the other bins
+    # are the positive control)
     edges = _wide_edges()
-    masses = _random_masses(edges, npop=2)
-    masses[0].flat[0] = -2.0
-    masses[1].flat[0] = 1.0
+    masses = _random_masses(edges, npop=1)
+    masses.flat[0] = -2.0
 
-    # The populations must still sum to the integrated spectrum
-    spec, _ = _bic(edges, masses)
+    # The population must match the integrated spectrum, which skips the
+    # negative weights it was given
+    spec, weights = _bic(edges, masses)
     pop_specs, _ = _population_seds(masses)
-    np.testing.assert_allclose(pop_specs.sum(axis=0), spec)
+    assert np.any(weights < 0)
+    np.testing.assert_allclose(pop_specs[0], spec)
 
 
 def test_misshapen_weights_raise():

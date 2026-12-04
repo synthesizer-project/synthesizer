@@ -2341,17 +2341,40 @@ class TestFromBinned:
                 metallicities=test_grid.metallicities,
             )
 
+    def test_nan_masses_warn_and_hold_no_mass(self, test_grid):
+        """NaN masses are zeroed with a warning.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Bin masses with one NaN, leaving the caller's array alone
+        masses = np.ones((4, 2))
+        masses[0, 0] = np.nan
+        with pytest.warns(RuntimeWarning, match="1 NaN"):
+            stars = Stars.from_binned(
+                self.EDGES,
+                np.array([0.001, 0.01, 0.03]),
+                masses,
+                log10ages=test_grid.log10ages,
+                metallicities=test_grid.metallicities,
+            )
+
+        # The NaN bin holds no mass
+        np.testing.assert_allclose(stars.initial_mass.value, 7.0)
+        assert np.isnan(masses[0, 0])
+
     @pytest.mark.parametrize(
         "masses, names",
         [
             (np.ones(4), None),
-            (np.full((4, 2), np.nan), None),
+            (np.full((4, 2), np.inf), None),
             (np.full((4, 2), -1.0), None),
             (np.ones((2, 4, 2)), ["disk", "disk"]),
         ],
     )
     def test_bad_masses_and_names_raise(self, test_grid, masses, names):
-        """Bad masses (1D, NaN or negative) and repeated names are refused.
+        """Bad masses (1D, Inf or negative) and repeated names are refused.
 
         Args:
             test_grid (Grid):

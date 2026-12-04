@@ -276,7 +276,7 @@ static void population_spectra_loop(GridProps *grid_props,
   const int nlam = grid_props->nlam;
   const int grid_size = grid_props->size;
 
-  /* Collect the non-zero weights of each grid point (as compressed rows
+  /* Collect the positive weights of each grid point (as compressed rows
    * of population indices and weights) so the loops only visit the grid
    * points and populations that contribute. */
   std::vector<int> row_start(grid_size + 1, 0);
@@ -286,7 +286,7 @@ static void population_spectra_loop(GridProps *grid_props,
     for (int ipop = 0; ipop < npop; ipop++) {
       const double weight = static_cast<double>(
           weights[static_cast<size_t>(ipop) * grid_size + grid_ind]);
-      if (weight != 0.0) {
+      if (weight > 0.0) {
         pop_inds.push_back(ipop);
         pop_weights.push_back(weight);
       }
@@ -388,7 +388,7 @@ static inline void integrated_spectra_block(GridProps *grid_props,
   for (int grid_ind = 0; grid_ind < grid_size; grid_ind++) {
     /* Skip grid points the populations put no mass on. */
     const double weight = static_cast<double>(weights[grid_ind]);
-    if (weight == 0.0) {
+    if (weight <= 0.0) {
       continue;
     }
 
