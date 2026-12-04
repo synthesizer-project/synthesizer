@@ -2003,6 +2003,12 @@ class Stars(StarsComponent):
 
         The result holds the populations of both (see from_populations).
 
+        NOTE: Every addition keeps the populations separate and rebins all
+        of them onto the union of their edges, so adding many Stars one at
+        a time (e.g. total = total + stars in a loop) redoes that work for
+        every population already added. To combine many Stars pass them all
+        to Stars.from_populations, which rebins them once.
+
         This will only work for Stars objects with the same axes.
 
         Args:
