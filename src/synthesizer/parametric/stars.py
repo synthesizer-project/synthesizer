@@ -341,7 +341,7 @@ class Stars(StarsComponent):
             self.sfzh *= self.sfzh_normalisation
 
             # now calculate the initial mass
-            self.initial_mass = np.sum(self.sfzh) * Msun
+            self.initial_mass = (np.sum(self.sfzh) * Msun).in_base("galactic")
 
         elif self.initial_mass is not None:
             self.sfzh_normalisation = self._initial_mass / np.sum(self.sfzh)
@@ -350,7 +350,7 @@ class Stars(StarsComponent):
         else:
             # Otherwise calculate the total initial mass by just summing the
             # SFZH grid
-            self.initial_mass = np.sum(self.sfzh) * Msun
+            self.initial_mass = (np.sum(self.sfzh) * Msun).in_base("galactic")
 
         # Ensure sf_hist and metal_dist reflect the rescaled sfzh
         self.sf_hist = np.sum(self.sfzh, axis=1)
@@ -1282,7 +1282,9 @@ class Stars(StarsComponent):
         overlap_ends = np.minimum(bin_ends, t_end)
         overlap_durations = np.maximum(0, overlap_ends - overlap_starts)
 
-        total_mass_in_range = np.sum(rates * overlap_durations) * Msun
+        total_mass_in_range = (
+            np.sum(rates * overlap_durations) * Msun
+        ).in_base("galactic")
         range_duration = (t_end - t_start) * yr
         average_sfr = total_mass_in_range / range_duration
 
@@ -1340,7 +1342,7 @@ class Stars(StarsComponent):
         """
         surviving_mass = np.sum(self.calculate_surviving_sfzh(grid))
 
-        return surviving_mass * Msun
+        return (surviving_mass * Msun).in_base("galactic")
 
     def get_ionising_photon_luminosity(
         self,
@@ -1389,7 +1391,7 @@ class Stars(StarsComponent):
         # Calculate the normalised SFZH grid and return the total mass.
         sfzh = self._get_normalised_sfzh(age)
 
-        return np.sum(sfzh) * Msun
+        return (np.sum(sfzh) * Msun).in_base("galactic")
 
     @accepts(age=yr)
     def calculate_surviving_mass_at_age(self, age, grid: Grid):
@@ -1414,4 +1416,6 @@ class Stars(StarsComponent):
         # surviving mass.
         sfzh = self._get_normalised_sfzh(age)
 
-        return np.sum(sfzh * grid.stellar_fraction) * Msun
+        return (np.sum(sfzh * grid.stellar_fraction) * Msun).in_base(
+            "galactic"
+        )
