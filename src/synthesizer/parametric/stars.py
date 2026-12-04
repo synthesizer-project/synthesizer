@@ -313,7 +313,8 @@ class Stars(StarsComponent):
                 To instead distribute the mass along such an axis, pass the
                 axis (the increasing points defining it, like log10ages and
                 metallicities, named linearly, e.g. ionisation_parameter
-                not log10ionisation_parameter) together with
+                not log10ionisation_parameter, and stored as an attribute
+                as they are) together with
                 <axis>_dist, the distribution along it (like sf_hist and
                 metal_dist). The distribution is either:
                     - An array of the weight at each point of the axis.
@@ -535,6 +536,11 @@ class Stars(StarsComponent):
             # Otherwise calculate the total initial mass by just summing the
             # masses
             self.initial_mass = (np.sum(masses) * Msun).in_base("galactic")
+
+        # Store the points defining any further axes, as the ages and
+        # metallicities are stored
+        for axis, (points, _) in axes.items():
+            self._set_axis(axis, points)
 
         # Store the population's bins (sf_hist and metal_dist are then
         # derived from them when they are needed)
@@ -1281,6 +1287,30 @@ class Stars(StarsComponent):
             **self._get_population_params(),
         )
 
+    def _set_axis(self, axis, points):
+        """Store the points defining an axis as an attribute.
+
+        Args:
+            axis (str):
+                The name of the axis.
+            points (unyt_array/list/np.ndarray):
+                The points defining the axis (in the units of its bin edges
+                if they have none of their own).
+        """
+        # Get the points as doubles, with their own units or else those of
+        # the bin edges along the axis
+        points, units = self._strip_edge_units(
+            points if np.ndim(points) > 0 else [points]
+        )
+        units = units or getattr(self, "_bin_units", {}).get(axis)
+        setattr(
+            self,
+            axis,
+            points
+            if units is None
+            else unyt_array(points, units, bypass_validation=True),
+        )
+
     def _set_bins(self, edges, masses, units=None):
         """Set the bins describing this population.
 
@@ -1308,6 +1338,15 @@ class Stars(StarsComponent):
         # Store the bins
         self._bin_edges = edges
         self._bin_masses = masses
+
+        # Any further axis is an attribute, as the ages and metallicities
+        # are, defaulting to the distinct bin edges if the points defining
+        # it weren't given
+        for axis in edges:
+            if axis in ("ages", "metallicities"):
+                continue
+            if getattr(self, axis, None) is None:
+                self._set_axis(axis, np.unique(edges[axis]))
 
         # Anything derived from the bins is now stale (the SFZH, SFH and
         # metallicity distribution on the axes are recomputed when needed)
@@ -1708,6 +1747,16 @@ class Stars(StarsComponent):
             sfzh=np.zeros((len(log10ages), len(metallicities))),
             **kwargs,
         )
+
+        # Keep the points defining any further axis whose bins are unchanged
+        # (otherwise they default to the distinct bin edges)
+        for axis in edges:
+            if (
+                axis not in ("ages", "metallicities")
+                and axis in self._bin_edges
+                and np.array_equal(edges[axis], self._bin_edges[axis])
+            ):
+                setattr(new, axis, getattr(self, axis))
         new._set_bins(
             edges, masses, self._bin_units if units is None else units
         )
@@ -2272,7 +2321,9 @@ class Stars(StarsComponent):
                 trailing axes. Edges with units are converted to the grid's
                 units at extraction. An axis can also be given with a
                 distribution (<axis> and <axis>_dist), which is combined
-                with the bins as an outer product (see Stars).
+                with the bins as an outer product (see Stars). Each axis is
+                stored as an attribute, the distinct bin edges for one given
+                as <axis>_edges.
 
         Returns:
             Stars:
@@ -2395,6 +2446,8 @@ class Stars(StarsComponent):
             sfzh=np.zeros((len(log10ages), len(metallicities))),
             **kwargs,
         )
+        for axis, (points, _) in axes.items():
+            stars._set_axis(axis, points)
         stars._set_bins(
             {
                 axis: np.array(axis_edges, dtype=np.float64, order="C")

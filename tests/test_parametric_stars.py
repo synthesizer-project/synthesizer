@@ -4071,13 +4071,15 @@ class TestAxisInterface:
             ionisation_parameter_dist=[3.0, 1.0],
         )
 
-        # The axis isn't left behind as an attribute of the Stars
+        # The axis is an attribute, as the ages and metallicities are, and
+        # isn't mistaken for a parameter with a value per population
         assert stars.bin_axes == (
             "ages",
             "metallicities",
             "ionisation_parameter",
         )
-        assert not hasattr(stars, "ionisation_parameter")
+        np.testing.assert_array_equal(stars.ionisation_parameter, [1e-3, 1e-1])
+        assert "ionisation_parameter" not in stars._parameter_names
 
         # Each point holds its share of the mass, with nothing between them
         np.testing.assert_array_equal(
@@ -4109,6 +4111,39 @@ class TestAxisInterface:
         np.testing.assert_allclose(
             np.sum(stars._bin_masses, axis=(0, 1, 2)),
             1e9 * weights / weights.sum(),
+        )
+
+    def test_axis_attribute_follows_the_stars(self, test_grid):
+        """The axis attribute keeps its units and survives derived Stars.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        points = np.array([10.0, 100.0, 1000.0]) * cm**-3
+        stars = self._stars(
+            test_grid,
+            hydrogen_density=points,
+            hydrogen_density_dist=Dist.LogNormal(log10mean=2.0, sigma=0.3),
+        )
+        assert stars.hydrogen_density.units == cm**-3
+        np.testing.assert_array_equal(stars.hydrogen_density, points)
+
+        # Stars derived from it without changing the axis keep the points
+        for derived in (stars.get_at_earlier_time(10 * Myr), stars[0]):
+            np.testing.assert_array_equal(derived.hydrogen_density, points)
+
+        # Joint bins have no points, so the axis is their distinct edges
+        joint = Stars.from_binned(
+            [1e6, 1e7],
+            [0.01, 0.01],
+            np.ones((1, 1, 2)),
+            ionisation_parameter_edges=[1e-3, 1e-2, 1e-1],
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
+        )
+        np.testing.assert_array_equal(
+            joint.ionisation_parameter, [1e-3, 1e-2, 1e-1]
         )
 
     def test_generic_distributions(self):
