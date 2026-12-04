@@ -1495,6 +1495,101 @@ class Stars(StarsComponent):
                 "emission model or the Stars."
             ) from None
 
+    def get_fraction_outside_grid(self, grid, model=None):
+        """Get the fraction of the mass outside a grid's axes.
+
+        Mass outside the grid is clamped onto the grid's edges when the
+        emission is extracted (as it is for particles), so this is the
+        fraction of the mass whose emission is only approximate. Mass is
+        uniform within each bin, so a bin straddling a grid edge is only
+        partly outside.
+
+        Args:
+            grid (Grid):
+                The grid to compare to.
+            model (EmissionModel):
+                The emission model, for values along axes with no bins, or
+                None.
+
+        Returns:
+            float:
+                The fraction of the mass outside the grid's axes.
+
+        Raises:
+            InconsistentArguments:
+                If a grid axis without bins doesn't have one value or one
+                per population.
+        """
+        # Nothing is outside the grid if there is no mass
+        total = np.sum(self._bin_masses)
+        if total == 0.0:
+            return 0.0
+
+        # Scale the masses by the fraction inside the grid along each of
+        # its axes in turn
+        inside = self._bin_masses
+        for axis_name in grid._extract_axes:
+            # Get the (linear) range of the grid along this axis
+            log = axis_name.startswith("log10")
+            axis = axis_name[5:] if log else axis_name
+            values = grid._extract_axes_values[axis_name]
+            gmin, gmax = (
+                (10 ** values[0], 10 ** values[-1])
+                if log
+                else (values[0], values[-1])
+            )
+
+            # Without bins along this axis (or with a value fixed on the
+            # model, which overrides them) each population is entirely
+            # inside or outside at its value
+            if (
+                axis not in self._bin_edges
+                or get_fixed_param_name(axis_name, model) is not None
+            ):
+                # Sum over the bins the fixed value replaces
+                if axis in self._bin_edges:
+                    inside = np.sum(
+                        inside,
+                        axis=self.bin_axes.index(axis) + 1,
+                        keepdims=True,
+                    )
+                value = self._get_unbinned_axis_value(grid, axis_name, model)
+                if value.size not in (1, self.npop):
+                    raise exceptions.InconsistentArguments(
+                        f"Got {value.size} values of {axis} for "
+                        f"{self.npop} populations."
+                    )
+                frac = (value >= gmin) & (value <= gmax)
+                shape = [-1] + [1] * (inside.ndim - 1)
+                inside = inside * frac.reshape(shape)
+                continue
+
+            # Otherwise get the bin edges in the grid's units
+            units = self._bin_units[axis]
+            edges = self._bin_edges[axis]
+            if units is not None:
+                edges = edges * get_attr_unit_conversion(
+                    units, grid._axes_units[axis]
+                )
+
+            # Get the fraction of each bin inside the grid, a zero width
+            # bin is either inside or not
+            lo, hi = edges[:-1], edges[1:]
+            width = hi - lo
+            overlap = np.clip(
+                np.minimum(hi, gmax) - np.maximum(lo, gmin), 0.0, None
+            )
+            frac = np.where(
+                width > 0,
+                overlap / np.where(width > 0, width, 1.0),
+                (lo >= gmin) & (lo <= gmax),
+            )
+            shape = [1] * inside.ndim
+            shape[self.bin_axes.index(axis) + 1] = -1
+            inside = inside * frac.reshape(shape)
+
+        return float(1.0 - np.sum(inside) / total)
+
     @timed("ParametricStars._bins_to_grid")
     def _bins_to_grid(self, grid, edges, masses, naxes=None):
         """Map bins onto a grid's axes.

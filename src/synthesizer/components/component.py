@@ -11,7 +11,8 @@ respectively.
 
 from abc import ABC, abstractmethod
 
-from unyt import arcsecond, kpc, pc
+import numpy as np
+from unyt import arcsecond, kpc, pc, unyt_array, unyt_quantity
 
 from synthesizer import exceptions
 from synthesizer.cosmology import (
@@ -391,6 +392,69 @@ class Component(ABC):
             )
 
         return self.photo_fnu
+
+    def get_fraction_outside_grid(self, grid, model=None):
+        """Get the fraction of the component outside a grid's axes.
+
+        Attributes outside a grid's axes are clamped onto the grid's edges
+        when the emission is extracted, so their emission is only
+        approximate. This is the fraction of the component's weight (the
+        grid's weight variable, e.g. the initial masses) whose attributes lie
+        outside the grid along any axis, or of its particles if the grid has
+        no weight variable.
+
+        Args:
+            grid (Grid):
+                The grid to compare to.
+            model (EmissionModel):
+                The emission model, for attributes given as its fixed
+                parameters, or None.
+
+        Returns:
+            float:
+                The fraction of the component outside the grid's axes.
+
+        Raises:
+            MissingAttribute:
+                If the component has no value along one of the grid's axes.
+        """
+        # Imported here to avoid a circular import
+        from synthesizer.emission_models.utils import (
+            get_linear_axis_value,
+            get_param,
+        )
+
+        # Is each element inside the grid along every axis? (comparing the
+        # linear values with the linear axis limits)
+        inside = np.ones(1, dtype=bool)
+        for axis_name in grid._extract_axes:
+            axis = (
+                axis_name[5:] if axis_name.startswith("log10") else axis_name
+            )
+            value = get_linear_axis_value(
+                axis_name, grid._axes_units[axis], model, self
+            )
+            values = grid._axes_values[axis]
+            inside = inside & (value >= values.min())
+            inside &= value <= values.max()
+
+        # Weight each element by the grid's weight variable (broadcasting
+        # views rather than copying)
+        if grid._weight_var in (None, "None"):
+            weight = np.ones(inside.shape)
+        else:
+            weight = get_param(grid._weight_var, model, None, self)
+            if isinstance(weight, (unyt_array, unyt_quantity)):
+                weight = weight.ndview
+            inside, weight = np.broadcast_arrays(inside, weight)
+
+        # Get the fraction of the total weight outside the grid
+        total = np.sum(weight, dtype=np.float64)
+        if total == 0:
+            return 0.0
+        return float(
+            1.0 - np.sum(weight, where=inside, dtype=np.float64) / total
+        )
 
     def get_spectra(
         self,
