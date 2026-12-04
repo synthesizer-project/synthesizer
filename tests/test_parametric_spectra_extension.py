@@ -351,17 +351,20 @@ def _population_seds(masses, pop_weights=None):
     )
 
 
-def test_negative_masses_match_integrated():
-    """Negative masses must count in the population spectra too."""
-    # Make one bin mass negative, giving negative weights
+def test_negative_weights_are_skipped_like_integrated():
+    """Negative weights must be skipped as the integrated spectra do."""
+    # Make one bin mass negative, giving negative weights (the other bins
+    # are the positive control)
     edges = _wide_edges()
-    masses = _random_masses(edges, npop=2)
-    masses.flat[0] = -0.5
+    masses = _random_masses(edges, npop=1)
+    masses.flat[0] = -2.0
 
-    # The populations must still sum to the integrated spectrum
-    spec, _ = _bic(edges, masses)
+    # The population must match the integrated spectrum, which skips the
+    # negative weights it was given
+    spec, weights = _bic(edges, masses)
     pop_specs, _ = _population_seds(masses)
-    np.testing.assert_allclose(pop_specs.sum(axis=0), spec)
+    assert np.any(weights < 0)
+    np.testing.assert_allclose(pop_specs[0], spec)
 
 
 def test_misshapen_weights_raise():
@@ -374,6 +377,36 @@ def test_misshapen_weights_raise():
     # The swapped weights must be rejected
     with pytest.raises(ValueError):
         _population_seds(masses, swapped)
+
+    # As must weights that aren't in the native byte order
+    with pytest.raises(ValueError):
+        _population_seds(
+            masses, pop_weights.astype(pop_weights.dtype.newbyteorder())
+        )
+
+
+def test_no_populations_threaded():
+    """No populations must give empty outputs, even with threads."""
+    # Compute the spectra of no populations with two threads
+    masses = _random_masses(_wide_edges(), npop=2)[:0]
+    pop_specs, pop_weights = compute_population_seds(
+        _grid_spectra(),
+        GRID_AXES,
+        _wide_edges(),
+        masses,
+        LOG_FLAGS,
+        (0, 1, 2),
+        (1.0, 1.0, 1.0),
+        2,
+        None,
+        None,
+        None,
+        None,
+    )
+
+    # Both outputs must be empty
+    assert pop_specs.shape[0] == 0
+    assert pop_weights.shape[0] == 0
 
 
 @pytest.mark.parametrize("nthreads", [2, 4])

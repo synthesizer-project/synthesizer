@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from astropy.cosmology import Planck18
 from scipy.integrate import quad
 from unyt import (
     Gyr,
@@ -1204,11 +1205,11 @@ class TestMask:
         # Both must agree
         np.testing.assert_allclose(masked, expected, rtol=1e-10)
 
-    def test_masked_weights_are_not_stored(self, test_grid, stars):
-        """Masked extractions don't store their weights for later reuse.
+    def test_masked_weights_are_stored_per_mask(self, test_grid, stars):
+        """Masked extractions only reuse the weights of an identical mask.
 
-        Masked weights only apply to their own mask, so storing them could
-        give a later extraction the wrong weights.
+        Masked weights only apply to their own mask, so reusing them for
+        any other extraction would give it the wrong weights.
 
         Args:
             test_grid (Grid):
@@ -1226,8 +1227,8 @@ class TestMask:
         for model in (young, also_young, old):
             stars.get_spectra(model)
 
-        # Nothing is stored for the parametric weights
-        assert "bic" not in stars._grid_weights
+        # The identical masks share their stored weights
+        assert len(stars._grid_weights["bic"]) == 2
 
         # The identical masks agree, and the complementary masks sum to the
         # unmasked emission
@@ -2426,6 +2427,28 @@ class TestFromBinned:
         # So the extraction accepts them
         stars.get_spectra(IncidentEmission(test_grid))
 
+    def test_nothing_is_mapped_until_needed(self, test_grid):
+        """The SFZH, SFH and metallicity distribution are lazy.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Bin some masses, which shouldn't map them onto the axes
+        stars = Stars.from_binned(
+            self.EDGES,
+            self.METALS,
+            np.ones((4, 3)),
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
+        )
+        assert stars._sfzh_view is None
+
+        # They are mapped once the SFH or metallicities are asked for
+        np.testing.assert_allclose(stars.sf_hist, stars.sfzh.sum(axis=1))
+        np.testing.assert_allclose(stars.metal_dist, stars.sfzh.sum(axis=0))
+        np.testing.assert_allclose(stars.sf_hist.sum(), 12.0)
+
     def test_default_axes(self):
         """The axes default to the distinct positive bin edges."""
         # Lookback edges ending at zero with zero width metallicity bins
@@ -2458,6 +2481,59 @@ class TestFromBinned:
                 self.EDGES,
                 np.array([0.001, 0.01]),
                 np.ones((3, 1)),
+                log10ages=test_grid.log10ages,
+                metallicities=test_grid.metallicities,
+            )
+
+    def test_nan_masses_warn_and_hold_no_mass(self, test_grid):
+        """NaN masses are zeroed with a warning.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Bin masses with one NaN, leaving the caller's array alone
+        masses = np.ones((4, 2))
+        masses[0, 0] = np.nan
+        with pytest.warns(RuntimeWarning, match="1 NaN"):
+            stars = Stars.from_binned(
+                self.EDGES,
+                np.array([0.001, 0.01, 0.03]),
+                masses,
+                log10ages=test_grid.log10ages,
+                metallicities=test_grid.metallicities,
+            )
+
+        # The NaN bin holds no mass
+        np.testing.assert_allclose(stars.initial_mass.value, 7.0)
+        assert np.isnan(masses[0, 0])
+
+    @pytest.mark.parametrize(
+        "masses, names",
+        [
+            (np.ones(4), None),
+            (np.full((4, 2), np.inf), None),
+            (np.full((4, 2), -1.0), None),
+            (np.ones((2, 4, 2)), ["disk", "disk"]),
+        ],
+    )
+    def test_bad_masses_and_names_raise(self, test_grid, masses, names):
+        """Bad masses (1D, Inf or negative) and repeated names are refused.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            masses (np.ndarray):
+                The bin masses to try.
+            names (list of str):
+                The population names to try, or None.
+        """
+        with pytest.raises(exceptions.InconsistentArguments):
+            Stars.from_binned(
+                self.EDGES,
+                np.array([0.001, 0.01, 0.03]),
+                masses,
+                names=names,
                 log10ages=test_grid.log10ages,
                 metallicities=test_grid.metallicities,
             )
@@ -2514,6 +2590,10 @@ def test_scale_mass_rescales_population_spectra(test_grid, filters_UVJ):
     model = IncidentEmission(test_grid, per_population=True)
     stars.get_spectra(model)
 
+    # Get the photometry of each population (from a single label)
+    stars.get_population_photo_lnu(filters_UVJ, limit_to=model.label)
+    assert model.label in stars.population_photo_lnu
+
     # Scale the mass to double the luminosity in the V band
     lum = stars.spectra[model.label].get_photo_lnu(filters_UVJ)["V"]
     stars.scale_mass_by_luminosity(2 * lum, filters_UVJ["V"], model.label)
@@ -2523,6 +2603,10 @@ def test_scale_mass_rescales_population_spectra(test_grid, filters_UVJ):
         stars.population_spectra[model.label].lnu.sum(axis=0),
         stars.spectra[model.label].lnu,
     )
+
+    # And the photometry of the unscaled spectra is gone
+    assert stars.population_photo_lnu == {}
+    assert stars.population_spectra[model.label].photo_lnu is None
 
 
 def test_sfzh_shape_is_validated(test_grid):
@@ -2786,6 +2870,28 @@ class TestPopulationInterface:
             stars.population_lines["incident"].luminosity,
         )
 
+    def test_population_keeps_its_observed_emission(self, test_grid):
+        """A population taken out keeps its row of the observed spectra.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Get the observed per population spectra of two populations
+        stars = Stars.from_populations(
+            disk=self._stars(test_grid, 50 * Myr),
+            bulge=self._stars(test_grid, 1 * Gyr),
+        )
+        stars.get_spectra(IncidentEmission(test_grid, per_population=True))
+        sed = stars.population_spectra["incident"]
+        sed.get_fnu(Planck18, 1.0)
+
+        # The bulge's observed spectra is its row, at the same redshift
+        bulge = stars["bulge"].spectra["incident"]
+        assert bulge.redshift == 1.0
+        np.testing.assert_allclose(bulge.fnu, sed.fnu[1])
+        np.testing.assert_allclose(bulge.obslam, sed.obslam)
+
     def test_iteration(self, test_grid):
         """Iterating gives each population in turn.
 
@@ -2901,6 +3007,75 @@ class TestPopulationEdgeCases:
         per_pop = stars.population_spectra["per_pop"].lnu
         np.testing.assert_allclose(per_pop[0], alone.lnu)
         assert not np.any(per_pop[1])
+
+    def test_single_population_lines_own_their_buffers(self, test_grid):
+        """A single population's lines don't share the integrated buffers.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Get the per population lines of a single population (every line,
+        # since picking out a subset would copy them anyway)
+        stars = self._stars(test_grid)
+        stars.get_lines(
+            test_grid.available_lines,
+            IncidentEmission(test_grid, per_population=True),
+        )
+
+        # They match the integrated lines without sharing memory
+        for attr in ("luminosity", "continuum"):
+            pop = getattr(stars.population_lines["incident"], attr)
+            integrated = getattr(stars.lines["incident"], attr)
+            np.testing.assert_allclose(pop[0], integrated)
+            assert not np.shares_memory(pop, integrated)
+
+    def test_fixed_axis_with_every_population_excluded(self, test_grid):
+        """Excluded populations don't trip the fixed axis mask check.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Two populations, neither passing the tau_v mask
+        stars = self._stars(test_grid, tau_v=0.3) + self._stars(
+            test_grid, tau_v=0.7
+        )
+
+        # Fix the metallicity and also mask the emitter's metallicities,
+        # which is only refused for populations that still contribute
+        model = IncidentEmission(
+            test_grid, log10metallicities=-2.0, per_population=True
+        )
+        model.add_mask("tau_v", ">", 5.0 * dimensionless)
+        model.add_mask("metallicities", "<", 0.02 * dimensionless)
+        stars.get_spectra(model)
+
+        # Nothing emits
+        assert not np.any(stars.population_spectra["incident"].lnu)
+
+    def test_population_mask_flattens_values(self, test_grid):
+        """One value per population is compared as a vector.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Two populations with their tau_v in a column
+        stars = Stars.from_binned(
+            np.array([0.0, 1e7]),
+            np.array([0.001, 0.02]),
+            np.ones((2, 1, 1)),
+            tau_v=np.array([[0.3], [0.7]]),
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
+        )
+
+        # Only the first passes
+        np.testing.assert_array_equal(
+            stars.get_population_mask(stars.get_mask("tau_v", 0.5, "<")),
+            [True, False],
+        )
 
     def test_from_binned_leaves_inputs_alone(self, test_grid):
         """Binning doesn't convert the caller's arrays.
@@ -3252,6 +3427,51 @@ class TestExtraAxes:
         np.testing.assert_allclose(
             combined.population_spectra["incident"].lnu.value, separate
         )
+
+    def test_changed_values_dont_reuse_weights(self, u_grid):
+        """Changing the U of the populations never reuses stored weights.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        sfzh = self._sfzh(u_grid)
+
+        def combine(values):
+            """Combine two populations of different mass at the given U.
+
+            Args:
+                values (tuple of float):
+                    The ionisation parameter of each population.
+
+            Returns:
+                Stars:
+                    The combined populations.
+            """
+            return Stars.from_populations(
+                [
+                    Stars(
+                        u_grid.log10ages,
+                        u_grid.metallicities,
+                        sfzh=sfzh * (i + 1),
+                        ionisation_parameter=u,
+                    )
+                    for i, u in enumerate(values)
+                ]
+            )
+
+        # Extract, storing the weights
+        stars = combine((2e-4, 5e-3))
+        before = self._lnu(stars, u_grid)
+
+        # Swapping the values leaves the same distinct values, so only
+        # which population holds which has changed
+        stars.ionisation_parameter = np.array([5e-3, 2e-4])
+        after = self._lnu(stars, u_grid)
+        np.testing.assert_allclose(
+            after, self._lnu(combine((5e-3, 2e-4)), u_grid)
+        )
+        assert not np.allclose(after, before)
 
     def test_mask_on_extra_axis(self, u_grid):
         """A mask on an extra bin axis keeps only the passing part.

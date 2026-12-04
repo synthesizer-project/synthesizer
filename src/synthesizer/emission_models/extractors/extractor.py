@@ -13,6 +13,7 @@ must define these methods, which will be called by the emission model
 to extract the emissions.
 """
 
+import hashlib
 import os
 from abc import ABC, abstractmethod
 
@@ -47,6 +48,9 @@ from synthesizer.utils.precision import (
     weighted_sum_fits,
 )
 from synthesizer.utils.util_funcs import get_attr_unit_conversion
+
+# The most parametric grid weights an emitter stores of each kind
+_MAX_STORED_WEIGHTS = 16
 
 
 class Extractor(ABC):
@@ -1498,31 +1502,6 @@ class ParametricExtractorBase(Extractor):
     Extractor must inherit from this class.
     """
 
-    def _can_cache_bin_weights(self, emitter, model, mask):
-        """Check whether the emitter's stored grid weights can be used.
-
-        On top of the checks for any emitter (see _can_cache_grid_weights),
-        the weights depend on the value along any grid axis the emitter
-        isn't binned along. That value can be changed on the emitter at any
-        time, so weights depending on one are never stored.
-
-        Args:
-            emitter (Stars):
-                The parametric emitter object.
-            model (EmissionModel):
-                The emission model object.
-            mask (np.ndarray of float):
-                The mask applied to the emitter, or None.
-
-        Returns:
-            bool:
-                True if the stored grid weights can be reused and stored.
-        """
-        return self._can_cache_grid_weights(model, mask) and all(
-            axis.replace("log10", "") in emitter.bin_axes
-            for axis in self._emitter_attributes
-        )
-
     @timed("ParametricExtractorBase.get_emitter_attrs")
     def get_emitter_attrs(self, emitter, model, do_grid_check, mask=None):
         """Get the attributes from the emitter.
@@ -1616,13 +1595,15 @@ class ParametricExtractorBase(Extractor):
 
             # A mask narrowing this axis selects on the emitter's own bins,
             # which are lost once they collapse onto the model's value (an
-            # emptied range excludes the whole population, which still works).
-            # The mask may hold a range per population, so check them all
+            # emptied range on any axis excludes the whole population, which
+            # still works). The mask may hold a range per population, so
+            # check them all
             if mask is not None and bin_axis in emitter.bin_axes:
                 ranges = mask[..., emitter.bin_axes.index(bin_axis), :]
                 lo, hi = ranges.reshape(-1, 2).T
                 bound = np.finfo(np.float64).max
-                if np.any((lo <= hi) & ((lo > -bound) | (hi < bound))):
+                included = ~np.any(mask[..., 0] > mask[..., 1], axis=-1)
+                if np.any(np.ravel(included) & ((lo > -bound) | (hi < bound))):
                     raise exceptions.UnimplementedFunctionality(
                         f"Can't mask a {emitter.__class__.__name__} on "
                         f"{bin_axis} when the model fixes {axis}."
@@ -1760,6 +1741,70 @@ class ParametricExtractorBase(Extractor):
             for i, axis in enumerate(emitter.bin_axes)
             if axis not in grid_bin_axes
         ]
+
+    def _get_weights_key(self, extracted, weight, bin_axes, unit_scales, mask):
+        """Get the key an extraction's grid weights are stored under.
+
+        The weights depend on the grid and on everything the emitter's bin
+        masses are spread onto it with: the edges along each grid axis
+        (including any value fixed by the model or taken from an attribute
+        the emitter isn't binned along), the masses themselves (which hold
+        which population sits at which value along an axis with a value per
+        population) and any mask. Hashing these means stored weights are
+        only ever reused for an identical extraction.
+
+        Args:
+            extracted (tuple of np.ndarray):
+                The edges along each grid axis.
+            weight (np.ndarray):
+                The masses in each bin.
+            bin_axes (tuple of int):
+                The input axis matching each grid axis.
+            unit_scales (tuple of float):
+                The factor converting each grid axis' edges into its units.
+            mask (np.ndarray of float):
+                The allowed range along each bin axis (see
+                parametric.Stars.get_mask), or None.
+
+        Returns:
+            tuple:
+                The grid name and the digest of the extraction's inputs.
+        """
+        # Hash each array with its shape (their buffers are read in place)
+        digest = hashlib.blake2b(digest_size=8)
+        for arr in (*extracted, weight, mask):
+            if arr is None:
+                continue
+            digest.update(repr(arr.shape).encode())
+            digest.update(np.ascontiguousarray(arr))
+
+        # And how the edges map onto the grid
+        digest.update(repr((bin_axes, unit_scales)).encode())
+
+        return self._grid.grid_name, digest.digest()
+
+    def _store_grid_weights(self, emitter, kind, key, weights):
+        """Store an extraction's grid weights on the emitter for reuse.
+
+        Args:
+            emitter (Stars):
+                The parametric emitter.
+            kind (str):
+                The kind of weights ("bic" or "bic_populations").
+            key (tuple):
+                The key from _get_weights_key.
+            weights (np.ndarray):
+                The grid weights.
+        """
+        # Store the weights
+        cache = emitter._grid_weights.setdefault(kind, {})
+        cache[key] = weights
+
+        # ponytail: drops the oldest entry once full (every distinct mask
+        # stores its own weights), make this least recently used if a
+        # workload cycling through more masks than this ever matters
+        if len(cache) > _MAX_STORED_WEIGHTS:
+            del cache[next(iter(cache))]
 
     def _select_populations(self, emitter, weight, mask):
         """Apply the population level part of a mask to the weights.
@@ -1927,6 +1972,11 @@ class IntegratedParametricExtractor(ParametricExtractorBase):
             emitter, model, do_grid_check, mask
         )
 
+        # Get the key the grid weights are stored under
+        key = self._get_weights_key(
+            extracted, weight, bin_axes, unit_scales, mask
+        )
+
         # Drop any populations the mask excludes, leaving the ranges along
         # the bin axes for the extension to apply
         weight, mask, _ = self._select_populations(emitter, weight, mask)
@@ -1935,13 +1985,11 @@ class IntegratedParametricExtractor(ParametricExtractorBase):
         if nthreads == -1:
             nthreads = os.cpu_count()
 
-        # Get the grid_weights if they exist and can be reused
-        if self._can_cache_bin_weights(emitter, model, mask):
-            grid_weights = emitter._grid_weights.get("bic", {}).get(
-                self._grid.grid_name, None
-            )
-        else:
-            grid_weights = None
+        # Get the grid_weights if they exist (they already include any
+        # mask)
+        grid_weights = emitter._grid_weights.get("bic", {}).get(key, None)
+        if grid_weights is not None:
+            mask = None
 
         # Compute the integrated lnu array
         spec, grid_weights = compute_integrated_parametric_sed(
@@ -1960,12 +2008,8 @@ class IntegratedParametricExtractor(ParametricExtractorBase):
             self._emitter_attributes,
         )
 
-        # If the grid weights can be reused then lets store them in case
-        # we can make use of them later
-        if self._can_cache_bin_weights(emitter, model, mask):
-            emitter._grid_weights.setdefault("bic", {})[
-                self._grid.grid_name
-            ] = grid_weights
+        # Store the grid weights in case we can make use of them later
+        self._store_grid_weights(emitter, "bic", key, grid_weights)
 
         return Sed(
             model.lam,
@@ -2022,6 +2066,11 @@ class IntegratedParametricExtractor(ParametricExtractorBase):
             emitter, model, do_grid_check, mask
         )
 
+        # Get the key the grid weights are stored under
+        key = self._get_weights_key(
+            extracted, weight, bin_axes, unit_scales, mask
+        )
+
         # Drop any populations the mask excludes, leaving the ranges along
         # the bin axes for the extension to apply
         weight, mask, _ = self._select_populations(emitter, weight, mask)
@@ -2030,13 +2079,11 @@ class IntegratedParametricExtractor(ParametricExtractorBase):
         if nthreads == -1:
             nthreads = os.cpu_count()
 
-        # Get the grid_weights if they exist and can be reused
-        if self._can_cache_bin_weights(emitter, model, mask):
-            grid_weights = emitter._grid_weights.get("bic", {}).get(
-                self._grid.grid_name, None
-            )
-        else:
-            grid_weights = None
+        # Get the grid_weights if they exist (they already include any
+        # mask)
+        grid_weights = emitter._grid_weights.get("bic", {}).get(key, None)
+        if grid_weights is not None:
+            mask = None
 
         # Compute the integrated line luminosities, then reuse the weights
         # for the continuum (they already include any mask)
@@ -2071,12 +2118,8 @@ class IntegratedParametricExtractor(ParametricExtractorBase):
             self._emitter_attributes,
         )
 
-        # If the grid weights can be reused then lets store them in case
-        # we can make use of them later
-        if self._can_cache_bin_weights(emitter, model, mask):
-            emitter._grid_weights.setdefault("bic", {})[
-                self._grid.grid_name
-            ] = grid_weights
+        # Store the grid weights in case we can make use of them later
+        self._store_grid_weights(emitter, "bic", key, grid_weights)
 
         return LineCollection(
             line_ids=self._grid.line_ids,
@@ -2148,18 +2191,20 @@ class PopulationExtractor(IntegratedParametricExtractor):
             emitter, model, do_grid_check, mask
         )
 
-        # Get the grid weights if they exist and can be reused
-        can_cache = self._can_cache_bin_weights(emitter, model, mask)
-        if can_cache:
-            pop_weights = emitter._grid_weights.get("bic_populations", {}).get(
-                self._grid.grid_name, None
-            )
-        else:
-            pop_weights = None
+        # Get the grid weights if they exist
+        key = self._get_weights_key(
+            extracted, weight, bin_axes, unit_scales, mask
+        )
+        pop_weights = emitter._grid_weights.get("bic_populations", {}).get(
+            key, None
+        )
 
         # Drop any populations the mask excludes, leaving the ranges along
-        # the bin axes for the extension to apply
+        # the bin axes for the extension to apply (stored weights already
+        # include them)
         weight, mask, include = self._select_populations(emitter, weight, mask)
+        if pop_weights is not None:
+            mask = None
 
         # Compute the emission of each population from each grid, reusing
         # the weights after the first (they already include any mask)
@@ -2183,12 +2228,8 @@ class PopulationExtractor(IntegratedParametricExtractor):
             specs.append(spec)
             mask = None
 
-        # If the grid weights can be reused then lets store them in case
-        # we can make use of them later
-        if can_cache:
-            emitter._grid_weights.setdefault("bic_populations", {})[
-                self._grid.grid_name
-            ] = pop_weights
+        # Store the grid weights in case we can make use of them later
+        self._store_grid_weights(emitter, "bic_populations", key, pop_weights)
 
         # Excluded populations don't emit anything
         if include is not None:
@@ -2345,7 +2386,8 @@ class PopulationExtractor(IntegratedParametricExtractor):
         if nthreads == -1:
             nthreads = os.cpu_count()
 
-        # A single population's lines are the integrated lines
+        # A single population's lines are the integrated lines (copied so
+        # scaling one never touches the other)
         if emitter.npop == 1:
             integrated_lines = IntegratedParametricExtractor.generate_line(
                 self,
@@ -2362,8 +2404,8 @@ class PopulationExtractor(IntegratedParametricExtractor):
                 LineCollection(
                     line_ids=self._grid.line_ids,
                     lam=self._grid.line_lams,
-                    lum=integrated_lines.luminosity[None, :],
-                    cont=integrated_lines.continuum[None, :],
+                    lum=integrated_lines.luminosity[None, :].copy(),
+                    cont=integrated_lines.continuum[None, :].copy(),
                 ),
                 integrated_lines,
             )

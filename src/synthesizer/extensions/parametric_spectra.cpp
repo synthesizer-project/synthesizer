@@ -276,7 +276,7 @@ static void population_spectra_loop(GridProps *grid_props,
   const int nlam = grid_props->nlam;
   const int grid_size = grid_props->size;
 
-  /* Collect the non-zero weights of each grid point (as compressed rows
+  /* Collect the positive weights of each grid point (as compressed rows
    * of population indices and weights) so the loops only visit the grid
    * points and populations that contribute. */
   std::vector<int> row_start(grid_size + 1, 0);
@@ -286,7 +286,7 @@ static void population_spectra_loop(GridProps *grid_props,
     for (int ipop = 0; ipop < npop; ipop++) {
       const double weight = static_cast<double>(
           weights[static_cast<size_t>(ipop) * grid_size + grid_ind]);
-      if (weight != 0.0) {
+      if (weight > 0.0) {
         pop_inds.push_back(ipop);
         pop_weights.push_back(weight);
       }
@@ -817,12 +817,13 @@ PyObject *compute_population_seds(PyObject *self, PyObject *args) {
     if (PyArray_TYPE(np_pop_weights) != grid_typenum ||
         PyArray_NDIM(np_pop_weights) != grid_props->ndim + 1 ||
         !PyArray_IS_C_CONTIGUOUS(np_pop_weights) ||
+        !PyArray_ISBEHAVED_RO(np_pop_weights) ||
         !PyArray_CompareLists(PyArray_DIMS(np_pop_weights), np_weight_dims,
                               grid_props->ndim + 1)) {
       Py_DECREF(np_pop_spectra);
       PyErr_SetString(PyExc_ValueError,
-                      "pop_weights must be a contiguous (npop, *grid_shape) "
-                      "array with the grid's dtype.");
+                      "pop_weights must be a contiguous, aligned (npop, "
+                      "*grid_shape) array with the grid's (native) dtype.");
       return NULL;
     }
     Py_INCREF(np_pop_weights);

@@ -970,8 +970,9 @@ void weight_loop_bic_per_population(GridProps *grid_props, Populations *pops,
 
 #ifdef WITH_OPENMP
 
-  /* If we have multiple threads and OpenMP we can parallelise. */
-  if (nthreads > 1) {
+  /* If we have multiple threads and OpenMP we can parallelise (as long as
+   * there are populations to split between the threads). */
+  if (nthreads > 1 && pops->npop > 1) {
     weight_loop_bic_per_population_omp<PopReal, OutT>(tables, grid_props, pops,
                                                       out, nthreads);
   }

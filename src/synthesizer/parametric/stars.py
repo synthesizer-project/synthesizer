@@ -487,6 +487,13 @@ class Stars(StarsComponent):
                 "Please check the input parameters."
             )
 
+        # Negative masses are unphysical
+        if np.any(masses < 0):
+            raise exceptions.InconsistentArguments(
+                "SFZH grid contains negative masses! "
+                "Please check the input parameters."
+            )
+
         # We can't normalise bins with no mass (e.g. an SFH or ZDist peaking
         # far outside the axes), doing so would silently make them NaN
         if (
@@ -524,8 +531,8 @@ class Stars(StarsComponent):
             # masses
             self.initial_mass = (np.sum(masses) * Msun).in_base("galactic")
 
-        # Store the population's bins (which also sets sf_hist and
-        # metal_dist from them)
+        # Store the population's bins (sf_hist and metal_dist are then
+        # derived from them when they are needed)
         self._set_bins(edges, masses, self._bin_units)
 
         # Attach the morphology model
@@ -663,8 +670,8 @@ class Stars(StarsComponent):
             return np.array([age, age]), np.array([1.0])
 
         # An array is defined at the points of the axis
-        if self.sf_hist is not None:
-            return self._points_to_bins(ages, self.sf_hist)
+        if self._sf_hist is not None:
+            return self._points_to_bins(ages, self._sf_hist)
 
         # Without any of the above we have no SFH
         raise exceptions.InconsistentArguments(
@@ -707,8 +714,8 @@ class Stars(StarsComponent):
             return np.array([metal, metal]), np.array([1.0])
 
         # An array is defined at the points of the axis
-        if self.metal_dist is not None:
-            return self._points_to_bins(metals, self.metal_dist)
+        if self._metal_dist is not None:
+            return self._points_to_bins(metals, self._metal_dist)
 
         # Without any of the above we have no metallicity distribution
         raise exceptions.InconsistentArguments(
@@ -1292,13 +1299,12 @@ class Stars(StarsComponent):
         self._bin_edges = edges
         self._bin_masses = masses
 
-        # Anything derived from the bins is now stale
+        # Anything derived from the bins is now stale (the SFZH, SFH and
+        # metallicity distribution on the axes are recomputed when needed)
         self._sfzh_view = None
+        self._sf_hist = None
+        self._metal_dist = None
         self._grid_weights = {"cic": {}, "ngp": {}}
-
-        # Keep the SFH and metallicity distribution on the axes current
-        self.sf_hist = np.sum(self.sfzh, axis=1)
-        self.metal_dist = np.sum(self.sfzh, axis=0)
 
     def _sfzh_to_bins(self, sfzh):
         """Convert an SFZH defined at the points of the axes into bins.
@@ -1835,6 +1841,56 @@ class Stars(StarsComponent):
         return unyt_array(edges, units, bypass_validation=True)
 
     @property
+    def sf_hist(self):
+        """The star formation history on this object's age axis.
+
+        This is computed from the SFZH (see sfzh) when it is first needed
+        and kept until the bins change.
+
+        Returns:
+            np.ndarray:
+                The mass (Msun) formed at each age.
+        """
+        if self._sf_hist is None:
+            self._sf_hist = np.sum(self.sfzh, axis=1)
+        return self._sf_hist
+
+    @sf_hist.setter
+    def sf_hist(self, value):
+        """Set the star formation history on this object's age axis.
+
+        Args:
+            value (np.ndarray):
+                The mass formed at each age, or None.
+        """
+        self._sf_hist = value
+
+    @property
+    def metal_dist(self):
+        """The metallicity distribution on this object's metallicity axis.
+
+        This is computed from the SFZH (see sfzh) when it is first needed
+        and kept until the bins change.
+
+        Returns:
+            np.ndarray:
+                The mass (Msun) formed at each metallicity.
+        """
+        if self._metal_dist is None:
+            self._metal_dist = np.sum(self.sfzh, axis=0)
+        return self._metal_dist
+
+    @metal_dist.setter
+    def metal_dist(self, value):
+        """Set the metallicity distribution on the metallicity axis.
+
+        Args:
+            value (np.ndarray):
+                The mass formed at each metallicity, or None.
+        """
+        self._metal_dist = value
+
+    @property
     def sfzh(self):
         """The SFZH on this object's age and metallicity axes.
 
@@ -2009,7 +2065,7 @@ class Stars(StarsComponent):
         # A failing population level condition excludes a whole population,
         # which we mark by emptying its first axis' range. Unless every
         # population agrees this needs a range per population
-        include = np.atleast_1d(np.asarray(include, dtype=bool))
+        include = np.ravel(np.asarray(include, dtype=bool))
         if include.all():
             return new_mask
         if include.size > 1 and include.any() and new_mask.ndim == 2:
@@ -2207,6 +2263,10 @@ class Stars(StarsComponent):
             **kwargs (dict):
                 Any other arguments for the Stars, e.g. per population
                 parameters such as tau_v (one value per population).
+                WARNING: any argument with as many values as there are
+                populations is taken to hold one value per population. A
+                single property made of several values (a list, tuple or
+                array) should be passed as individual arguments instead.
 
         Returns:
             Stars:
@@ -2215,10 +2275,10 @@ class Stars(StarsComponent):
         Raises:
             InconsistentArguments:
                 If a mass is given, the masses don't match the edges, the
-                edges aren't monotonic, the names don't match the
-                populations, an extra axis name is log10 prefixed or
-                repeats an axis, or there are too few edges to default an
-                axis.
+                edges aren't monotonic, the masses are negative or
+                infinite, the names don't match the populations (or aren't
+                unique), an extra axis name is log10 prefixed or repeats an
+                axis, or there are too few edges to default an axis.
         """
         # The mass is set by the bins, so it can't also be given
         for name in ("initial_mass", "surviving_mass"):
@@ -2253,6 +2313,15 @@ class Stars(StarsComponent):
         )
         if masses.ndim == len(edges):
             masses = masses[None]
+
+        # The masses must have a value for every bin (checked before the
+        # flip, which needs an age axis)
+        nbins = tuple(axis_edges.size - 1 for axis_edges in edges.values())
+        if masses.shape[1:] != nbins:
+            raise exceptions.InconsistentArguments(
+                f"masses has shape {masses.shape} but the edges define "
+                f"{nbins} bins."
+            )
         if age_edges.size > 1 and age_edges[0] > age_edges[-1]:
             age_edges = age_edges[::-1]
             edges["ages"] = age_edges
@@ -2264,14 +2333,23 @@ class Stars(StarsComponent):
         if mass_units is not None:
             masses *= get_attr_unit_conversion(mass_units, "Msun")
 
-        # The masses must have a value for every bin and the edges must be
-        # in order
-        nbins = tuple(axis_edges.size - 1 for axis_edges in edges.values())
-        if masses.shape[1:] != nbins:
-            raise exceptions.InconsistentArguments(
-                f"masses has shape {masses.shape} but the edges define "
-                f"{nbins} bins."
+        # A NaN mass (e.g. an empty bin in a SAM file) holds no mass
+        nans = np.isnan(masses)
+        if nans.any():
+            warn(
+                f"from_binned masses contain {nans.sum()} NaN values, "
+                "these have been set to zero."
             )
+            masses[nans] = 0.0
+
+        # Infinite masses would poison everything downstream and negative
+        # masses are unphysical
+        if np.any(np.isinf(masses)) or np.any(masses < 0):
+            raise exceptions.InconsistentArguments(
+                "from_binned masses contain Inf or negative values."
+            )
+
+        # The edges must be in order
         if any(np.any(np.diff(e) < 0) for e in edges.values()):
             raise exceptions.InconsistentArguments(
                 "The bin edges must be monotonic."
@@ -2309,7 +2387,7 @@ class Stars(StarsComponent):
         )
         stars._set_bins(
             {
-                axis: np.ascontiguousarray(axis_edges)
+                axis: np.array(axis_edges, dtype=np.float64, order="C")
                 for axis, axis_edges in edges.items()
             },
             np.ascontiguousarray(masses),
@@ -2322,6 +2400,10 @@ class Stars(StarsComponent):
             if len(names) != stars.npop:
                 raise exceptions.InconsistentArguments(
                     f"Got {len(names)} names for {stars.npop} populations."
+                )
+            if len(set(names)) != len(names):
+                raise exceptions.InconsistentArguments(
+                    f"Population names must be unique (got {list(names)})."
                 )
             stars.population_names = list(names)
         return stars
@@ -2591,6 +2673,13 @@ class Stars(StarsComponent):
         # so scaling one never touches the other)
         for label, sed in self.population_spectra.items():
             population.spectra[label] = Sed(sed.lam, sed.lnu[index].copy())
+
+            # Keep its row of any observed spectra too
+            if sed.fnu is not None:
+                population.spectra[label].redshift = sed.redshift
+                population.spectra[label].obslam = sed.obslam
+                population.spectra[label].obsnu = sed.obsnu
+                population.spectra[label].fnu = sed.fnu[index].copy()
         for label, lines in self.population_lines.items():
             population.lines[label] = LineCollection(
                 line_ids=lines.line_ids,
@@ -2598,6 +2687,14 @@ class Stars(StarsComponent):
                 lum=lines.luminosity[index].copy(),
                 cont=lines.continuum[index].copy(),
             )
+
+            # Keep its row of any observed lines too
+            if lines.flux is not None:
+                population.lines[label].obslam = lines.obslam
+                population.lines[label].flux = lines.flux[index].copy()
+                population.lines[label].continuum_flux = lines.continuum_flux[
+                    index
+                ].copy()
 
         return population
 
@@ -2615,6 +2712,12 @@ class Stars(StarsComponent):
         """Add two Stars instances together.
 
         The result holds the populations of both (see from_populations).
+
+        NOTE: Every addition keeps the populations separate and rebins all
+        of them onto the union of their edges, so adding many Stars one at
+        a time (e.g. total = total + stars in a loop) redoes that work for
+        every population already added. To combine many Stars pass them all
+        to Stars.from_populations, which rebins them once.
 
         This will only work for Stars objects with the same axes.
 
@@ -2694,6 +2797,12 @@ class Stars(StarsComponent):
             if self.particle_spectra[key]._fnu is not None:
                 self.particle_spectra[key]._fnu *= conversion
 
+            # Any photometry of the unscaled spectra is now stale
+            self.particle_spectra[key].photo_lnu = None
+            self.particle_spectra[key].photo_fnu = None
+        self.particle_photo_lnu = {}
+        self.particle_photo_fnu = {}
+
         # Apply correction to the SFZH
         self._bin_masses *= np.asarray(conversion)
         self._set_bins(self._bin_edges, self._bin_masses)
@@ -2758,6 +2867,12 @@ class Stars(StarsComponent):
             self.particle_spectra[key]._lnu *= conversion
             if self.particle_spectra[key]._fnu is not None:
                 self.particle_spectra[key]._fnu *= conversion
+
+            # Any photometry of the unscaled spectra is now stale
+            self.particle_spectra[key].photo_lnu = None
+            self.particle_spectra[key].photo_fnu = None
+        self.particle_photo_lnu = {}
+        self.particle_photo_fnu = {}
 
         # Apply correction to the SFZH
         self._bin_masses *= np.asarray(conversion)

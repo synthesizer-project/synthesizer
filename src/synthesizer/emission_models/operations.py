@@ -41,6 +41,11 @@ def check_population_params(this_model, emitter, operator):
     parametric emitter's populations, since their emission is summed when
     it is extracted.
 
+    NOTE: A parameter with as many values as there are populations is taken
+    to hold one value per population (as it is everywhere else), so a single
+    property made of that many values must be split into individual
+    parameters.
+
     Args:
         this_model (EmissionModel):
             The model applying the operator.
