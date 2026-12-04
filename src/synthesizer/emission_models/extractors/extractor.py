@@ -1679,7 +1679,9 @@ class ParametricExtractorBase(Extractor):
 
         # Check if the mass is outside the grid axes if necessary
         if do_grid_check:
-            self.check_emitter_attrs(emitter, model)
+            self.check_emitter_attrs(
+                emitter, extracted, weight, bin_axes, unit_scales
+            )
 
         return tuple(extracted), weight, tuple(bin_axes), tuple(unit_scales)
 
@@ -1878,21 +1880,55 @@ class ParametricExtractorBase(Extractor):
         return weight[include], ranges, include
 
     @timed("ParametricExtractorBase.check_emitter_attrs")
-    def check_emitter_attrs(self, emitter, model):
-        """Warn if any of the emitter's mass lies outside the grid axes.
+    def check_emitter_attrs(
+        self,
+        emitter,
+        extracted_attrs,
+        weight,
+        bin_axes,
+        unit_scales,
+    ):
+        """Compute the fraction of the emitter's mass outside the grid axes.
 
         This is by default not run but can be invoked via the do_grid_check
         argument in the generate_lnu and generate_line methods.
 
         Args:
             emitter (Stars):
-                The emitter being extracted.
-            model (EmissionModel):
-                The emission model, for any values it fixes.
+                The emitter from which the attributes were extracted.
+            extracted_attrs (tuple):
+                The extracted bin edges along each grid axis.
+            weight (np.ndarray):
+                The extracted weight variable (the bin masses).
+            bin_axes (tuple):
+                The bin axis matching each grid axis.
+            unit_scales (tuple):
+                The factor converting each grid axis' edges into its units.
         """
-        # Get the fraction of the mass outside the grid axes (counting only
-        # the part of a bin that reaches outside)
-        frac_outside = emitter.get_fraction_outside_grid(self._grid, model)
+        # Loop over the extracted edges and flag the bins reaching outside
+        # the grid axes, we'll do this by updating a mask over the bins
+        outside = np.zeros(weight.shape[1:], dtype=bool)
+        for edges, axis, iaxis, scale, log in zip(
+            extracted_attrs,
+            self._grid_axes,
+            bin_axes,
+            unit_scales,
+            self._log_emitter_attr,
+        ):
+            # Get the grid axis' range in the edges' (linear) units
+            lo, hi = axis.min(), axis.max()
+            if log:
+                lo, hi = 10**lo, 10**hi
+            lo, hi = lo / scale, hi / scale
+
+            # Flag the bins along this axis reaching outside the range
+            shape = [1] * outside.ndim
+            shape[iaxis] = edges.size - 1
+            outside |= ((edges[:-1] < lo) | (edges[1:] > hi)).reshape(shape)
+
+        # Compute the fraction of the mass outside the grid axes
+        total = np.sum(weight)
+        frac_outside = np.sum(weight[:, outside]) / total if total > 0 else 0
 
         # Warn the user if the fraction is greater than 0.0
         if frac_outside > 0.0:

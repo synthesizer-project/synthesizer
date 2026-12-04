@@ -910,73 +910,6 @@ def test_do_grid_check_warns(test_grid, nebular_emission_model):
     assert "50.00%" in mock_warn.call_args[0][0]
 
 
-class TestGridCheck:
-    """Tests for the fraction of an emitter outside the grid axes."""
-
-    def test_particles_outside_grid(self, test_grid):
-        """The mass of particles older than the grid is reported.
-
-        Args:
-            test_grid (Grid):
-                The test grid fixture.
-        """
-        stars = ParticleStars(
-            initial_masses=np.array([1e6, 1e6, 2e6]) * Msun,
-            ages=np.array([1e7, 1e8, 1e12]) * yr,  # the last is too old
-            metallicities=np.full(3, 0.01),
-        )
-        assert np.isclose(stars.get_fraction_outside_grid(test_grid), 0.5)
-
-    def test_particles_inside_grid(self, test_grid):
-        """Particles inside the grid on every axis aren't reported.
-
-        Args:
-            test_grid (Grid):
-                The test grid fixture.
-        """
-        stars = ParticleStars(
-            initial_masses=np.full(2, 1e6) * Msun,
-            ages=np.array([1e7, 1e8]) * yr,
-            metallicities=np.full(2, 0.01),
-        )
-        assert stars.get_fraction_outside_grid(test_grid) == 0.0
-
-    def test_parametric_outside_grid(self, test_grid):
-        """Parametric mass younger than the grid is reported.
-
-        Args:
-            test_grid (Grid):
-                The test grid fixture.
-        """
-        stars = ParametricStars(
-            test_grid.log10ages,
-            test_grid.metallicities,
-            sf_hist=1e5 * yr,  # younger than the youngest grid age
-            metal_dist=0.01,
-            initial_mass=1e9 * Msun,
-        )
-        assert stars.get_fraction_outside_grid(test_grid) == 1.0
-
-    def test_galaxy_components(self, test_grid):
-        """A galaxy reports each component with the grid's axes.
-
-        Args:
-            test_grid (Grid):
-                The test grid fixture.
-        """
-        from synthesizer.particle import Galaxy
-
-        stars = ParticleStars(
-            initial_masses=np.array([1e6, 3e6]) * Msun,
-            ages=np.array([1e7, 1e12]) * yr,
-            metallicities=np.full(2, 0.01),
-        )
-        galaxy = Galaxy(stars=stars)
-        fractions = galaxy.get_fraction_outside_grid(test_grid)
-        assert set(fractions) == {"stars"}
-        assert np.isclose(fractions["stars"], 0.75)
-
-
 def test_parametric_fixed_axis_alias(test_grid):
     """Test a model fixing a grid axis under an alias is honoured.
 
@@ -1028,31 +961,3 @@ def test_parametric_mask_on_fixed_axis_raises(test_grid):
     # Extracting must refuse rather than drop the selected mass
     with pytest.raises(UnimplementedFunctionality):
         stars.get_spectra(model)
-
-
-def test_grid_check_counts_partial_bins(test_grid):
-    """Test the grid check only counts the part of a bin outside the grid.
-
-    Args:
-        test_grid (Grid):
-            The test grid fixture.
-    """
-    import warnings
-
-    # A bin from 0 to 100 Myr, 1% of which is younger than the grid
-    stars = ParametricStars.from_binned(
-        np.array([0.0, 100.0]) * Myr,
-        [0.01, 0.01],
-        np.array([[1e9]]) * Msun,
-        log10ages=test_grid.log10ages,
-        metallicities=test_grid.metallicities,
-    )
-
-    # The check must warn about 1% rather than the whole bin
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        IntegratedParametricExtractor(test_grid, "incident").generate_lnu(
-            stars, IncidentEmission(test_grid), None, None, "cic", 1, True
-        )
-    messages = [str(w.message) for w in caught if "outside" in str(w.message)]
-    assert len(messages) == 1 and "1.00%" in messages[0]

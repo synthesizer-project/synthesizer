@@ -8,8 +8,6 @@ Tests cover:
 - calculate_surviving_mass_at_age
 """
 
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 from astropy.cosmology import Planck18
@@ -836,114 +834,6 @@ class TestBinStorage:
         # The SFZH view and the spectra must both reflect the new masses
         np.testing.assert_allclose(stars.sfzh.sum(), 2e9)
         np.testing.assert_allclose(stars.get_spectra(model).lnu, 2 * lnu)
-
-
-class TestFractionOutsideGrid:
-    """Tests for the fraction of the mass outside a grid's axes."""
-
-    @staticmethod
-    def _stars(test_grid):
-        """Return a Stars on the grid's axes.
-
-        Args:
-            test_grid (Grid):
-                The grid whose axes the Stars is defined on.
-
-        Returns:
-            Stars:
-                A single age and metallicity population.
-        """
-        return Stars(
-            test_grid.log10ages,
-            test_grid.metallicities,
-            sf_hist=1e7 * yr,
-            metal_dist=0.01,
-            initial_mass=1 * Msun,
-        )
-
-    def test_inside(self, test_grid):
-        """A bin inside the grid has no mass outside.
-
-        Args:
-            test_grid (Grid):
-                The test grid fixture.
-        """
-        stars = self._stars(test_grid)
-        age = 10 ** test_grid.log10ages[3]
-        _set_age_bin(stars, age, 2 * age, 1.0)
-        assert stars.get_fraction_outside_grid(test_grid) == 0.0
-
-    def test_straddling_bin(self, test_grid):
-        """A bin straddling the youngest grid age is partly outside.
-
-        Args:
-            test_grid (Grid):
-                The test grid fixture.
-        """
-        stars = self._stars(test_grid)
-        _set_age_bin(stars, 0.0, 2 * 10 ** test_grid.log10ages[0], 1.0)
-        assert np.isclose(stars.get_fraction_outside_grid(test_grid), 0.5)
-
-    def test_point_outside_metallicities(self, test_grid):
-        """A metallicity below the grid puts all of a bin outside.
-
-        Args:
-            test_grid (Grid):
-                The test grid fixture.
-        """
-        age = 10 ** test_grid.log10ages[3]
-        stars = Stars.from_binned(
-            [age, 2 * age],
-            [0.0, 0.0],
-            np.ones((1, 1)),
-            log10ages=test_grid.log10ages,
-            metallicities=test_grid.metallicities,
-        )
-        assert stars.get_fraction_outside_grid(test_grid) == 1.0
-
-    def test_unbinned_value_is_converted_to_grid_units(self, test_grid):
-        """A value on an axis without bins is converted to grid units.
-
-        Args:
-            test_grid (Grid):
-                The test grid fixture.
-        """
-        stars = self._stars(test_grid)
-        stars.hydrogen_density = 1e8 / m**3
-
-        # Only the axis units are needed from the grid here
-        grid = SimpleNamespace(_axes_units={"hydrogen_density": cm**-3})
-        np.testing.assert_allclose(
-            stars._get_unbinned_axis_value(grid, "hydrogen_density"), 100.0
-        )
-
-    def test_model_value_overrides_bins(self, test_grid):
-        """A metallicity fixed on the model replaces the bins.
-
-        Args:
-            test_grid (Grid):
-                The test grid fixture.
-        """
-        stars = self._stars(test_grid)
-        inside = IncidentEmission(test_grid, metallicities=0.01)
-        outside = IncidentEmission(test_grid, metallicities=10.0)
-        assert stars.get_fraction_outside_grid(test_grid, inside) == 0.0
-        assert stars.get_fraction_outside_grid(test_grid, outside) == 1.0
-
-    def test_particles_with_model_fixed_axes(self, test_grid):
-        """Particles with every axis fixed on the model are handled.
-
-        Args:
-            test_grid (Grid):
-                The test grid fixture.
-        """
-        particles = ParticleStars(
-            initial_masses=np.ones(2) * Msun,
-            ages=np.full(2, 1e7) * yr,
-            metallicities=np.full(2, 0.01),
-        )
-        model = IncidentEmission(test_grid, ages=1e7 * yr, metallicities=0.01)
-        assert particles.get_fraction_outside_grid(test_grid, model) == 0.0
 
 
 # The bound parametric masks use for an open end of a range
@@ -3831,7 +3721,6 @@ class TestAgeDependence:
         assert stars.get_bin_edges("metallicities", values_only=True)[-1] == (
             0.5
         )
-        assert stars.get_fraction_outside_grid(test_grid) == 1.0
 
 
 class TestGridAxesEdgeCases:
@@ -3920,41 +3809,6 @@ class TestGridAxesEdgeCases:
         np.testing.assert_allclose(
             changed, fresh.get_spectra(IncidentEmission(u_grid)).lnu
         )
-
-    def test_particle_fraction_with_model_log10_value(self, u_grid):
-        """A log10 value fixed on the model is used for the fraction.
-
-        Args:
-            u_grid (Grid):
-                The grid with an ionisation parameter axis.
-        """
-        # Half the particles have a U beyond the grid
-        particles = ParticleStars(
-            initial_masses=np.ones(2) * Msun,
-            ages=np.full(2, 1e7) * yr,
-            metallicities=np.full(2, 0.01),
-            ionisation_parameter=np.array([1e-3, 1.0]),
-        )
-        assert particles.get_fraction_outside_grid(u_grid) == 0.5
-
-        # Fixing U on the model (by either name) puts them all inside
-        for model in (
-            IncidentEmission(u_grid, ionisation_parameter=1e-3),
-            IncidentEmission(u_grid, log10ionisation_parameter=-3.0),
-        ):
-            assert particles.get_fraction_outside_grid(u_grid, model) == 0.0
-
-    def test_galaxy_without_fitting_component_raises(self, u_grid):
-        """A galaxy with no component fitting the grid says why.
-
-        Args:
-            u_grid (Grid):
-                The grid with an ionisation parameter axis.
-        """
-        # Stars with no ionisation parameter can't be placed on the grid
-        galaxy = Galaxy(stars=self._stars(u_grid))
-        with pytest.raises(exceptions.MissingAttribute):
-            galaxy.get_fraction_outside_grid(u_grid)
 
     def test_age_dependent_distribution_outside_edges_raises(self, test_grid):
         """An age dependent distribution leaving its axis must raise.
