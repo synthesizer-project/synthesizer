@@ -845,6 +845,12 @@ class Stars(StarsComponent):
             if self.spectra[key]._fnu is not None:
                 self.spectra[key]._fnu *= conversion
 
+            # Any photometry of the unscaled spectra is now stale
+            self.spectra[key].photo_lnu = None
+            self.spectra[key].photo_fnu = None
+        self.photo_lnu = {}
+        self.photo_fnu = {}
+
         # Apply correction to the SFZH
         self.sfzh *= conversion
 
@@ -906,6 +912,12 @@ class Stars(StarsComponent):
             self.spectra[key]._lnu *= conversion
             if self.spectra[key]._fnu is not None:
                 self.spectra[key]._fnu *= conversion
+
+            # Any photometry of the unscaled spectra is now stale
+            self.spectra[key].photo_lnu = None
+            self.spectra[key].photo_fnu = None
+        self.photo_lnu = {}
+        self.photo_fnu = {}
 
         # Apply correction to the SFZH
         self.sfzh *= conversion
