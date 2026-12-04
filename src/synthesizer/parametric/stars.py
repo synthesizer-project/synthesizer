@@ -1525,6 +1525,10 @@ class Stars(StarsComponent):
             **kwargs (dict):
                 Any other arguments for the Stars, e.g. per population
                 parameters such as tau_v (one value per population).
+                WARNING: any argument with as many values as there are
+                populations is taken to hold one value per population. A
+                single property made of several values (a list, tuple or
+                array) should be passed as individual arguments instead.
 
         Returns:
             Stars:
