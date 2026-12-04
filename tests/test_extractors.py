@@ -668,3 +668,17 @@ class TestGridCheck:
         fractions = galaxy.get_fraction_outside_grid(test_grid)
         assert set(fractions) == {"stars"}
         assert np.isclose(fractions["stars"], 0.75)
+
+    def test_grid_wraps_the_emitter(self, test_grid):
+        """The grid's method gives the emitter's own answer.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = ParticleStars(
+            initial_masses=np.array([1e6, 3e6]) * Msun,
+            ages=np.array([1e7, 1e12]) * yr,
+            metallicities=np.full(2, 0.01),
+        )
+        assert np.isclose(test_grid.get_fraction_outside_grid(stars), 0.75)
