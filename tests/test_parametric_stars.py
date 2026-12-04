@@ -2305,6 +2305,28 @@ class TestFromBinned:
         # So the extraction accepts them
         stars.get_spectra(IncidentEmission(test_grid))
 
+    def test_nothing_is_mapped_until_needed(self, test_grid):
+        """The SFZH, SFH and metallicity distribution are lazy.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Bin some masses, which shouldn't map them onto the axes
+        stars = Stars.from_binned(
+            self.EDGES,
+            self.METALS,
+            np.ones((4, 3)),
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
+        )
+        assert stars._sfzh_view is None
+
+        # They are mapped once the SFH or metallicities are asked for
+        np.testing.assert_allclose(stars.sf_hist, stars.sfzh.sum(axis=1))
+        np.testing.assert_allclose(stars.metal_dist, stars.sfzh.sum(axis=0))
+        np.testing.assert_allclose(stars.sf_hist.sum(), 12.0)
+
     def test_default_axes(self):
         """The axes default to the distinct positive bin edges."""
         # Lookback edges ending at zero with zero width metallicity bins

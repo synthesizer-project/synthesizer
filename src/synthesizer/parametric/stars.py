@@ -494,8 +494,8 @@ class Stars(StarsComponent):
             # masses
             self.initial_mass = np.sum(masses) * Msun
 
-        # Store the population's bins (which also sets sf_hist and
-        # metal_dist from them)
+        # Store the population's bins (sf_hist and metal_dist are then
+        # derived from them when they are needed)
         self._set_bins(edges, masses)
 
         # Attach the morphology model
@@ -633,8 +633,8 @@ class Stars(StarsComponent):
             return np.array([age, age]), np.array([1.0])
 
         # An array is defined at the points of the axis
-        if self.sf_hist is not None:
-            return self._points_to_bins(ages, self.sf_hist)
+        if self._sf_hist is not None:
+            return self._points_to_bins(ages, self._sf_hist)
 
         # Without any of the above we have no SFH
         raise exceptions.InconsistentArguments(
@@ -677,8 +677,8 @@ class Stars(StarsComponent):
             return np.array([metal, metal]), np.array([1.0])
 
         # An array is defined at the points of the axis
-        if self.metal_dist is not None:
-            return self._points_to_bins(metals, self.metal_dist)
+        if self._metal_dist is not None:
+            return self._points_to_bins(metals, self._metal_dist)
 
         # Without any of the above we have no metallicity distribution
         raise exceptions.InconsistentArguments(
@@ -798,13 +798,12 @@ class Stars(StarsComponent):
         self._bin_edges = edges
         self._bin_masses = masses
 
-        # Anything derived from the bins is now stale
+        # Anything derived from the bins is now stale (the SFZH, SFH and
+        # metallicity distribution on the axes are recomputed when needed)
         self._sfzh_view = None
+        self._sf_hist = None
+        self._metal_dist = None
         self._grid_weights = {"cic": {}, "ngp": {}}
-
-        # Keep the SFH and metallicity distribution on the axes current
-        self.sf_hist = np.sum(self.sfzh, axis=1)
-        self.metal_dist = np.sum(self.sfzh, axis=0)
 
     def _sfzh_to_bins(self, sfzh):
         """Convert an SFZH defined at the points of the axes into bins.
@@ -1162,6 +1161,56 @@ class Stars(StarsComponent):
         if values_only or axis != "ages":
             return edges
         return unyt_array(edges, yr, bypass_validation=True)
+
+    @property
+    def sf_hist(self):
+        """The star formation history on this object's age axis.
+
+        This is computed from the SFZH (see sfzh) when it is first needed
+        and kept until the bins change.
+
+        Returns:
+            np.ndarray:
+                The mass (Msun) formed at each age.
+        """
+        if self._sf_hist is None:
+            self._sf_hist = np.sum(self.sfzh, axis=1)
+        return self._sf_hist
+
+    @sf_hist.setter
+    def sf_hist(self, value):
+        """Set the star formation history on this object's age axis.
+
+        Args:
+            value (np.ndarray):
+                The mass formed at each age, or None.
+        """
+        self._sf_hist = value
+
+    @property
+    def metal_dist(self):
+        """The metallicity distribution on this object's metallicity axis.
+
+        This is computed from the SFZH (see sfzh) when it is first needed
+        and kept until the bins change.
+
+        Returns:
+            np.ndarray:
+                The mass (Msun) formed at each metallicity.
+        """
+        if self._metal_dist is None:
+            self._metal_dist = np.sum(self.sfzh, axis=0)
+        return self._metal_dist
+
+    @metal_dist.setter
+    def metal_dist(self, value):
+        """Set the metallicity distribution on the metallicity axis.
+
+        Args:
+            value (np.ndarray):
+                The mass formed at each metallicity, or None.
+        """
+        self._metal_dist = value
 
     @property
     def sfzh(self):
