@@ -1083,11 +1083,11 @@ class TestMask:
         # Both must agree
         np.testing.assert_allclose(masked, expected, rtol=1e-10)
 
-    def test_masked_weights_are_not_stored(self, test_grid, stars):
-        """Masked extractions don't store their weights for later reuse.
+    def test_masked_weights_are_stored_per_mask(self, test_grid, stars):
+        """Masked extractions only reuse the weights of an identical mask.
 
-        Masked weights only apply to their own mask, so storing them could
-        give a later extraction the wrong weights.
+        Masked weights only apply to their own mask, so reusing them for
+        any other extraction would give it the wrong weights.
 
         Args:
             test_grid (Grid):
@@ -1105,8 +1105,8 @@ class TestMask:
         for model in (young, also_young, old):
             stars.get_spectra(model)
 
-        # Nothing is stored in any of the weight caches
-        assert stars._grid_weights == {"cic": {}, "ngp": {}}
+        # The identical masks share their stored weights
+        assert len(stars._grid_weights["bic"]) == 2
 
         # The identical masks agree, and the complementary masks sum to the
         # unmasked emission

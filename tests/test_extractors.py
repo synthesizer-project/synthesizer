@@ -722,10 +722,12 @@ def test_integrated_parametric_fixed_axis_not_reused(test_grid):
     # Extract with a model that doesn't fix anything, storing the weights
     stars = make_stars()
     stars.get_spectra(IncidentEmission(test_grid))
-    assert test_grid.grid_name in stars._grid_weights["bic"]
+    assert len(stars._grid_weights["bic"]) == 1
 
-    # Extract the same stars with a model fixing the age
+    # Extract the same stars with a model fixing the age, which stores its
+    # own weights
     fixed = stars.get_spectra(IncidentEmission(test_grid, log10ages=7.0))
+    assert len(stars._grid_weights["bic"]) == 2
 
     # This must match fresh stars without any stored weights
     expected = make_stars().get_spectra(
@@ -771,6 +773,58 @@ def test_integrated_parametric_unbinned_axis(test_grid):
     assert unit_scales[2] == 1.0
     assert weight.shape == stars.bin_masses.shape + (1,)
     assert np.shares_memory(weight, stars.bin_masses)
+
+
+def test_parametric_weights_key_follows_unbinned_attribute(test_grid):
+    """Test changing an attribute a grid axis takes changes the weights key.
+
+    Stored weights must not be reused once the value they were computed at
+    has changed.
+
+    Args:
+        test_grid (Grid):
+            The test grid fixture.
+    """
+    # Pretend the grid has an extra ionisation parameter axis
+    extractor = IntegratedParametricExtractor(test_grid, "incident")
+    extractor._emitter_attributes = (
+        "log10ages",
+        "metallicities",
+        "ionisation_parameter",
+    )
+    extractor._log_emitter_attr = (True, False, False)
+    extractor._axes_units = ("yr", "dimensionless", "dimensionless")
+    extractor._grid_naxes = 3
+    stars = ParametricStars(
+        test_grid.log10ages,
+        test_grid.metallicities,
+        sf_hist=1e7 * yr,
+        metal_dist=0.01,
+    )
+    model = IncidentEmission(test_grid)
+
+    def get_key(ionisation_parameter):
+        """Get the weights key with the Stars at an ionisation parameter.
+
+        Args:
+            ionisation_parameter (float):
+                The ionisation parameter to give the Stars.
+
+        Returns:
+            tuple:
+                The key the grid weights would be stored under.
+        """
+        stars.ionisation_parameter = ionisation_parameter
+        extracted, _, bin_axes, unit_scales = extractor.get_emitter_attrs(
+            stars, model, False
+        )
+        return extractor._get_weights_key(
+            extracted, bin_axes, unit_scales, None
+        )
+
+    # The same value shares a key, a new value doesn't
+    assert get_key(0.01) == get_key(0.01)
+    assert get_key(0.01) != get_key(0.02)
 
 
 def test_integrated_parametric_grid_check(test_grid, nebular_emission_model):
