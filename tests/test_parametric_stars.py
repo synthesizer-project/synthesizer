@@ -2841,6 +2841,28 @@ class TestPopulationEdgeCases:
         np.testing.assert_allclose(per_pop[0], alone.lnu)
         assert not np.any(per_pop[1])
 
+    def test_single_population_lines_own_their_buffers(self, test_grid):
+        """A single population's lines don't share the integrated buffers.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Get the per population lines of a single population (every line,
+        # since picking out a subset would copy them anyway)
+        stars = self._stars(test_grid)
+        stars.get_lines(
+            test_grid.available_lines,
+            IncidentEmission(test_grid, per_population=True),
+        )
+
+        # They match the integrated lines without sharing memory
+        for attr in ("luminosity", "continuum"):
+            pop = getattr(stars.population_lines["incident"], attr)
+            integrated = getattr(stars.lines["incident"], attr)
+            np.testing.assert_allclose(pop[0], integrated)
+            assert not np.shares_memory(pop, integrated)
+
     def test_fixed_axis_with_every_population_excluded(self, test_grid):
         """Excluded populations don't trip the fixed axis mask check.
 

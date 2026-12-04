@@ -2265,7 +2265,8 @@ class PopulationExtractor(IntegratedParametricExtractor):
         if nthreads == -1:
             nthreads = os.cpu_count()
 
-        # A single population's lines are the integrated lines
+        # A single population's lines are the integrated lines (copied so
+        # scaling one never touches the other)
         if emitter.npop == 1:
             integrated_lines = IntegratedParametricExtractor.generate_line(
                 self,
@@ -2282,8 +2283,8 @@ class PopulationExtractor(IntegratedParametricExtractor):
                 LineCollection(
                     line_ids=self._grid.line_ids,
                     lam=self._grid.line_lams,
-                    lum=integrated_lines.luminosity[None, :],
-                    cont=integrated_lines.continuum[None, :],
+                    lum=integrated_lines.luminosity[None, :].copy(),
+                    cont=integrated_lines.continuum[None, :].copy(),
                 ),
                 integrated_lines,
             )
