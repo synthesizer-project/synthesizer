@@ -3,9 +3,10 @@ Draine-Li attenuation validation
 ================================
 
 Compare Draine-Li grain attenuation for a CAMELS-IllustrisTNG galaxy. This
-example generates a reprocessed spectrum for a single galaxy, assigns a set of
-synthetic dust-to-gas ratios across the valid Draine-Li grid range, and then
-applies the corresponding attenuation curves by hand.
+example generates a reprocessed spectrum for a single galaxy, assigns a
+synthetic set of line-of-sight dust mass columns split between small and
+large lognormal silicate and graphite grains, and then applies the
+corresponding attenuation curves by hand.
 """
 
 import sys
@@ -16,9 +17,9 @@ import numpy as np
 from matplotlib import cm
 from matplotlib import colors as mpl_colors
 from matplotlib.lines import Line2D
-from unyt import Msun, angstrom, pc
+from unyt import Msun, angstrom, pc, um
 
-from synthesizer import TEST_DATA_DIR
+from synthesizer import GRID_DIR, TEST_DATA_DIR
 from synthesizer.emission_models import (
     IncidentEmission,
     NebularContinuumEmission,
@@ -35,16 +36,29 @@ plt.rcParams["font.family"] = "DeJavu Serif"
 plt.rcParams["font.serif"] = ["Times New Roman"]
 
 DEFAULT_N_EXAMPLES = 6
-DRAINE_LI_MEAN_MOLECULAR_WEIGHT = 1.4
-FIXED_HYDROGEN_COLUMN = 1.0e3 * Msun / pc**2
-DTG_LOG10_LIMITS = (-4.0, -1.0)
+DUST_COLUMN_LIMITS = (1.0e-3, 1.0)  # Msun / pc^2, tau_V ~ 0.007 - 7
 PLOT_X_LIMITS = (900 * angstrom, 1.0e4 * angstrom)
 PLOT_Y_MIN = 1.0e18
+# Small and large lognormal populations of each material (mass-median
+# radius grain_size and width grain_size_sigma), the same for every line of
+# sight
+DUST_POPULATIONS = {
+    "graphite": {
+        "names": ["small", "large"],
+        "grain_size": [0.01, 0.1] * um,
+        "grain_size_sigma": 0.75,
+    },
+    "silicate": {
+        "names": ["small", "large"],
+        "grain_size": [0.01, 0.1] * um,
+        "grain_size_sigma": 0.75,
+    },
+}
 DUST_COMPONENT_FRACTIONS = {
-    "sigmalos_graphite_a0p01um": 0.18,
-    "sigmalos_graphite_a0p1um": 0.32,
-    "sigmalos_silicate_a0p01um": 0.12,
-    "sigmalos_silicate_a0p1um": 0.38,
+    "sigmalos_graphite_small": 0.18,
+    "sigmalos_graphite_large": 0.32,
+    "sigmalos_silicate_small": 0.12,
+    "sigmalos_silicate_large": 0.38,
 }
 
 
@@ -72,49 +86,26 @@ def build_reprocessed_sed(galaxy, grid):
     return galaxy.stars.get_spectra(reprocessed)
 
 
-def make_column_density_setup(draine_li, n_examples):
-    """Construct the hydrogen columns and dust mixtures for the examples."""
-    # Select a simple monotonic DTG sequence across the part of the grid we
-    # want to visualise.
-    if draine_li._dtg_axis_name == "log10dtg":
-        dtg_limits = (
-            10 ** max(DTG_LOG10_LIMITS[0], draine_li._grid_dtg_min),
-            10 ** min(DTG_LOG10_LIMITS[1], draine_li._grid_dtg_max),
-        )
-    else:
-        dtg_limits = (
-            max(10 ** DTG_LOG10_LIMITS[0], draine_li._grid_dtg_min),
-            min(10 ** DTG_LOG10_LIMITS[1], draine_li._grid_dtg_max),
-        )
-    dust_to_gas_ratios = np.geomspace(
-        dtg_limits[0],
-        dtg_limits[1],
-        n_examples,
-    )
-
-    # Hold the hydrogen column fixed so the example isolates DTG-driven
-    # attenuation changes.
-    hydrogen_columns = (
-        np.full(n_examples, FIXED_HYDROGEN_COLUMN.value)
-        * FIXED_HYDROGEN_COLUMN.units
-    )
-    dust_columns = (
-        DRAINE_LI_MEAN_MOLECULAR_WEIGHT * hydrogen_columns * dust_to_gas_ratios
-    )
-
+def make_column_density_setup(n_examples):
+    """Construct the total dust columns for the examples."""
+    # The optical depth only depends on the dust mass columns, so sample a
+    # simple monotonic sequence of total dust columns.
     return (
-        hydrogen_columns,
-        dust_columns,
-        dust_to_gas_ratios,
-        DUST_COMPONENT_FRACTIONS,
+        np.geomspace(
+            DUST_COLUMN_LIMITS[0],
+            DUST_COLUMN_LIMITS[1],
+            n_examples,
+        )
+        * Msun
+        / pc**2
     )
 
 
-def build_dust_component_columns(dust_columns, component_fractions):
-    """Split the total dust column into the Draine-Li grain components."""
+def build_dust_component_columns(dust_columns, populations):
+    """Split the total dust column into the Draine-Li grain populations."""
     return {
-        component_name: dust_columns * fraction
-        for component_name, fraction in component_fractions.items()
+        population_name: dust_columns * fraction
+        for population_name, fraction in populations.items()
     }
 
 
@@ -144,60 +135,51 @@ def main():
     # Create the test grid for wavelengths
     grid = Grid("test_grid")
 
-    draine_li = DraineLiGrainCurves(
-        lam=grid.lam,
-        grid_name="dust_extcurve_draine_li_lognormal_asmall0p01_alarge0p1_apah0p001",
-        grid_dir=None,
-        grain_dict={
-            "graphite": [0.01, 0.1],
-            "silicate": [0.01, 0.1],
-        },
+    # Load the silicate/graphite mass-opacity grid and fix the populations
+    # on the curve, so only their dust columns are needed per line of sight
+    dust_grid = Grid(
+        "dust_extcurve_draine_li_graphite_silicate_lognormal_grid",
+        GRID_DIR,
+        ignore_lines=True,
     )
+    draine_li = DraineLiGrainCurves(dust_grid, DUST_POPULATIONS, lam=grid.lam)
 
     # Build the intrinsic reprocessed spectrum that we will attenuate by hand.
     reprocessed_sed = build_reprocessed_sed(galaxy, grid)
 
     # Build the synthetic line-of-sight dust setups we want to compare.
-    (
-        hydrogen_columns,
-        dust_columns,
-        dust_to_gas_ratios,
-        component_fractions,
-    ) = make_column_density_setup(draine_li, n_examples)
+    dust_columns = make_column_density_setup(n_examples)
     dust_component_columns = build_dust_component_columns(
         dust_columns,
-        component_fractions,
+        DUST_COMPONENT_FRACTIONS,
     )
 
-    # Prepare the figure and the colour map used for the DTG sequence.
+    # Prepare the figure and the colour map used for the dust columns.
     fig, spec_ax = plt.subplots(1, 1, figsize=(9, 6))
     cmap = cmr.get_sub_cmap("cmr.ember", 0.2, 0.9)
     norm = mpl_colors.LogNorm(
-        vmin=dust_to_gas_ratios.min(),
-        vmax=dust_to_gas_ratios.max(),
+        vmin=dust_columns.value.min(),
+        vmax=dust_columns.value.max(),
     )
     scalar_mappable = cm.ScalarMappable(norm=norm, cmap=cmap)
 
     # Apply the Draine-Li attenuation to the shared reprocessed spectrum for
     # each sampled line-of-sight column-density setup.
     attenuated_spectra = []
-    for index, (hydrogen_column, dtg) in enumerate(
-        zip(hydrogen_columns, dust_to_gas_ratios)
-    ):
+    for index, dust_column in enumerate(dust_columns):
         dust_component_kwargs = {
             component_name: dust_component_columns[component_name][index]
             for component_name in dust_component_columns
         }
         attenuated_sed = reprocessed_sed.apply_attenuation(
             dust_curve=draine_li,
-            sigmalos_H=hydrogen_column,
             **dust_component_kwargs,
         )
         attenuated_spectra.append(attenuated_sed)
 
-        color = cmap(norm(dtg))
+        color = cmap(norm(dust_column.value))
 
-        # Plot the Draine-Li attenuated spectrum for this DTG setup.
+        # Plot the Draine-Li attenuated spectrum for this dust column.
         spec_ax.loglog(
             attenuated_sed.lam,
             attenuated_sed.lnu,
@@ -237,7 +219,7 @@ def main():
         ax=spec_ax,
         pad=0.02,
     )
-    colorbar.set_label("Dust-to-gas ratio")
+    colorbar.set_label(r"$\Sigma_\mathrm{dust}\,/\,\mathrm{M_\odot\ pc^{-2}}$")
 
     spec_ax.legend(
         handles=[
