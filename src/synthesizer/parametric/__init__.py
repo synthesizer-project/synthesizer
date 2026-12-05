@@ -1,3 +1,4 @@
+import synthesizer.parametric.dist as Dist
 import synthesizer.parametric.metal_dist as ZDist
 import synthesizer.parametric.sf_hist as SFH
 import synthesizer.parametric.cosmic_sf_hist as CSFH

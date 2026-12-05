@@ -605,41 +605,6 @@ def test_integrated_parametric_off_grid_axes(
     np.testing.assert_allclose(param.lnu.ndview, part.lnu.ndview, rtol=1e-10)
 
 
-def test_integrated_parametric_mismatched_axes(
-    test_grid, nebular_emission_model
-):
-    """Test an emitter bin axis the grid doesn't have raises a clear error.
-
-    Args:
-        test_grid (Grid):
-            The test grid fixture.
-        nebular_emission_model (EmissionModel):
-            The nebular emission model fixture.
-    """
-    # Pretend the grid's metallicity axis is an ionisation parameter axis,
-    # so the grid has no axis for the Stars' metallicity bins
-    extractor = IntegratedParametricExtractor(test_grid, "incident")
-    extractor._emitter_attributes = ("log10ages", "log10Us")
-    extractor._log_emitter_attr = (True, True)
-    stars = ParametricStars(
-        test_grid.log10ages,
-        test_grid.metallicities,
-        sfzh=np.ones((len(test_grid.log10ages), len(test_grid.metallicities))),
-    )
-
-    # Extracting must raise rather than fail on a missing bin axis
-    with pytest.raises(InconsistentArguments, match="don't include"):
-        extractor.generate_lnu(
-            stars,
-            nebular_emission_model,
-            None,
-            None,
-            "cic",
-            1,
-            False,
-        )
-
-
 def test_integrated_parametric_fixed_axis(test_grid):
     """Test a bin axis fixed by the model puts all the mass at that value.
 
@@ -766,7 +731,7 @@ def test_integrated_parametric_unbinned_axis(test_grid):
         stars, model, False
     )
 
-    # The extra axis must be a single collapsed bin on a trailing axis of
+    # The further axis must be a single collapsed bin on a trailing axis of
     # an uncopied view of the masses
     np.testing.assert_array_equal(extracted[2], [0.01, 0.01])
     assert bin_axes == (0, 1, 2)
@@ -815,11 +780,11 @@ def test_parametric_weights_key_follows_unbinned_attribute(test_grid):
                 The key the grid weights would be stored under.
         """
         stars.ionisation_parameter = ionisation_parameter
-        extracted, _, bin_axes, unit_scales = extractor.get_emitter_attrs(
+        extracted, weight, bin_axes, unit_scales = extractor.get_emitter_attrs(
             stars, model, False
         )
         return extractor._get_weights_key(
-            extracted, bin_axes, unit_scales, None
+            extracted, weight, bin_axes, unit_scales, None
         )
 
     # The same value shares a key, a new value doesn't

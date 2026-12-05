@@ -12,7 +12,20 @@ import numpy as np
 import pytest
 from astropy.cosmology import Planck18
 from scipy.integrate import quad
-from unyt import Gyr, K, Msun, Myr, angstrom, dimensionless, kg, kpc, yr
+from unyt import (
+    Gyr,
+    K,
+    Msun,
+    Myr,
+    angstrom,
+    cm,
+    dimensionless,
+    kg,
+    kpc,
+    m,
+    unyt_array,
+    yr,
+)
 
 import synthesizer.parametric.stars as stars_module
 from synthesizer import exceptions
@@ -27,6 +40,7 @@ from synthesizer.emission_models.generators.dust.greybody import Greybody
 from synthesizer.instruments import FilterCollection
 from synthesizer.parametric import (
     SFH,
+    Dist,
     Galaxy,
     PointSource,
     ZDist,
@@ -3003,3 +3017,1475 @@ class TestPopulationEdgeCases:
                 log10ages=test_grid.log10ages,
                 metallicities=test_grid.metallicities,
             )
+
+
+def _write_axis_grid(tmp_path, test_grid, axis, values, units):
+    """Write a grid with a third axis and return it.
+
+    The incident spectra of the test grid are scaled by a different factor
+    at each value of the third axis, so it changes the emission.
+
+    Args:
+        tmp_path (Path):
+            The temporary directory to write the grid to.
+        test_grid (Grid):
+            The test grid fixture.
+        axis (str):
+            The name of the third axis.
+        values (np.ndarray of float):
+            The three values along the third axis.
+        units (str):
+            The units of the third axis.
+
+    Returns:
+        Grid:
+            The grid with the third axis.
+    """
+    import h5py
+
+    from synthesizer.grid import Grid
+
+    nlam = 100
+    spectra = test_grid.spectra["incident"][..., ::50][..., :nlam]
+    spectra = spectra[:, :, None, :] * np.array([1.0, 3.0, 10.0])[:, None]
+    with h5py.File(tmp_path / f"{axis}_grid.hdf5", "w") as hf:
+        hf.attrs["axes"] = ["ages", "metallicities", axis]
+        hf.attrs["WeightVariable"] = "initial_masses"
+        for name, axis_values, axis_units in (
+            ("ages", test_grid._axes_values["ages"], "yr"),
+            ("metallicities", test_grid.metallicities, "dimensionless"),
+            (axis, values, units),
+        ):
+            hf[f"axes/{name}"] = axis_values
+            hf[f"axes/{name}"].attrs["Units"] = axis_units
+            hf[f"axes/{name}"].attrs["log_on_read"] = True
+        hf["spectra/incident"] = spectra
+        hf["spectra/incident"].attrs["Units"] = "erg/(Hz*s)"
+        hf["spectra/wavelength"] = test_grid.lam.value[::50][:nlam]
+        hf["spectra/wavelength"].attrs["Units"] = "Å"
+        hf["star_fraction"] = test_grid.stellar_fraction
+    return Grid(f"{axis}_grid.hdf5", grid_dir=str(tmp_path), ignore_lines=True)
+
+
+@pytest.fixture
+def u_grid(tmp_path, test_grid):
+    """Write a grid with an ionisation parameter axis and return it.
+
+    Args:
+        tmp_path (Path):
+            The temporary directory to write the grid to.
+        test_grid (Grid):
+            The test grid fixture.
+
+    Returns:
+        Grid:
+            The grid with an ionisation parameter axis.
+    """
+    return _write_axis_grid(
+        tmp_path,
+        test_grid,
+        "ionisation_parameter",
+        np.array([1e-4, 1e-3, 1e-2]),
+        "dimensionless",
+    )
+
+
+@pytest.fixture
+def nh_grid(tmp_path, test_grid):
+    """Write a grid with a hydrogen density axis (in cm**-3) and return it.
+
+    Args:
+        tmp_path (Path):
+            The temporary directory to write the grid to.
+        test_grid (Grid):
+            The test grid fixture.
+
+    Returns:
+        Grid:
+            The grid with a hydrogen density axis.
+    """
+    return _write_axis_grid(
+        tmp_path,
+        test_grid,
+        "hydrogen_density",
+        np.array([1e1, 1e2, 1e3]),
+        "cm**-3",
+    )
+
+
+class TestGridAxes:
+    """Tests for parametric populations on grids with more axes."""
+
+    U = 3e-3
+
+    @staticmethod
+    def _sfzh(grid):
+        """Return a random SFZH on a grid's age and metallicity axes.
+
+        Args:
+            grid (Grid):
+                The grid whose axes the SFZH is on.
+
+        Returns:
+            np.ndarray:
+                The (n_age, n_metallicity) SFZH.
+        """
+        return np.random.default_rng(4).random(
+            (grid.log10ages.size, grid.metallicities.size)
+        )
+
+    @staticmethod
+    def _lnu(stars, grid, **model_kwargs):
+        """Return the incident spectra of an emitter.
+
+        Args:
+            stars (Stars):
+                The emitter.
+            grid (Grid):
+                The grid to extract from.
+            **model_kwargs (dict):
+                Any arguments for the IncidentEmission model.
+
+        Returns:
+            np.ndarray:
+                The incident spectra.
+        """
+        model = IncidentEmission(grid, **model_kwargs)
+        return stars.get_spectra(model).lnu.value
+
+    def _particles(self, grid, sfzh, u):
+        """Return particles at the SFZH's axis points with one U.
+
+        Args:
+            grid (Grid):
+                The grid whose axis points the particles sit at.
+            sfzh (np.ndarray):
+                The mass at each (age, metallicity) point.
+            u (float):
+                The ionisation parameter of every particle.
+
+        Returns:
+            ParticleStars:
+                The particles.
+        """
+        ages, metals = np.meshgrid(
+            grid._axes_values["ages"], grid.metallicities, indexing="ij"
+        )
+        return ParticleStars(
+            initial_masses=sfzh.ravel() * Msun,
+            ages=ages.ravel() * yr,
+            metallicities=metals.ravel(),
+            ionisation_parameter=np.full(sfzh.size, u),
+        )
+
+    def test_value_on_stars_matches_particles(self, u_grid):
+        """A U attribute on the Stars is a delta, exactly as particles.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        sfzh = self._sfzh(u_grid)
+        stars = Stars(
+            u_grid.log10ages,
+            u_grid.metallicities,
+            sfzh=sfzh,
+            ionisation_parameter=self.U,
+        )
+        np.testing.assert_allclose(
+            self._lnu(stars, u_grid),
+            self._lnu(self._particles(u_grid, sfzh, self.U), u_grid),
+            rtol=1e-10,
+        )
+
+    def test_model_value_and_single_point_axis_match(self, u_grid):
+        """A model fixed parameter and a one point axis give the same delta.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        sfzh = self._sfzh(u_grid)
+        on_model = self._lnu(
+            Stars(u_grid.log10ages, u_grid.metallicities, sfzh=sfzh),
+            u_grid,
+            ionisation_parameter=self.U,
+        )
+        binned = self._lnu(
+            Stars(
+                u_grid.log10ages,
+                u_grid.metallicities,
+                sfzh=sfzh,
+                ionisation_parameter=[self.U],
+                ionisation_parameter_dist=[1.0],
+            ),
+            u_grid,
+        )
+        reference = self._lnu(self._particles(u_grid, sfzh, self.U), u_grid)
+        np.testing.assert_allclose(on_model, reference, rtol=1e-10)
+        np.testing.assert_allclose(binned, reference, rtol=1e-10)
+
+    def test_joint_bins_are_the_sum_of_their_slices(self, u_grid):
+        """from_binned with a joint U axis sums its U slices.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        age_edges = [1e6, 1e7, 1e8]
+        metal_edges = [0.002, 0.002, 0.01, 0.01]
+        masses = np.random.default_rng(5).random((2, 3, 3))
+        masses[:, 1] = 0.0  # nothing between the metallicity points
+        masses[..., 1] = 0.0  # or between the U points
+        joint = Stars.from_binned(
+            age_edges,
+            metal_edges,
+            masses,
+            ionisation_parameter_edges=[2e-4, 2e-4, 5e-3, 5e-3],
+            log10ages=u_grid.log10ages,
+            metallicities=u_grid.metallicities,
+        )
+        assert joint.bin_axes == (
+            "ages",
+            "metallicities",
+            "ionisation_parameter",
+        )
+        slices = sum(
+            self._lnu(
+                Stars.from_binned(
+                    age_edges,
+                    metal_edges,
+                    masses[..., iu],
+                    ionisation_parameter=u,
+                    log10ages=u_grid.log10ages,
+                    metallicities=u_grid.metallicities,
+                ),
+                u_grid,
+            )
+            for iu, u in ((0, 2e-4), (2, 5e-3))
+        )
+        np.testing.assert_allclose(self._lnu(joint, u_grid), slices)
+        # The SFZH view sums over the U axis
+        np.testing.assert_allclose(joint.sfzh.sum(), masses.sum())
+
+    def test_axis_distribution(self, u_grid):
+        """A distribution along an axis splits the mass by weight.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        sfzh = self._sfzh(u_grid)
+        stars = Stars(
+            u_grid.log10ages,
+            u_grid.metallicities,
+            sfzh=sfzh,
+            ionisation_parameter=[2e-4, 5e-3],
+            ionisation_parameter_dist=[1.0, 3.0],
+        )
+        expected = 0.25 * self._lnu(
+            self._particles(u_grid, sfzh, 2e-4), u_grid
+        ) + 0.75 * self._lnu(self._particles(u_grid, sfzh, 5e-3), u_grid)
+        np.testing.assert_allclose(self._lnu(stars, u_grid), expected)
+
+    def test_per_population_values(self, u_grid):
+        """Populations with their own U are each a delta at their value.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        sfzh = self._sfzh(u_grid)
+        pops = [
+            Stars(
+                u_grid.log10ages,
+                u_grid.metallicities,
+                sfzh=sfzh,
+                ionisation_parameter=u,
+            )
+            for u in (2e-4, 5e-3)
+        ]
+        combined = Stars.from_populations(pops)
+        np.testing.assert_allclose(combined.ionisation_parameter, [2e-4, 5e-3])
+        separate = [self._lnu(p, u_grid) for p in pops]
+        np.testing.assert_allclose(self._lnu(combined, u_grid), sum(separate))
+
+        # The emission of each population is at its own value
+        model = IncidentEmission(u_grid, per_population=True)
+        combined.get_spectra(model)
+        np.testing.assert_allclose(
+            combined.population_spectra["incident"].lnu.value, separate
+        )
+
+    def test_per_population_values_as_a_column(self, u_grid):
+        """A column of values per population matches a flat array of them.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        sfzh = self._sfzh(u_grid)
+        pops = [
+            Stars(
+                u_grid.log10ages,
+                u_grid.metallicities,
+                sfzh=sfzh,
+                ionisation_parameter=u,
+            )
+            for u in (2e-4, 5e-3)
+        ]
+        expected = self._lnu(Stars.from_populations(pops), u_grid)
+        column = Stars.from_populations(pops)
+        column.ionisation_parameter = np.array([[2e-4], [5e-3]])
+        np.testing.assert_allclose(self._lnu(column, u_grid), expected)
+
+    def test_extraction_leaves_units_alone(self, nh_grid):
+        """Extracting doesn't convert the value of an axis in place.
+
+        Args:
+            nh_grid (Grid):
+                The grid with a hydrogen density axis.
+        """
+        density = 3e8 * m**-3
+        stars = Stars(
+            nh_grid.log10ages,
+            nh_grid.metallicities,
+            sfzh=self._sfzh(nh_grid),
+            hydrogen_density=density,
+        )
+        stars.get_spectra(IncidentEmission(nh_grid))
+        assert density.units == m**-3
+        assert stars.hydrogen_density.units == m**-3
+
+    def test_changed_values_dont_reuse_weights(self, u_grid):
+        """Changing the U of the populations never reuses stored weights.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        sfzh = self._sfzh(u_grid)
+
+        def combine(values):
+            """Combine two populations of different mass at the given U.
+
+            Args:
+                values (tuple of float):
+                    The ionisation parameter of each population.
+
+            Returns:
+                Stars:
+                    The combined populations.
+            """
+            return Stars.from_populations(
+                [
+                    Stars(
+                        u_grid.log10ages,
+                        u_grid.metallicities,
+                        sfzh=sfzh * (i + 1),
+                        ionisation_parameter=u,
+                    )
+                    for i, u in enumerate(values)
+                ]
+            )
+
+        # Extract, storing the weights
+        stars = combine((2e-4, 5e-3))
+        before = self._lnu(stars, u_grid)
+
+        # Swapping the values leaves the same distinct values, so only
+        # which population holds which has changed
+        stars.ionisation_parameter = np.array([5e-3, 2e-4])
+        after = self._lnu(stars, u_grid)
+        np.testing.assert_allclose(
+            after, self._lnu(combine((5e-3, 2e-4)), u_grid)
+        )
+        assert not np.allclose(after, before)
+
+    def test_mask_on_further_axis(self, u_grid):
+        """A mask on a further bin axis keeps only the passing part.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        sfzh = self._sfzh(u_grid)
+        stars = Stars(
+            u_grid.log10ages,
+            u_grid.metallicities,
+            sfzh=sfzh,
+            ionisation_parameter=[2e-4, 5e-3],
+            ionisation_parameter_dist=[1, 1],
+        )
+        # Only the upper of the two ionisation parameters passes the mask
+        mask = stars.get_mask("ionisation_parameter", 1e-3, ">")
+        assert mask.shape == (3, 2)
+        model = IncidentEmission(u_grid)
+        model.add_mask("ionisation_parameter", ">", 1e-3 * dimensionless)
+        expected = 0.5 * self._lnu(self._particles(u_grid, sfzh, 5e-3), u_grid)
+        np.testing.assert_allclose(
+            stars.get_spectra(model).lnu.value, expected
+        )
+
+    def test_bin_axis_missing_from_grid_is_summed(self, test_grid):
+        """A bin axis the grid doesn't have is summed over.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture (without an ionisation parameter).
+        """
+        # Make the same SFZH with and without an ionisation parameter axis
+        sfzh = self._sfzh(test_grid)
+        plain = Stars(test_grid.log10ages, test_grid.metallicities, sfzh=sfzh)
+        stars = Stars(
+            test_grid.log10ages,
+            test_grid.metallicities,
+            sfzh=sfzh,
+            ionisation_parameter=[2e-4, 5e-3],
+            ionisation_parameter_dist=[1, 3],
+        )
+
+        # The emission doesn't depend on the axis the grid doesn't have,
+        # with or without a mask on the axes it does have
+        for masked in (False, True):
+            lnus = []
+            for emitter in (stars, plain):
+                model = IncidentEmission(test_grid)
+                if masked:
+                    model.add_mask("ages", "<", 100 * Myr)
+                lnus.append(emitter.get_spectra(model).lnu.value)
+            np.testing.assert_allclose(lnus[0], lnus[1], rtol=1e-10)
+
+        # But a mask on the missing axis can't be applied
+        model = IncidentEmission(test_grid)
+        model.add_mask("ionisation_parameter", ">", 1e-3 * dimensionless)
+        with pytest.raises(exceptions.InconsistentArguments):
+            stars.get_spectra(model)
+
+    def test_missing_value_raises(self, u_grid):
+        """A grid axis with no bins or value raises.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        stars = Stars(
+            u_grid.log10ages, u_grid.metallicities, sfzh=self._sfzh(u_grid)
+        )
+        with pytest.raises(exceptions.MissingAttribute):
+            self._lnu(stars, u_grid)
+
+    def test_model_value_overrides_axis_by_either_name(self, u_grid):
+        """A U fixed on the model replaces the bins along U.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        sfzh = self._sfzh(u_grid)
+        stars = Stars(
+            u_grid.log10ages,
+            u_grid.metallicities,
+            sfzh=sfzh,
+            ionisation_parameter=[2e-4],
+            ionisation_parameter_dist=[1.0],
+        )
+        reference = self._lnu(self._particles(u_grid, sfzh, self.U), u_grid)
+
+        # The grid's axis is log10, fix it by both names
+        for fixed in (
+            {"ionisation_parameter": self.U},
+            {"log10ionisation_parameter": np.log10(self.U)},
+        ):
+            np.testing.assert_allclose(
+                self._lnu(stars, u_grid, **fixed), reference, rtol=1e-10
+            )
+
+    def test_axis_order_must_match_to_combine(self, test_grid):
+        """Populations with their axes in another order can't add.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        sfzh = self._sfzh(test_grid)
+        first, second = (
+            Stars(
+                test_grid.log10ages,
+                test_grid.metallicities,
+                sfzh=sfzh,
+                **{f"{axis}_dist": [1.0] for axis in axes},
+                **axes,
+            )
+            for axes in (
+                {"ionisation_parameter": 1e-3, "hydrogen_density": 1e2},
+                {"hydrogen_density": 1e2, "ionisation_parameter": 1e-3},
+            )
+        )
+        with pytest.raises(exceptions.InconsistentAddition):
+            first + second
+
+    def test_zero_weights_raise(self, test_grid):
+        """Weights that can't be normalised are rejected.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        with pytest.raises(exceptions.InconsistentArguments):
+            Stars(
+                test_grid.log10ages,
+                test_grid.metallicities,
+                sfzh=self._sfzh(test_grid),
+                ionisation_parameter=[1e-4, 1e-3],
+                ionisation_parameter_dist=[0.0, 0.0],
+            )
+
+    def test_negative_weights_raise(self):
+        """Negative weights can't make negative bin masses."""
+        # The weights sum to a positive number, but one bin would be negative
+        with pytest.raises(exceptions.InconsistentArguments):
+            Stars.from_binned(
+                np.array([0.0, 1e7, 1e8]) * yr,
+                [1e-3, 1e-2, 3e-2],
+                np.ones((2, 2)),
+                ionisation_parameter=[1e-4, 1e-3],
+                ionisation_parameter_dist=[-1.0, 3.0],
+            )
+
+
+class TestAgeDependence:
+    """Tests for distributions that depend on the stars' age."""
+
+    MAX_AGE = 5e8
+
+    @staticmethod
+    def _z_of_t(age):
+        """A linear enrichment history (age as a unyt quantity).
+
+        Args:
+            age (unyt_quantity/unyt_array):
+                The age of the stars.
+
+        Returns:
+            float/np.ndarray:
+                The metallicity at each age.
+        """
+        return 0.02 - 0.018 * (age / (5e8 * yr))
+
+    def _stars(self, grid, metal_dist, **kwargs):
+        """Return a constant SFH population with a metallicity dist.
+
+        Args:
+            grid (Grid):
+                The grid whose axes the population is defined on.
+            metal_dist (ZDist.*):
+                The metallicity distribution.
+            **kwargs (dict):
+                Any other arguments for the Stars.
+
+        Returns:
+            Stars:
+                The population.
+        """
+        return Stars(
+            grid.log10ages,
+            grid.metallicities,
+            sf_hist=SFH.Constant(max_age=self.MAX_AGE * yr),
+            metal_dist=metal_dist,
+            initial_mass=1e9 * Msun,
+            **kwargs,
+        )
+
+    def _dense_particles(self, n=20000, **attrs):
+        """Return particles spread uniformly over the constant SFH.
+
+        Args:
+            n (int):
+                The number of particles.
+            **attrs (dict):
+                Functions of age giving any other particle attributes.
+
+        Returns:
+            ParticleStars:
+                The particles.
+        """
+        ages = self.MAX_AGE * (np.arange(n) + 0.5) / n
+        return ParticleStars(
+            initial_masses=np.full(n, 1e9 / n) * Msun,
+            ages=ages * yr,
+            metallicities=self._z_of_t(ages * yr),
+            **{k: f(ages * yr) for k, f in attrs.items()},
+        )
+
+    @staticmethod
+    def _lnu(stars, grid, **model_kwargs):
+        """Return the incident spectra of an emitter.
+
+        Args:
+            stars (Stars):
+                The emitter.
+            grid (Grid):
+                The grid to extract from.
+            **model_kwargs (dict):
+                Any arguments for the IncidentEmission model.
+
+        Returns:
+            np.ndarray:
+                The incident spectra.
+        """
+        return stars.get_spectra(
+            IncidentEmission(grid, **model_kwargs)
+        ).lnu.value
+
+    def test_constant_functions_match_fixed_values(self, test_grid):
+        """A constant function of age gives the age independent result.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        for fixed, func in (
+            (
+                ZDist.DeltaConstant(metallicity=0.01),
+                ZDist.DeltaConstant(metallicity=lambda age: 0.01),
+            ),
+            (
+                ZDist.Normal(mean=0.01, sigma=0.003),
+                ZDist.Normal(mean=lambda age: 0.01, sigma=0.003),
+            ),
+        ):
+            assert func.depends_on_age and not fixed.depends_on_age
+            np.testing.assert_allclose(
+                self._lnu(self._stars(test_grid, func), test_grid),
+                self._lnu(self._stars(test_grid, fixed), test_grid),
+                rtol=1e-10,
+            )
+
+    def test_enrichment_history_matches_particles(self, test_grid):
+        """Z(t) averaged over each age bin matches dense particles.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = self._stars(
+            test_grid, ZDist.DeltaConstant(metallicity=self._z_of_t)
+        )
+        np.testing.assert_allclose(
+            self._lnu(stars, test_grid),
+            self._lnu(self._dense_particles(), test_grid),
+            rtol=1e-3,
+        )
+
+    def test_lognormal_cdf(self):
+        """The LogNormal CDF matches integrating its distribution."""
+        dist = ZDist.LogNormal(log10metallicity=-2.0, sigma=0.3)
+        for z in (0.003, 0.01, 0.05):
+            expected = quad(dist._weight, 0.0, z, points=[0.01], limit=200)[0]
+            np.testing.assert_allclose(dist.get_cdf([z])[0], expected)
+
+    def test_age_dependent_axis_matches_particles(self, u_grid):
+        """U(age) along a U axis matches particles carrying U(age).
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+
+        def u_of_age(age):
+            """Return an ionisation parameter falling with age.
+
+            Args:
+                age (unyt_array):
+                    The ages of the samples.
+
+            Returns:
+                unyt_array:
+                    The ionisation parameter at each age.
+            """
+            return 1e-2 * (1e-4 / 1e-2) ** (age / (5e8 * yr))
+
+        stars = self._stars(
+            u_grid,
+            ZDist.DeltaConstant(metallicity=self._z_of_t),
+            ionisation_parameter=10 ** np.linspace(-4, -2, 9),
+            ionisation_parameter_dist=u_of_age,
+        )
+        particles = self._dense_particles(ionisation_parameter=u_of_age)
+        np.testing.assert_allclose(
+            self._lnu(stars, u_grid), self._lnu(particles, u_grid), rtol=1e-3
+        )
+
+    def test_age_dependent_value_needs_points(self, test_grid):
+        """A function of age needs the axis to place its values on.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        with pytest.raises(exceptions.InconsistentArguments):
+            self._stars(
+                test_grid,
+                0.01,
+                ionisation_parameter_dist=lambda age: 1e-3,
+            )
+
+    def test_age_dependent_value_with_units(self, test_grid):
+        """A function of age can return values with the axis' units.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = self._stars(
+            test_grid,
+            0.01,
+            hydrogen_density=np.array([10.0, 100.0, 1000.0]) * cm**-3,
+            hydrogen_density_dist=lambda age: np.full(age.shape, 1e8) / m**3,
+        )
+
+        # All the mass is at the middle point (1e8 m**-3 is 100 cm**-3)
+        along_axis = np.sum(stars.bin_masses, axis=(0, 1, 2))
+        np.testing.assert_allclose(along_axis[2], np.sum(along_axis))
+
+    def test_enrichment_beyond_axis_keeps_its_value(self, test_grid):
+        """An age dependent metallicity beyond the axis isn't clamped.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = self._stars(
+            test_grid, ZDist.DeltaConstant(metallicity=lambda age: 0.5)
+        )
+        assert stars.get_bin_edges("metallicities", values_only=True)[-1] == (
+            0.5
+        )
+
+
+class TestGridAxesEdgeCases:
+    """Tests for parametric populations on grids with further axes."""
+
+    @staticmethod
+    def _stars(grid, **kwargs):
+        """Make a constant SFH population on a grid's age and Z axes.
+
+        Args:
+            grid (Grid):
+                The grid whose axes to use.
+            **kwargs (dict):
+                Any other arguments for the Stars.
+
+        Returns:
+            Stars:
+                The population.
+        """
+        return Stars(
+            grid.log10ages,
+            grid.metallicities,
+            sf_hist=SFH.Constant(max_age=1e9 * yr),
+            metal_dist=0.01,
+            initial_mass=1e9 * Msun,
+            **kwargs,
+        )
+
+    def test_surviving_mass_with_further_axes(self, test_grid, u_grid):
+        """Surviving masses on a grid with further axes sum over them.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        # The same stars on grids with and without the U axis (which
+        # share their stellar fraction)
+        stars = self._stars(u_grid, ionisation_parameter=1e-3)
+        np.testing.assert_allclose(
+            stars.calculate_surviving_mass(u_grid),
+            stars.calculate_surviving_mass(test_grid),
+        )
+        assert stars.calculate_surviving_sfzh(u_grid).shape == (
+            u_grid.log10ages.size,
+            u_grid.metallicities.size,
+        )
+
+        # No ionisation parameter is needed, the stellar fraction is only
+        # defined on the ages and metallicities
+        np.testing.assert_allclose(
+            self._stars(u_grid).calculate_surviving_mass(u_grid),
+            stars.calculate_surviving_mass(test_grid),
+        )
+
+        # Normalising by a surviving mass works too
+        surviving = Stars(
+            u_grid.log10ages,
+            u_grid.metallicities,
+            sf_hist=SFH.Constant(max_age=1e9 * yr),
+            metal_dist=0.01,
+            surviving_mass=1e9 * Msun,
+            grid=u_grid,
+            ionisation_parameter=1e-3,
+        )
+        np.testing.assert_allclose(
+            surviving.calculate_surviving_mass(u_grid), 1e9 * Msun
+        )
+
+    def test_changed_value_is_used(self, u_grid):
+        """Changing a value on the Stars changes the emission.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        # Extract once, then change the ionisation parameter
+        stars = self._stars(u_grid, ionisation_parameter=1e-4)
+        stars.get_spectra(IncidentEmission(u_grid))
+        stars.ionisation_parameter = 1e-2
+        changed = stars.get_spectra(IncidentEmission(u_grid)).lnu
+
+        # It must match a fresh Stars with the new value
+        fresh = self._stars(u_grid, ionisation_parameter=1e-2)
+        np.testing.assert_allclose(
+            changed, fresh.get_spectra(IncidentEmission(u_grid)).lnu
+        )
+
+    def test_age_dependent_distribution_outside_edges_raises(self, test_grid):
+        """An age dependent distribution leaving its axis must raise.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Young stars get a U far beyond the axis
+        dist = Dist.Normal(
+            mean=lambda age: np.where(age > 1e8 * yr, 5e-3, 1.0),
+            sigma=1e-3,
+        )
+        with pytest.raises(exceptions.InconsistentArguments):
+            self._stars(
+                test_grid,
+                ionisation_parameter=np.array([1e-4, 1e-3, 1e-2]),
+                ionisation_parameter_dist=dist,
+            )
+
+    def test_scalar_function_of_age(self, test_grid):
+        """A function of age returning one value keeps all the mass.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Every age gets the same U
+        stars = self._stars(
+            test_grid,
+            ionisation_parameter=np.array([1e-4, 1e-3, 1e-2]),
+            ionisation_parameter_dist=lambda age: 1e-3,
+        )
+        np.testing.assert_allclose(stars.bin_masses.sum(), 1e9)
+
+        # And all of it sits at that U (the middle point's zero width bin)
+        along_axis = np.sum(stars.bin_masses, axis=(0, 1, 2))
+        np.testing.assert_allclose(along_axis[2], 1e9)
+
+    def test_function_of_age_is_weighted_by_mass_formed(self, test_grid):
+        """A function of age is averaged over the mass formed in a bin.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Mass in a binned age bin is uniform in age, so a U stepping half
+        # way through a single wide bin puts half the mass at each U (the
+        # samples are log spaced, so weighting them equally would put most
+        # of the mass at the young U)
+        stars = Stars.from_binned(
+            np.array([1.0, 100.0]) * Myr,
+            [0.01, 0.01],
+            np.array([[1e9]]) * Msun,
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
+            ionisation_parameter=[1e-4, 1e-2],
+            ionisation_parameter_dist=lambda age: np.where(
+                age < 50 * Myr, 1e-4, 1e-2
+            ),
+        )
+        along_axis = np.sum(stars.bin_masses, axis=(0, 1, 2))
+        np.testing.assert_allclose(along_axis / 1e9, [0.5, 0.0, 0.5], atol=0.1)
+
+    def test_edges_as_quantities_keep_units(self, test_grid):
+        """Edges given as a list of quantities keep their units.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = Stars.from_binned(
+            [1e6, 1e7],
+            [0.001, 0.01],
+            np.ones((1, 1, 1)),
+            hydrogen_density_edges=[1e7 / m**3, 1e8 / m**3],
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
+        )
+        assert stars._bin_units["hydrogen_density"] == m**-3
+
+    def test_dimensionless_edges_are_unitless(self, test_grid):
+        """Dimensionless edges act like unitless ones.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # The same axis with and without dimensionless units
+        kwargs = {
+            "log10ages": test_grid.log10ages,
+            "metallicities": test_grid.metallicities,
+        }
+        dimensionless_edges = Stars.from_binned(
+            [1e6, 1e7],
+            [0.001, 0.01],
+            np.ones((1, 1, 1)),
+            ionisation_parameter_edges=np.array([1e-4, 1e-3]) * dimensionless,
+            **kwargs,
+        )
+        unitless_edges = Stars.from_binned(
+            [1e6, 1e7],
+            [0.001, 0.01],
+            np.ones((1, 1, 1)),
+            ionisation_parameter_edges=np.array([1e-4, 1e-3]),
+            **kwargs,
+        )
+
+        # A plain threshold masks them and they can be combined
+        dimensionless_edges.get_mask("ionisation_parameter", 5e-4, ">")
+        assert (dimensionless_edges + unitless_edges).npop == 2
+
+
+class TestAxisInterface:
+    """Tests for the forms an axis and its distribution can be given in."""
+
+    @staticmethod
+    def _stars(grid, **kwargs):
+        """Return a constant SFH population with further axes.
+
+        Args:
+            grid (Grid):
+                The grid whose axes the population is defined on.
+            **kwargs (dict):
+                The axes and their distributions.
+
+        Returns:
+            Stars:
+                The population.
+        """
+        return Stars(
+            grid.log10ages,
+            grid.metallicities,
+            sf_hist=SFH.Constant(max_age=1e8 * yr),
+            metal_dist=0.01,
+            initial_mass=1e9 * Msun,
+            **kwargs,
+        )
+
+    def test_weights_are_zero_width_bins(self, test_grid):
+        """Weights at the points of an axis are zero width bins.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = self._stars(
+            test_grid,
+            ionisation_parameter=[1e-3, 1e-1],
+            ionisation_parameter_dist=[3.0, 1.0],
+        )
+
+        # The axis is an attribute, as the ages and metallicities are, and
+        # isn't mistaken for a parameter with a value per population
+        assert stars.bin_axes == (
+            "ages",
+            "metallicities",
+            "ionisation_parameter",
+        )
+        np.testing.assert_array_equal(stars.ionisation_parameter, [1e-3, 1e-1])
+        assert "ionisation_parameter" not in stars._parameter_names
+
+        # Each point holds its share of the mass, with nothing between them
+        np.testing.assert_array_equal(
+            stars._bin_edges["ionisation_parameter"], [1e-3, 1e-3, 1e-1, 1e-1]
+        )
+        np.testing.assert_allclose(
+            np.sum(stars._bin_masses, axis=(0, 1, 2)), [7.5e8, 0.0, 2.5e8]
+        )
+
+    def test_distribution_is_integrated_between_points(self, test_grid):
+        """A distribution object puts its weight in bins of the axis.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        points = np.logspace(-4, -1, 7)
+        dist = Dist.LogNormal(log10mean=-2.5, sigma=0.3)
+        stars = self._stars(
+            test_grid,
+            ionisation_parameter=points,
+            ionisation_parameter_dist=dist,
+        )
+
+        # The bins span the axis and hold the distribution's weight in each
+        edges = stars._bin_edges["ionisation_parameter"]
+        assert edges[0] == 0.0 and edges[-1] == points[-1]
+        weights = dist.get_bin_weights(edges)
+        np.testing.assert_allclose(
+            np.sum(stars._bin_masses, axis=(0, 1, 2)),
+            1e9 * weights / weights.sum(),
+        )
+
+    def test_axis_attribute_follows_the_stars(self, test_grid):
+        """The axis attribute keeps its units and survives derived Stars.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        points = np.array([10.0, 100.0, 1000.0]) * cm**-3
+        stars = self._stars(
+            test_grid,
+            hydrogen_density=points,
+            hydrogen_density_dist=Dist.LogNormal(log10mean=2.0, sigma=0.3),
+        )
+        assert stars.hydrogen_density.units == cm**-3
+        np.testing.assert_array_equal(stars.hydrogen_density, points)
+
+        # Stars derived from it without changing the axis keep the points
+        for derived in (stars.get_at_earlier_time(10 * Myr), stars[0]):
+            np.testing.assert_array_equal(derived.hydrogen_density, points)
+
+        # Joint bins have no points, so the axis is their distinct edges
+        joint = Stars.from_binned(
+            [1e6, 1e7],
+            [0.01, 0.01],
+            np.ones((1, 1, 2)),
+            ionisation_parameter_edges=[1e-3, 1e-2, 1e-1],
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
+        )
+        np.testing.assert_array_equal(
+            joint.ionisation_parameter, [1e-3, 1e-2, 1e-1]
+        )
+
+    def test_generic_distributions(self):
+        """The generic distributions integrate to one and back ZDist."""
+        # All the weight of each lies well inside these edges
+        edges = np.linspace(1e-6, 1.0, 2001)
+        normal = Dist.Normal(mean=0.5, sigma=0.05)
+        lognormal = Dist.LogNormal(log10mean=-1.0, sigma=0.1)
+        for dist in (normal, lognormal):
+            np.testing.assert_allclose(dist.get_bin_weights(edges).sum(), 1.0)
+
+        # The metallicity log-normal is the generic one under another name
+        zdist = ZDist.LogNormal(log10metallicity=-1.0, sigma=0.1)
+        assert isinstance(zdist, Dist.LogNormal)
+        np.testing.assert_array_equal(
+            zdist.get_cdf(edges), lognormal.get_cdf(edges)
+        )
+
+    def test_from_binned_edges_and_value_raise(self, test_grid):
+        """from_binned can't take both edges and a value for an axis.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        with pytest.raises(exceptions.InconsistentArguments, match="Got both"):
+            Stars.from_binned(
+                [1e6, 1e7],
+                [0.01, 0.01],
+                np.ones((1, 1, 2)),
+                ionisation_parameter_edges=[1e-3, 1e-2, 1e-1],
+                ionisation_parameter=1e-2,
+                log10ages=test_grid.log10ages,
+                metallicities=test_grid.metallicities,
+            )
+
+    def test_from_binned_takes_a_distribution(self):
+        """from_binned combines an axis and its distribution with the bins."""
+        stars = Stars.from_binned(
+            np.array([0.0, 1e7, 1e8]) * yr,
+            [1e-3, 1e-2, 3e-2],
+            np.ones((2, 2)),
+            ionisation_parameter=[1e-3, 1e-2],
+            ionisation_parameter_dist=[1.0, 3.0],
+        )
+        assert stars.bin_masses.shape == (1, 2, 2, 3)
+        np.testing.assert_allclose(
+            np.sum(stars.bin_masses, axis=(0, 1, 2)), [1.0, 0.0, 3.0]
+        )
+
+    def test_distribution_on_a_single_point(self, test_grid):
+        """A distribution along a single point puts all the mass there.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = self._stars(
+            test_grid,
+            ionisation_parameter=1e-3,
+            ionisation_parameter_dist=Dist.LogNormal(-1.0, 0.1),
+        )
+        np.testing.assert_allclose(
+            stars.get_bin_edges("ionisation_parameter"), [1e-3, 1e-3]
+        )
+
+    def test_negative_axis_has_no_bin_up_to_zero(self, test_grid):
+        """A distribution on a negative axis stops at its last point.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = self._stars(
+            test_grid,
+            slope=[-3.0, -2.0, -1.0],
+            slope_dist=Dist.Normal(-2.0, 0.3),
+        )
+        edges = stars.get_bin_edges("slope")
+        assert edges[0] == -3.0 and edges[-1] == -1.0
+
+    def test_scaled_dimensionless_units_are_applied(self, test_grid):
+        """An axis in a scaled dimensionless unit is stored as fractions.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = self._stars(
+            test_grid,
+            covering_fraction=unyt_array([10.0, 50.0], "percent"),
+            covering_fraction_dist=[1.0, 1.0],
+        )
+        np.testing.assert_allclose(
+            np.unique(stars.get_bin_edges("covering_fraction")), [0.1, 0.5]
+        )
+
+    def test_function_of_age_output_is_left_alone(self, test_grid):
+        """The array a function of age returns keeps its units.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        value = np.array([2e8]) * m**-3
+        self._stars(
+            test_grid,
+            hydrogen_density=np.array([1e2, 1e3]) * cm**-3,
+            hydrogen_density_dist=lambda ages: value,
+        )
+        assert value.units == m**-3 and value.value[0] == 2e8
+
+    def test_value_without_distribution_is_an_attribute(self, test_grid):
+        """An argument without a distribution is an attribute, not an axis.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = self._stars(test_grid, ionisation_parameter=1e-3)
+        assert stars.bin_axes == ("ages", "metallicities")
+        assert stars.ionisation_parameter == 1e-3
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"ionisation_parameter_dist": [1.0]},
+            {
+                "ionisation_parameter": [1e-3, 1e-2],
+                "ionisation_parameter_dist": [1.0],
+            },
+            {
+                "ionisation_parameter": [1e-2, 1e-3],
+                "ionisation_parameter_dist": [1.0, 1.0],
+            },
+            {
+                "ionisation_parameter": [1e-3, 1e-3],
+                "ionisation_parameter_dist": [1.0, 1.0],
+            },
+            {
+                "log10ionisation_parameter": [-2.0],
+                "log10ionisation_parameter_dist": [1.0],
+            },
+            {
+                "ionisation_parameter": [1e-3, 1e-2],
+                "ionisation_parameter_dist": [1.0, np.inf],
+            },
+            {
+                "ionisation_parameter": [1e-3, np.nan, 1e-2],
+                "ionisation_parameter_dist": [1.0, 1.0, 1.0],
+            },
+            {
+                "ionisation_parameter": [1e-3, 1e-2],
+                "ionisation_parameter_dist": lambda ages: np.nan,
+            },
+            {
+                "ionisation_parameter": [1e-3, 1e-2],
+                "ionisation_parameter_dist": Dist.Normal(5e-3, 0.0),
+            },
+            {
+                "metallicity": [1e-3, 1e-2],
+                "metallicity_dist": [1.0, 1.0],
+            },
+            {"ionisation_parameter_edges": [1e-3, 1e-2]},
+        ],
+    )
+    def test_bad_axes_raise(self, test_grid, kwargs):
+        """Malformed axes and unusable names raise.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            kwargs (dict):
+                The malformed axis and distribution.
+        """
+        with pytest.raises(exceptions.InconsistentArguments):
+            self._stars(test_grid, **kwargs)
+
+    @pytest.mark.parametrize(
+        "axis", ["log10ionisation_parameter", "metallicities"]
+    )
+    def test_bad_edge_names_raise(self, test_grid, axis):
+        """from_binned rejects log10 and repeated edge names.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            axis (str):
+                The unusable axis name.
+        """
+        with pytest.raises(exceptions.InconsistentArguments):
+            Stars.from_binned(
+                [1e6, 1e7],
+                [0.001, 0.01],
+                np.ones((1, 1, 1)),
+                **{f"{axis}_edges": [-3.0, -2.0]},
+                log10ages=test_grid.log10ages,
+                metallicities=test_grid.metallicities,
+            )
+
+    def test_age_functions_get_full_array(self, test_grid):
+        """Functions of age are called once with every sample's age.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        shapes = []
+
+        def mean(age):
+            """Record the shape of the ages and return a mean metallicity.
+
+            Args:
+                age (unyt_array):
+                    The ages of the samples.
+
+            Returns:
+                unyt_array:
+                    The mean metallicity at each age.
+            """
+            shapes.append(np.shape(age))
+            return 0.01 + 0.0 * age / yr
+
+        self._stars(
+            test_grid,
+            ionisation_parameter=[1e-4, 1e-2],
+            ionisation_parameter_dist=Dist.Normal(mean, 1e-3),
+        )
+        assert len(shapes) == 1 and len(shapes[0]) == 2
+
+    @pytest.mark.parametrize(
+        "dist, kwargs",
+        [
+            (ZDist.Normal, {"mean": 0.01, "sigma": 0.003}),
+            (ZDist.LogNormal, {"log10metallicity": -2.0, "sigma": 0.2}),
+        ],
+    )
+    def test_vectorised_bin_weights_match_per_sample(
+        self, test_grid, dist, kwargs
+    ):
+        """The broadcast closed form CDF matches a per sample evaluation.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            dist (type):
+                The ZDist class.
+            kwargs (dict):
+                Its fixed parameters, the first made a function of age.
+        """
+        # Make the first parameter depend on age
+        name = next(iter(kwargs))
+        value = kwargs[name]
+        age_dist = dist(
+            **{**kwargs, name: lambda age: value * (1 + age / Gyr)}
+        )
+
+        # Compare against evaluating each sample separately
+        ages = np.array([[1e6, 1e8], [1e9, 5e9]])
+        edges = np.array([0.0, 0.003, 0.01, 0.02, 0.05])
+        expected = np.array(
+            [
+                dist(
+                    **{**kwargs, name: value * (1 + age / 1e9)}
+                ).get_bin_weights(edges)
+                for age in ages.ravel()
+            ]
+        ).reshape(ages.shape + (edges.size - 1,))
+        np.testing.assert_allclose(
+            Stars._get_sample_bin_weights(age_dist, ages, edges), expected
+        )
+
+
+class TestAxisCoverage:
+    """Tests for further axes combined with other features."""
+
+    @staticmethod
+    def _stars(grid, **kwargs):
+        """Return a constant SFH population on a grid's age and Z axes.
+
+        Args:
+            grid (Grid):
+                The grid whose axes the population is defined on.
+            **kwargs (dict):
+                Any other arguments for the Stars.
+
+        Returns:
+            Stars:
+                The population.
+        """
+        kwargs.setdefault("metal_dist", 0.01)
+        return Stars(
+            grid.log10ages,
+            grid.metallicities,
+            sf_hist=SFH.Constant(max_age=1e8 * yr),
+            initial_mass=1e9 * Msun,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _lnu(stars, grid):
+        """Return the incident spectra of an emitter.
+
+        Args:
+            stars (Stars):
+                The emitter.
+            grid (Grid):
+                The grid to extract from.
+
+        Returns:
+            np.ndarray:
+                The incident spectra.
+        """
+        return stars.get_spectra(IncidentEmission(grid)).lnu.ndview
+
+    def test_constant_age_dependent_axis(self, test_grid):
+        """A distribution with a constant function of age matches.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        points = np.array([1e-4, 1e-3, 1e-2, 1e-1])
+        fixed = self._stars(
+            test_grid,
+            ionisation_parameter=points,
+            ionisation_parameter_dist=Dist.Normal(3e-3, 2e-3),
+        )
+        aged = self._stars(
+            test_grid,
+            ionisation_parameter=points,
+            ionisation_parameter_dist=Dist.Normal(
+                lambda age: 3e-3 + 0.0 * age / yr, 2e-3
+            ),
+        )
+        np.testing.assert_allclose(aged._bin_masses, fixed._bin_masses)
+
+    def test_lognormal_stars(self, test_grid):
+        """A LogNormal metallicity distribution keeps the mass.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = self._stars(
+            test_grid, metal_dist=ZDist.LogNormal(-2.0, sigma=0.3)
+        )
+        assert np.all(np.isfinite(stars._bin_masses))
+        np.testing.assert_allclose(np.sum(stars._bin_masses), 1e9)
+
+    def test_lognormal_cdf_at_and_below_zero(self):
+        """The LogNormal CDF is zero at and below zero, without warnings."""
+        with np.errstate(all="raise"):
+            cdf = ZDist.LogNormal(-2.0, sigma=0.3).get_cdf(
+                np.array([-1.0, 0.0, 1.0])
+            )
+        np.testing.assert_allclose(cdf, [0.0, 0.0, 1.0])
+
+    def test_edge_units_converted_at_extraction(self, nh_grid):
+        """Edges in other units are converted to the grid's.
+
+        Args:
+            nh_grid (Grid):
+                The grid with a hydrogen density axis in cm**-3.
+        """
+        kwargs = {
+            "log10ages": nh_grid.log10ages,
+            "metallicities": nh_grid.metallicities,
+        }
+        masses = np.ones((1, 1, 1)) * Msun
+        in_m = Stars.from_binned(
+            [1e6, 1e7],
+            [0.01, 0.01],
+            masses,
+            hydrogen_density_edges=[1e8 / m**3, 1e8 / m**3],
+            **kwargs,
+        )
+        in_cm = Stars.from_binned(
+            [1e6, 1e7],
+            [0.01, 0.01],
+            masses,
+            hydrogen_density_edges=[1e2 / cm**3, 1e2 / cm**3],
+            **kwargs,
+        )
+        np.testing.assert_allclose(
+            self._lnu(in_m, nh_grid), self._lnu(in_cm, nh_grid)
+        )
+
+    def test_from_populations_unions_axis_edges(self, u_grid):
+        """Populations at different values along an axis combine exactly.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        low = self._stars(
+            u_grid,
+            ionisation_parameter=[1e-4],
+            ionisation_parameter_dist=[1.0],
+        )
+        high = self._stars(
+            u_grid,
+            ionisation_parameter=[1e-2],
+            ionisation_parameter_dist=[1.0],
+        )
+        combined = Stars.from_populations(low=low, high=high)
+
+        # Both values are kept and the emission is the sum of the two
+        edges = combined._bin_edges["ionisation_parameter"]
+        assert {1e-4, 1e-2} <= set(edges)
+        np.testing.assert_allclose(
+            self._lnu(combined, u_grid),
+            self._lnu(low, u_grid) + self._lnu(high, u_grid),
+        )
