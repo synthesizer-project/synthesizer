@@ -24,7 +24,6 @@ use np.exp rather than math.exp), e.g. for an enrichment history:
 """
 
 import numpy as np
-from scipy.special import erf
 
 from synthesizer import exceptions
 from synthesizer.parametric import dist as _dist
@@ -282,8 +281,10 @@ class DeltaConstant(Common):
         return self.log10metallicity_
 
 
-class Normal(Common):
+class Normal(_dist.Normal, Common):
     """A normally distributed metallicity distribution.
+
+    This is the generic Dist.Normal truncated at a metallicity of zero.
 
     Attributes:
         mean (float):
@@ -341,10 +342,11 @@ class Normal(Common):
             np.ndarray of float:
                 The integrated weight up to each metallicity.
         """
+        # The generic normal's CDF, without the weight below zero metallicity
         metals = np.maximum(np.asarray(metals, dtype=np.float64), 0.0)
-        mean = _to_float(self.mean)
-        scale = _to_float(self.sigma) * np.sqrt(2.0)
-        return 0.5 * (erf((metals - mean) / scale) - erf(-mean / scale))
+        return _dist.Normal.get_cdf(self, metals) - _dist.Normal.get_cdf(
+            self, 0.0
+        )
 
 
 class LogNormal(_dist.LogNormal, Common):
@@ -354,7 +356,8 @@ class LogNormal(_dist.LogNormal, Common):
 
     Attributes:
         log10metallicity (float):
-            The mean of log10(metallicity), i.e. the median metallicity.
+            The mean of log10(metallicity), i.e. the log10 of the median
+            metallicity.
         sigma (float):
             The standard deviation of log10(metallicity) in dex.
     """
@@ -364,7 +367,8 @@ class LogNormal(_dist.LogNormal, Common):
 
         Args:
             log10metallicity (float):
-                The mean of log10(metallicity), i.e. the median metallicity.
+                The mean of log10(metallicity), i.e. the log10 of the median
+                metallicity.
             sigma (float):
                 The standard deviation of log10(metallicity) in dex.
         """
