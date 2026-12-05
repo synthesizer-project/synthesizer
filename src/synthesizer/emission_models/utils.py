@@ -16,11 +16,12 @@ from synthesizer.emission_models.parameters import (  # noqa: F401
     VARIATION_TYPES,
     ParameterFunction,
 )
-from synthesizer.units import accepts, convert_in_place
+from synthesizer.units import accepts
 from synthesizer.utils import (
     depluralize,
     pluralize,
 )
+from synthesizer.utils.util_funcs import get_attr_unit_conversion
 
 if TYPE_CHECKING:
     from synthesizer.components.component import Component
@@ -370,9 +371,11 @@ def get_linear_axis_value(axis_name, units, model, emitter):
         value = get_param(axis_name, model, None, emitter)
         return 10 ** np.atleast_1d(value)
 
-    # Convert the linear value into the axis' units
+    # Convert the linear value into the axis' units (scaling a new array,
+    # there is at most a value per population and the caller's quantity must
+    # keep its units)
     if isinstance(value, (unyt_array, unyt_quantity)):
-        value = convert_in_place(value, units).ndview
+        value = value.ndview * get_attr_unit_conversion(value.units, units)
     return np.atleast_1d(value)
 
 

@@ -20,7 +20,10 @@ Example usage:
         ...
     )
 
-The parameters are in the units of the axis. Any parameter can instead be a
+The parameters are plain numbers in the units of the axis. Weight below the
+first point of the axis goes in a bin from zero and weight above the last
+point is dropped, so the points should span the distribution. Any parameter
+can instead be a
 function of the stars' age, called once with the ages of every sample (a
 unyt_array in yr), so it must be vectorised (e.g. use np.exp rather than
 math.exp).
@@ -159,8 +162,9 @@ class Normal(Common):
             np.ndarray of float:
                 The integrated weight up to each value.
         """
+        # The CDF of a normal
         values = np.asarray(values, dtype=np.float64)
-        scale = _to_float(self.sigma) * np.sqrt(2.0)
+        scale = _check_sigma(self.sigma) * np.sqrt(2.0)
         return 0.5 * (1.0 + erf((values - _to_float(self.mean)) / scale))
 
 
@@ -204,9 +208,32 @@ class LogNormal(Common):
         values = np.asarray(values, dtype=np.float64)
         with np.errstate(divide="ignore", invalid="ignore"):
             x = (np.log10(values) - _to_float(self.log10mean)) / (
-                _to_float(self.sigma) * np.sqrt(2.0)
+                _check_sigma(self.sigma) * np.sqrt(2.0)
             )
         return np.where(values > 0, 0.5 * (1.0 + erf(x)), 0.0)
+
+
+def _check_sigma(sigma):
+    """Get the width of a distribution as floats, making sure it's positive.
+
+    Args:
+        sigma (float/np.ndarray/unyt_array):
+            The width.
+
+    Returns:
+        np.ndarray of float:
+            The width without units.
+
+    Raises:
+        InconsistentArguments:
+            If the width isn't positive.
+    """
+    sigma = _to_float(sigma)
+    if not np.all(sigma > 0):
+        raise exceptions.InconsistentArguments(
+            "The sigma of a distribution must be positive."
+        )
+    return sigma
 
 
 def _to_float(value):

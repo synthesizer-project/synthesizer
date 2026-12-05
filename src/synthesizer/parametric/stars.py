@@ -314,13 +314,22 @@ class Stars(StarsComponent):
                 axis (the increasing points defining it, like log10ages and
                 metallicities, named linearly, e.g. ionisation_parameter
                 not log10ionisation_parameter, and stored as an attribute
-                as they are) together with
-                <axis>_dist, the distribution along it (like sf_hist and
-                metal_dist). The distribution is either:
-                    - An array of the weight at each point of the axis.
+                as they are) together with <axis>_dist, the distribution
+                along it (like sf_hist and metal_dist). The distribution is
+                either:
+                    - An array of the weight at each point of the axis
+                      (normalised, so the mass is unchanged).
                     - A distribution object (e.g. Dist.LogNormal), whose
-                      parameters can be functions of age.
-                    - A function of age returning the value at each age.
+                      parameters can be functions of age. Weight below the
+                      first point goes in a bin from zero and weight above
+                      the last is dropped, so the points should span the
+                      distribution.
+                    - A function of age returning the value at each age,
+                      which is split linearly between the points either
+                      side of it (so the points should include the grid's,
+                      simplest is to pass the grid's own axis).
+                A value for the axis fixed on the emission model replaces
+                the distribution at extraction.
                 Each is combined with the age and metallicity bins as an
                 outer product (use from_binned for a joint distribution).
 
@@ -616,10 +625,12 @@ class Stars(StarsComponent):
             (breakpoints > 0) & (breakpoints < nodes[-1])
         ]
 
-        # Combine everything into sorted, unique edges starting at zero and
-        # ending at the last node
+        # Combine everything into sorted, unique edges starting at zero
+        # (unless the nodes are all negative, which start at the first node)
+        # and ending at the last node
+        zero = [0.0] if nodes[-1] > 0 else []
         return np.unique(
-            np.concatenate(([0.0], fine.ravel(), [nodes[-1]], breakpoints))
+            np.concatenate((zero, fine.ravel(), [nodes[-1]], breakpoints))
         )
 
     @staticmethod
@@ -830,6 +841,8 @@ class Stars(StarsComponent):
                 fraction of the bin's mass in it, each (n_age_bins,
                 AGE_DEPENDENCE_SAMPLES).
         """
+        # Split each age bin into samples (log spaced where the bin starts
+        # above zero, as the age bins are) and take the centre of each
         lo = age_edges[:-1, None]
         hi = age_edges[1:, None]
         steps = np.arange(AGE_DEPENDENCE_SAMPLES + 1) / AGE_DEPENDENCE_SAMPLES
@@ -979,8 +992,19 @@ class Stars(StarsComponent):
 
         Raises:
             InconsistentArguments:
-                If a distribution is given without its axis.
+                If a distribution is given without its axis, or bin edges
+                are given.
         """
+        # Bins along an axis can only be given to from_binned (which removes
+        # them before calling this)
+        for key in kwargs:
+            if key.endswith("_edges"):
+                raise exceptions.InconsistentArguments(
+                    f"{key} isn't an argument of Stars, give bins along an "
+                    "axis to Stars.from_binned."
+                )
+
+        # Pair each distribution with the axis it is defined along
         axes = {}
         for key in [key for key in kwargs if key.endswith("_dist")]:
             axis = key[: -len("_dist")]
@@ -1035,10 +1059,13 @@ class Stars(StarsComponent):
         Raises:
             InconsistentArguments:
                 If an axis name is log10 prefixed or repeats an axis, the
-                points aren't increasing, the weights don't match the
-                points, are negative or don't have a positive sum, or an
-                age dependent distribution puts no weight on the axis at an
-                age with mass.
+                points aren't finite and increasing, the weights don't
+                match the points, are negative, aren't finite or don't have
+                a positive sum, or an age dependent distribution puts no
+                weight on the axis at an age with mass.
+            UnitConversionError:
+                If a function of age returns values in units that can't be
+                converted to the axis' units.
         """
         # Copy the edges and units so the caller's are left alone
         edges = dict(edges)
@@ -1050,16 +1077,25 @@ class Stars(StarsComponent):
         # The age samples are only computed once, when first needed
         samples = None
         for axis, (points, dist) in axes.items():
+            # Make sure there aren't already bins along this axis
             cls._check_axis_name(axis, edges)
 
             # Strip (and remember) any units of the points defining the axis
             points, axis_units = cls._strip_edge_units(
                 points if np.ndim(points) > 0 else [points]
             )
-            if points.ndim != 1 or np.any(np.diff(points) <= 0):
+            if (
+                points.ndim != 1
+                or not np.all(np.isfinite(points))
+                or np.any(np.diff(points) <= 0)
+            ):
                 raise exceptions.InconsistentArguments(
-                    f"The {axis} axis must be 1D and increasing."
+                    f"The {axis} axis must be 1D, finite and increasing."
                 )
+
+            # A distribution along a single point puts all the mass there
+            if points.size == 1 and hasattr(dist, "get_bin_weights"):
+                dist = np.ones(1)
 
             # A function of age or a distribution that depends on age
             # differs between age bins, so it is averaged over the mass
@@ -1071,12 +1107,20 @@ class Stars(StarsComponent):
                 if callable(dist):
                     values = dist(ages * yr)
                     if isinstance(values, unyt_array):
-                        values = convert_in_place(
-                            values, axis_units or "dimensionless"
-                        ).ndview
+                        # Scale into the axis' units, leaving the returned
+                        # array (which the function may have stored) alone
+                        values = values.ndview * get_attr_unit_conversion(
+                            values.units, axis_units or "dimensionless"
+                        )
 
-                    # A function may return a single value for every age
+                    # A function may return a single value for every age,
+                    # but every value must be a number
                     values = np.broadcast_to(values, ages.shape)
+                    if not np.all(np.isfinite(values)):
+                        raise exceptions.InconsistentArguments(
+                            f"The {axis} function of age returned NaN or "
+                            "infinite values."
+                        )
                     per_sample = cls._deposit_on_points(values, points)
                     axis_edges = np.repeat(points, 2)
                 else:
@@ -1088,6 +1132,14 @@ class Stars(StarsComponent):
                     per_sample, sample_weights
                 )
 
+                # The weights can't be negative or undefined (e.g. from a
+                # width that isn't positive at some age)
+                if not np.all(age_weights >= 0):
+                    raise exceptions.InconsistentArguments(
+                        f"The {axis} distribution gives negative or "
+                        "undefined weights at some ages."
+                    )
+
                 # An age bin with mass but no weight on the axis would lose
                 # its mass, as for a distribution without age dependence
                 lost = ~np.any(age_weights > 0, axis=1)
@@ -1097,6 +1149,8 @@ class Stars(StarsComponent):
                         f"The {axis} distribution puts no weight on the "
                         "axis at some ages, so their mass would be lost."
                     )
+
+                # Spread each age bin's mass along the new axis
                 shape = (1, age_weights.shape[0]) + (1,) * (masses.ndim - 2)
                 edges[axis] = axis_edges
                 units[axis] = axis_units
@@ -1111,22 +1165,35 @@ class Stars(StarsComponent):
                 axis_edges = cls._get_fine_edges(points)
                 weights = dist.get_bin_weights(axis_edges)
             else:
-                weights = np.asarray(dist, dtype=np.float64)
+                try:
+                    weights = np.atleast_1d(np.asarray(dist, dtype=np.float64))
+                except (TypeError, ValueError):
+                    raise exceptions.InconsistentArguments(
+                        f"{axis}_dist must be the weight at each point of "
+                        "the axis, a distribution (e.g. Dist.LogNormal) or "
+                        f"a function of age, got {type(dist).__name__}."
+                    ) from None
                 if weights.shape != points.shape:
                     raise exceptions.InconsistentArguments(
-                        f"Got {weights.size} {axis} weights for "
-                        f"{points.size} points."
+                        f"Got {axis} weights with shape {weights.shape} "
+                        f"for {points.size} points."
                     )
                 axis_edges, weights = cls._points_to_bins(points, weights)
 
             # The weights are normalised, so they need a positive sum, and
-            # none can be negative (which would give negative masses)
-            if np.any(weights < 0) or not np.sum(weights) > 0:
+            # none can be negative (which would give negative masses) or
+            # undefined
+            if (
+                not np.all(np.isfinite(weights))
+                or np.any(weights < 0)
+                or not np.sum(weights) > 0
+            ):
                 raise exceptions.InconsistentArguments(
-                    f"The {axis} weights can't be negative and must have a "
-                    "positive sum."
+                    f"The {axis} weights must be finite, can't be negative "
+                    "and must have a positive sum."
                 )
 
+            # Spread the mass of every bin along the new axis
             edges[axis] = axis_edges
             units[axis] = axis_units
             masses = masses[..., None] * (weights / np.sum(weights))
@@ -1149,12 +1216,16 @@ class Stars(StarsComponent):
                 are matched to the grid's log10 axes by their linear name)
                 or there are already bins along the axis.
         """
+        # Bins are always linear
         if axis.startswith("log10"):
             raise exceptions.InconsistentArguments(
                 f"Give {axis} as the linear {axis[5:]}, bins are matched to "
                 "the grid's log10 axes by their linear name."
             )
-        if axis in edges:
+
+        # An axis can only be binned once (under either its singular or
+        # plural name, which masks treat as the same axis)
+        if axis in edges or pluralize(axis) in edges:
             raise exceptions.InconsistentArguments(
                 f"There are already bins along {axis}."
             )
@@ -1172,6 +1243,10 @@ class Stars(StarsComponent):
             tuple:
                 The edges (without units) and their units (None if they are
                 unitless or dimensionless).
+
+        Raises:
+            InconsistentArguments:
+                If the edges aren't numbers.
         """
         # Get the units of an array, or of the quantities in a list
         # (converting the rest to the first's units without copying them)
@@ -1179,7 +1254,9 @@ class Stars(StarsComponent):
         if isinstance(axis_edges, unyt_array):
             axis_units = axis_edges.units
             axis_edges = axis_edges.ndview
-        elif isinstance(axis_edges[0], unyt_quantity):
+        elif np.ndim(axis_edges) > 0 and isinstance(
+            axis_edges[0], unyt_quantity
+        ):
             axis_units = axis_edges[0].units
             axis_edges = [
                 float(e.ndview) * get_attr_unit_conversion(e.units, axis_units)
@@ -1187,11 +1264,24 @@ class Stars(StarsComponent):
             ]
 
         # Dimensionless edges are treated as unitless, so they can be masked
-        # and combined with unitless values
+        # and combined with unitless values (scaling any with a
+        # dimensionless unit that isn't 1, e.g. percent)
+        try:
+            axis_edges = np.atleast_1d(
+                np.asarray(axis_edges, dtype=np.float64)
+            )
+        except (TypeError, ValueError):
+            raise exceptions.InconsistentArguments(
+                "Bin edges must be an array of numbers (with or without "
+                f"units), got {type(axis_edges).__name__}."
+            ) from None
         if axis_units is not None and axis_units.is_dimensionless:
+            scale = get_attr_unit_conversion(axis_units, "dimensionless")
+            if scale != 1.0:
+                axis_edges = axis_edges * scale
             axis_units = None
 
-        return np.asarray(axis_edges, dtype=np.float64), axis_units
+        return axis_edges, axis_units
 
     @staticmethod
     def _marginalise(edges, masses, keep):
@@ -2327,10 +2417,13 @@ class Stars(StarsComponent):
                 "from_binned masses contain Inf or negative values."
             )
 
-        # The edges must be in order
-        if any(np.any(np.diff(e) < 0) for e in edges.values()):
+        # The edges must be numbers and in order
+        if any(
+            not np.all(np.isfinite(e)) or np.any(np.diff(e) < 0)
+            for e in edges.values()
+        ):
             raise exceptions.InconsistentArguments(
-                "The bin edges must be monotonic."
+                "The bin edges must be finite and monotonic."
             )
 
         # Default the axes to the distinct positive edges (an axis needs at

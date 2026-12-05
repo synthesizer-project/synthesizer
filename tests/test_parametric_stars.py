@@ -23,6 +23,7 @@ from unyt import (
     kg,
     kpc,
     m,
+    unyt_array,
     yr,
 )
 
@@ -3210,7 +3211,7 @@ class TestGridAxes:
             u_grid,
             ionisation_parameter=self.U,
         )
-        extra = self._lnu(
+        binned = self._lnu(
             Stars(
                 u_grid.log10ages,
                 u_grid.metallicities,
@@ -3222,7 +3223,7 @@ class TestGridAxes:
         )
         reference = self._lnu(self._particles(u_grid, sfzh, self.U), u_grid)
         np.testing.assert_allclose(on_model, reference, rtol=1e-10)
-        np.testing.assert_allclose(extra, reference, rtol=1e-10)
+        np.testing.assert_allclose(binned, reference, rtol=1e-10)
 
     def test_joint_bins_are_the_sum_of_their_slices(self, u_grid):
         """from_binned with a joint U axis sums its U slices.
@@ -3316,6 +3317,46 @@ class TestGridAxes:
             combined.population_spectra["incident"].lnu.value, separate
         )
 
+    def test_per_population_values_as_a_column(self, u_grid):
+        """A column of values per population matches a flat array of them.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        sfzh = self._sfzh(u_grid)
+        pops = [
+            Stars(
+                u_grid.log10ages,
+                u_grid.metallicities,
+                sfzh=sfzh,
+                ionisation_parameter=u,
+            )
+            for u in (2e-4, 5e-3)
+        ]
+        expected = self._lnu(Stars.from_populations(pops), u_grid)
+        column = Stars.from_populations(pops)
+        column.ionisation_parameter = np.array([[2e-4], [5e-3]])
+        np.testing.assert_allclose(self._lnu(column, u_grid), expected)
+
+    def test_extraction_leaves_units_alone(self, nh_grid):
+        """Extracting doesn't convert the value of an axis in place.
+
+        Args:
+            nh_grid (Grid):
+                The grid with a hydrogen density axis.
+        """
+        density = 3e8 * m**-3
+        stars = Stars(
+            nh_grid.log10ages,
+            nh_grid.metallicities,
+            sfzh=self._sfzh(nh_grid),
+            hydrogen_density=density,
+        )
+        stars.get_spectra(IncidentEmission(nh_grid))
+        assert density.units == m**-3
+        assert stars.hydrogen_density.units == m**-3
+
     def test_changed_values_dont_reuse_weights(self, u_grid):
         """Changing the U of the populations never reuses stored weights.
 
@@ -3362,7 +3403,7 @@ class TestGridAxes:
         assert not np.allclose(after, before)
 
     def test_mask_on_further_axis(self, u_grid):
-        """A mask on an extra bin axis keeps only the passing part.
+        """A mask on a further bin axis keeps only the passing part.
 
         Args:
             u_grid (Grid):
@@ -3844,6 +3885,35 @@ class TestGridAxesEdgeCases:
         )
         np.testing.assert_allclose(stars.bin_masses.sum(), 1e9)
 
+        # And all of it sits at that U (the middle point's zero width bin)
+        along_axis = np.sum(stars.bin_masses, axis=(0, 1, 2))
+        np.testing.assert_allclose(along_axis[2], 1e9)
+
+    def test_function_of_age_is_weighted_by_mass_formed(self, test_grid):
+        """A function of age is averaged over the mass formed in a bin.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Mass in a binned age bin is uniform in age, so a U stepping half
+        # way through a single wide bin puts half the mass at each U (the
+        # samples are log spaced, so weighting them equally would put most
+        # of the mass at the young U)
+        stars = Stars.from_binned(
+            np.array([1.0, 100.0]) * Myr,
+            [0.01, 0.01],
+            np.array([[1e9]]) * Msun,
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
+            ionisation_parameter=[1e-4, 1e-2],
+            ionisation_parameter_dist=lambda age: np.where(
+                age < 50 * Myr, 1e-4, 1e-2
+            ),
+        )
+        along_axis = np.sum(stars.bin_masses, axis=(0, 1, 2))
+        np.testing.assert_allclose(along_axis / 1e9, [0.5, 0.0, 0.5], atol=0.1)
+
     def test_edges_as_quantities_keep_units(self, test_grid):
         """Edges given as a list of quantities keep their units.
 
@@ -4023,15 +4093,22 @@ class TestAxisInterface:
             zdist.get_cdf(edges), lognormal.get_cdf(edges)
         )
 
-    def test_from_binned_edges_and_value_raise(self):
-        """from_binned can't take both edges and a value for an axis."""
-        with pytest.raises(exceptions.InconsistentArguments):
+    def test_from_binned_edges_and_value_raise(self, test_grid):
+        """from_binned can't take both edges and a value for an axis.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        with pytest.raises(exceptions.InconsistentArguments, match="Got both"):
             Stars.from_binned(
                 [1e6, 1e7],
                 [0.01, 0.01],
                 np.ones((1, 1, 2)),
                 ionisation_parameter_edges=[1e-3, 1e-2, 1e-1],
                 ionisation_parameter=1e-2,
+                log10ages=test_grid.log10ages,
+                metallicities=test_grid.metallicities,
             )
 
     def test_from_binned_takes_a_distribution(self):
@@ -4047,6 +4124,68 @@ class TestAxisInterface:
         np.testing.assert_allclose(
             np.sum(stars.bin_masses, axis=(0, 1, 2)), [1.0, 0.0, 3.0]
         )
+
+    def test_distribution_on_a_single_point(self, test_grid):
+        """A distribution along a single point puts all the mass there.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = self._stars(
+            test_grid,
+            ionisation_parameter=1e-3,
+            ionisation_parameter_dist=Dist.LogNormal(-1.0, 0.1),
+        )
+        np.testing.assert_allclose(
+            stars.get_bin_edges("ionisation_parameter"), [1e-3, 1e-3]
+        )
+
+    def test_negative_axis_has_no_bin_up_to_zero(self, test_grid):
+        """A distribution on a negative axis stops at its last point.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = self._stars(
+            test_grid,
+            slope=[-3.0, -2.0, -1.0],
+            slope_dist=Dist.Normal(-2.0, 0.3),
+        )
+        edges = stars.get_bin_edges("slope")
+        assert edges[0] == -3.0 and edges[-1] == -1.0
+
+    def test_scaled_dimensionless_units_are_applied(self, test_grid):
+        """An axis in a scaled dimensionless unit is stored as fractions.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = self._stars(
+            test_grid,
+            covering_fraction=unyt_array([10.0, 50.0], "percent"),
+            covering_fraction_dist=[1.0, 1.0],
+        )
+        np.testing.assert_allclose(
+            np.unique(stars.get_bin_edges("covering_fraction")), [0.1, 0.5]
+        )
+
+    def test_function_of_age_output_is_left_alone(self, test_grid):
+        """The array a function of age returns keeps its units.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        value = np.array([2e8]) * m**-3
+        self._stars(
+            test_grid,
+            hydrogen_density=np.array([1e2, 1e3]) * cm**-3,
+            hydrogen_density_dist=lambda ages: value,
+        )
+        assert value.units == m**-3 and value.value[0] == 2e8
 
     def test_value_without_distribution_is_an_attribute(self, test_grid):
         """An argument without a distribution is an attribute, not an axis.
@@ -4079,6 +4218,27 @@ class TestAxisInterface:
                 "log10ionisation_parameter": [-2.0],
                 "log10ionisation_parameter_dist": [1.0],
             },
+            {
+                "ionisation_parameter": [1e-3, 1e-2],
+                "ionisation_parameter_dist": [1.0, np.inf],
+            },
+            {
+                "ionisation_parameter": [1e-3, np.nan, 1e-2],
+                "ionisation_parameter_dist": [1.0, 1.0, 1.0],
+            },
+            {
+                "ionisation_parameter": [1e-3, 1e-2],
+                "ionisation_parameter_dist": lambda ages: np.nan,
+            },
+            {
+                "ionisation_parameter": [1e-3, 1e-2],
+                "ionisation_parameter_dist": Dist.Normal(5e-3, 0.0),
+            },
+            {
+                "metallicity": [1e-3, 1e-2],
+                "metallicity_dist": [1.0, 1.0],
+            },
+            {"ionisation_parameter_edges": [1e-3, 1e-2]},
         ],
     )
     def test_bad_axes_raise(self, test_grid, kwargs):
