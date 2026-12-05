@@ -1618,9 +1618,9 @@ class ParametricExtractorBase(Extractor):
             value = get_linear_axis_value(axis, units, model, emitter)
 
             # An axis the emitter isn't binned along can have a value per
-            # population: give each distinct value a zero width bin holding
-            # the masses of the populations with that value (however the
-            # values are shaped, e.g. a column)
+            # population. Each distinct value gets a zero width bin holding
+            # the masses of the populations with that value. We flatten the
+            # values first so a column of them works too
             value = np.ravel(value)
             if (
                 value.size > 1
@@ -1641,10 +1641,10 @@ class ParametricExtractorBase(Extractor):
                     dtype=weight.dtype,
                 )
 
-                # Put each population's masses in the bin of its value
-                # (the even bins, the odd bins between the values stay
-                # empty), through views with this axis next to the
-                # populations
+                # Put each population's masses in the bin of its value.
+                # These are the even bins, the odd bins between the values
+                # stay empty. We do this through views with this axis moved
+                # next to the populations
                 spread_view = np.moveaxis(spread, next_axis + 1, 1)
                 weight_view = np.moveaxis(weight, next_axis + 1, 1)
                 spread_view[np.arange(value.size), 2 * index] = weight_view[

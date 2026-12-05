@@ -371,9 +371,9 @@ def get_linear_axis_value(axis_name, units, model, emitter):
         value = get_param(axis_name, model, None, emitter)
         return 10 ** np.atleast_1d(value)
 
-    # Convert the linear value into the axis' units (scaling a new array,
-    # there is at most a value per population and the caller's quantity must
-    # keep its units)
+    # Convert the linear value into the axis' units. This scales a new array
+    # rather than converting in place, there's at most a value per population
+    # and the caller's quantity must keep its units
     if isinstance(value, (unyt_array, unyt_quantity)):
         value = value.ndview * get_attr_unit_conversion(value.units, units)
     return np.atleast_1d(value)

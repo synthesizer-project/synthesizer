@@ -54,7 +54,9 @@ from synthesizer.utils.util_funcs import get_attr_unit_conversion
 SFZH_SUBDIVISIONS = 8
 
 # The number of pieces each age bin is split into to average an age dependent
-# distribution (e.g. Z(t)) over the mass formed within the bin
+# distribution (e.g. Z(t)) over the mass formed within the bin. With 8 the
+# average is within 1% for typical (fine) age bins, but a sharp step inside
+# one wide age bin can be off by around 6%.
 AGE_DEPENDENCE_SAMPLES = 8
 
 # The bound used for an open end of a mask's range. The extensions are
@@ -311,27 +313,29 @@ class Stars(StarsComponent):
                 model).
 
                 To instead distribute the mass along such an axis, pass the
-                axis (the increasing points defining it, like log10ages and
-                metallicities, named linearly, e.g. ionisation_parameter
-                not log10ionisation_parameter, and stored as an attribute
-                as they are) together with <axis>_dist, the distribution
-                along it (like sf_hist and metal_dist). The distribution is
+                points defining the axis together with <axis>_dist, the
+                distribution along it (just like log10ages and sf_hist).
+                The axis is named linearly (ionisation_parameter, not
+                log10ionisation_parameter), its points must be increasing
+                and they are stored as an attribute. The distribution is
                 either:
-                    - An array of the weight at each point of the axis
-                      (normalised, so the mass is unchanged).
+                    - An array of the weight at each point of the axis.
+                      These are normalised, so the mass is unchanged.
                     - A distribution object (e.g. Dist.LogNormal), whose
-                      parameters can be functions of age. Weight below the
-                      first point goes in a bin from zero and weight above
-                      the last is dropped, so the points should span the
-                      distribution.
-                    - A function of age returning the value at each age,
-                      which is split linearly between the points either
-                      side of it (so the points should include the grid's,
-                      simplest is to pass the grid's own axis).
-                A value for the axis fixed on the emission model replaces
-                the distribution at extraction.
-                Each is combined with the age and metallicity bins as an
-                outer product (use from_binned for a joint distribution).
+                      parameters can be functions of age. The points should
+                      span the distribution, weight below the first point
+                      goes in a bin from zero and weight above the last is
+                      dropped.
+                    - A function of age returning the value at each age.
+                      Each value is split linearly between the points
+                      either side of it, so the points should include the
+                      grid's (simplest is to pass the grid's own axis). It
+                      is called once with every age (a unyt_array), so it
+                      must be vectorised.
+                Each distribution is combined with the age and metallicity
+                bins as an outer product (use from_binned for a joint
+                distribution). A value for the axis fixed on the emission
+                model replaces the distribution at extraction.
 
         Raises:
             InconsistentArguments:
@@ -771,6 +775,8 @@ class Stars(StarsComponent):
         # the mass formed in each age bin, so it differs between age bins
         dist = self.metal_dist_func
         if dist is not None and dist.depends_on_age:
+            # Sample the ages within each age bin, along with the fraction
+            # of the bin's mass formed at each
             metals = np.asarray(self.metallicities, dtype=np.float64)
             ages, weights = self._get_age_samples(age_edges, self.sf_hist_func)
             if dist.name == "DeltaConstant":
@@ -796,17 +802,24 @@ class Stars(StarsComponent):
                         ]
                     )
                 )
+
+                # Put each sample's metallicity on the points and average
+                # over the samples in each age bin
                 metal_edges = np.repeat(points, 2)
                 metal_weights = self._average_over_samples(
                     self._deposit_on_points(values, points),
                     weights,
                 )
             else:
+                # Any other distribution is integrated over fine bins of
+                # the axis at each sample's age, then averaged
                 metal_edges = self._get_fine_edges(metals)
                 metal_weights = self._average_over_samples(
                     self._get_sample_bin_weights(dist, ages, metal_edges),
                     weights,
                 )
+
+            # Each age bin now has its own metallicity weights
             edges = {"ages": age_edges, "metallicities": metal_edges}
             return edges, (age_masses[:, None] * metal_weights)[None]
 
@@ -887,7 +900,10 @@ class Stars(StarsComponent):
                 The (n_age_bins, n_bins) average weights, each row
                 normalised.
         """
+        # Sum the samples in each age bin, weighted by the mass in each
         average = np.einsum("aib,ai->ab", sample_weights, weights)
+
+        # Normalise each age bin (any without weight are left at zero)
         total = np.sum(average, axis=1, keepdims=True)
         return average / np.where(total > 0, total, 1.0)
 
@@ -1031,18 +1047,11 @@ class Stars(StarsComponent):
                 The existing bin masses.
             axes (dict):
                 The (points, distribution) of each new axis keyed by its
-                (linear) name (see _pop_axis_dists). The points are the
-                increasing values defining the axis (with or without
-                units), and the distribution is one of: the weight at each
-                point (zero width bins at the points), a distribution with
-                a get_bin_weights(edges) method (e.g. a Dist, integrated
-                over fine bins between the points), or a function of age
-                returning the value at each age (split linearly between the
-                points). Weights are normalised, so the mass is unchanged.
-                Functions of age and distributions that depend on age are
-                averaged over the mass formed in each age bin. A function
-                of age is called once with the ages of every sample (a
-                unyt_array), so it must be vectorised.
+                (linear) name (see _pop_axis_dists). The distribution is
+                the weight at each point, a distribution object or a
+                function of age (see Stars for what each means). Anything
+                that depends on age is averaged over the mass formed in
+                each age bin.
             units (dict):
                 The units of the existing edges keyed by axis name (ages
                 default to yr).
@@ -1101,10 +1110,12 @@ class Stars(StarsComponent):
             # differs between age bins, so it is averaged over the mass
             # formed in each
             if callable(dist) or getattr(dist, "depends_on_age", False):
+                # Get the age samples if we don't have them yet
                 if samples is None:
                     samples = age_samples()
                 ages, sample_weights = samples
                 if callable(dist):
+                    # Evaluate the function at every sample's age
                     values = dist(ages * yr)
                     if isinstance(values, unyt_array):
                         # Scale into the axis' units, leaving the returned
@@ -1121,13 +1132,19 @@ class Stars(StarsComponent):
                             f"The {axis} function of age returned NaN or "
                             "infinite values."
                         )
+
+                    # Split each value between the points either side of it
                     per_sample = cls._deposit_on_points(values, points)
                     axis_edges = np.repeat(points, 2)
                 else:
+                    # A distribution is integrated over fine bins of the
+                    # axis at each sample's age
                     axis_edges = cls._get_fine_edges(points)
                     per_sample = cls._get_sample_bin_weights(
                         dist, ages, axis_edges
                     )
+
+                # Average over the samples in each age bin
                 age_weights = cls._average_over_samples(
                     per_sample, sample_weights
                 )
@@ -1173,6 +1190,9 @@ class Stars(StarsComponent):
                         "the axis, a distribution (e.g. Dist.LogNormal) or "
                         f"a function of age, got {type(dist).__name__}."
                     ) from None
+
+                # We need a weight for every point, each point then becomes
+                # a zero width bin holding its weight
                 if weights.shape != points.shape:
                     raise exceptions.InconsistentArguments(
                         f"Got {axis} weights with shape {weights.shape} "
@@ -1263,9 +1283,7 @@ class Stars(StarsComponent):
                 for e in axis_edges
             ]
 
-        # Dimensionless edges are treated as unitless, so they can be masked
-        # and combined with unitless values (scaling any with a
-        # dimensionless unit that isn't 1, e.g. percent)
+        # Make sure we have an array of doubles
         try:
             axis_edges = np.atleast_1d(
                 np.asarray(axis_edges, dtype=np.float64)
@@ -1275,6 +1293,10 @@ class Stars(StarsComponent):
                 "Bin edges must be an array of numbers (with or without "
                 f"units), got {type(axis_edges).__name__}."
             ) from None
+
+        # Dimensionless edges are treated as unitless, so they can be masked
+        # and combined with unitless values. Any with a dimensionless unit
+        # that isn't 1 (e.g. percent) are scaled first
         if axis_units is not None and axis_units.is_dimensionless:
             scale = get_attr_unit_conversion(axis_units, "dimensionless")
             if scale != 1.0:
@@ -2456,6 +2478,8 @@ class Stars(StarsComponent):
             sfzh=np.zeros((len(log10ages), len(metallicities))),
             **kwargs,
         )
+
+        # Store the points defining any axes given with a distribution
         for axis, (points, _) in axes.items():
             stars._set_axis(axis, points)
         stars._set_bins(
@@ -2558,6 +2582,8 @@ class Stars(StarsComponent):
                 raise exceptions.InconsistentAddition(
                     "Stars can only be combined if they have the same axes"
                 )
+
+            # The bins must also be along the same axes in the same units
             if list(other._bin_units.items()) != list(
                 first._bin_units.items()
             ):

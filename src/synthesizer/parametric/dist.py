@@ -20,13 +20,13 @@ Example usage:
         ...
     )
 
-The parameters are plain numbers in the units of the axis. Weight below the
-first point of the axis goes in a bin from zero and weight above the last
-point is dropped, so the points should span the distribution. Any parameter
-can instead be a
-function of the stars' age, called once with the ages of every sample (a
-unyt_array in yr), so it must be vectorised (e.g. use np.exp rather than
-math.exp).
+The parameters are plain numbers in the units of the axis. The points of the
+axis should span the distribution, weight below the first point goes in a bin
+from zero and weight above the last point is dropped.
+
+Any parameter can instead be a function of the stars' age. It is called once
+with the ages of every sample (a unyt_array in yr), so it must be vectorised
+(e.g. use np.exp rather than math.exp).
 """
 
 import numpy as np
@@ -228,6 +228,7 @@ def _check_sigma(sigma):
         InconsistentArguments:
             If the width isn't positive.
     """
+    # Strip any units, then make sure we have a width to work with
     sigma = _to_float(sigma)
     if not np.all(sigma > 0):
         raise exceptions.InconsistentArguments(
