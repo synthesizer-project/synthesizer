@@ -731,7 +731,7 @@ def test_integrated_parametric_unbinned_axis(test_grid):
         stars, model, False
     )
 
-    # The extra axis must be a single collapsed bin on a trailing axis of
+    # The further axis must be a single collapsed bin on a trailing axis of
     # an uncopied view of the masses
     np.testing.assert_array_equal(extracted[2], [0.01, 0.01])
     assert bin_axes == (0, 1, 2)

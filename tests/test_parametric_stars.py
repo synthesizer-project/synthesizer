@@ -3018,7 +3018,7 @@ class TestPopulationEdgeCases:
             )
 
 
-def _write_extra_axis_grid(tmp_path, test_grid, axis, values, units):
+def _write_axis_grid(tmp_path, test_grid, axis, values, units):
     """Write a grid with a third axis and return it.
 
     The incident spectra of the test grid are scaled by a different factor
@@ -3080,7 +3080,7 @@ def u_grid(tmp_path, test_grid):
         Grid:
             The grid with an ionisation parameter axis.
     """
-    return _write_extra_axis_grid(
+    return _write_axis_grid(
         tmp_path,
         test_grid,
         "ionisation_parameter",
@@ -3103,7 +3103,7 @@ def nh_grid(tmp_path, test_grid):
         Grid:
             The grid with a hydrogen density axis.
     """
-    return _write_extra_axis_grid(
+    return _write_axis_grid(
         tmp_path,
         test_grid,
         "hydrogen_density",
@@ -3361,7 +3361,7 @@ class TestGridAxes:
         )
         assert not np.allclose(after, before)
 
-    def test_mask_on_extra_axis(self, u_grid):
+    def test_mask_on_further_axis(self, u_grid):
         """A mask on an extra bin axis keeps only the passing part.
 
         Args:
@@ -3434,7 +3434,7 @@ class TestGridAxes:
         with pytest.raises(exceptions.MissingAttribute):
             self._lnu(stars, u_grid)
 
-    def test_model_value_overrides_extra_axis_by_either_name(self, u_grid):
+    def test_model_value_overrides_axis_by_either_name(self, u_grid):
         """A U fixed on the model replaces the bins along U.
 
         Args:
@@ -3644,7 +3644,7 @@ class TestAgeDependence:
             expected = quad(dist._weight, 0.0, z, points=[0.01], limit=200)[0]
             np.testing.assert_allclose(dist.get_cdf([z])[0], expected)
 
-    def test_age_dependent_extra_axis_matches_particles(self, u_grid):
+    def test_age_dependent_axis_matches_particles(self, u_grid):
         """U(age) along a U axis matches particles carrying U(age).
 
         Args:
