@@ -45,6 +45,7 @@ from synthesizer.galaxy import galaxy
 from synthesizer.galaxy import galaxy as Galaxy  # add a convenient alias
 from synthesizer.grid import Grid
 from synthesizer.instruments import filters
+from synthesizer.photometry_grid import PhotometryGrid
 from synthesizer.utils import art, integrate, plt, stats, util_funcs
 from synthesizer.utils.operation_timers import timed
 from synthesizer.utils.precision import (
@@ -61,6 +62,7 @@ __all__ = [
     "stats",
     "util_funcs",
     "Grid",
+    "PhotometryGrid",
     "Sed",
     "galaxy",
     "Galaxy",
