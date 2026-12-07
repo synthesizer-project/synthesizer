@@ -4806,6 +4806,52 @@ class TestPipelineFlushing:
         assert nredone == self.NGAL - self.NCRASH + 1
         self._assert_files_match(expected, resumed)
 
+    def test_resume_keeps_fallback_segments(
+        self, run_pipeline, tmp_path, monkeypatch
+    ):
+        """Resuming keeps the segments the previous checkpoint needs.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            tmp_path (Path): The directory the runs write to.
+            monkeypatch (MonkeyPatch): Used to crash and count the runs.
+        """
+        from synthesizer.pipeline import checkpoint
+
+        # Crash a checkpointed run just after its segments were merged, so
+        # the previous checkpoint references segments the latest doesn't
+        monkeypatch.setattr(checkpoint, "_MAX_SEGMENTS", self.NCRASH)
+        expected = run_pipeline("expected.hdf5")
+        self._crash(run_pipeline, monkeypatch)
+
+        def _crashing_unpack(pipeline, gal):
+            """Fail to unpack a galaxy.
+
+            Args:
+                pipeline (Pipeline): The pipeline unpacking the galaxy.
+                gal (Galaxy): The galaxy to unpack.
+
+            Raises:
+                RuntimeError: Always.
+            """
+            raise RuntimeError("Simulated crash")
+
+        # Resume, crashing again before the next checkpoint is written
+        with monkeypatch.context() as m:
+            m.setattr(Pipeline, "_unpack_results", _crashing_unpack)
+            with pytest.raises(RuntimeError, match="Simulated crash"):
+                run_pipeline("ckpt.hdf5", checkpoint_interval=0, resume=True)
+
+        # The previous checkpoint must still be there to fall back on if
+        # the latest breaks
+        (tmp_path / "ckpt.ckpt.hdf5").write_bytes(b"garbage")
+        resumed, nredone = self._resume(run_pipeline, monkeypatch)
+        assert nredone == self.NGAL - self.NCRASH + 1
+        self._assert_files_match(expected, resumed)
+
+        # Nothing is left behind once the run is written
+        assert [p.name for p in tmp_path.glob("ckpt.*")] == ["ckpt.hdf5"]
+
     def test_resume_without_checkpoint(self, run_pipeline, tmp_path):
         """Resuming with nothing to resume from starts from scratch.
 

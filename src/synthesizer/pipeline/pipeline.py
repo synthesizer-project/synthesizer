@@ -930,10 +930,10 @@ class Pipeline:
         for path in (ckpt, f"{ckpt}.prev"):
             try:
                 state = checkpoint.read_checkpoint(path)
+                if all(os.path.exists(seg) for seg, _ in state["segments"]):
+                    return int(state["attrs"]["n_done"])
             except Exception:
                 continue
-            if all(os.path.exists(seg) for seg, _ in state["segments"]):
-                return int(state["attrs"]["n_done"])
 
         return 0
 
@@ -5253,10 +5253,29 @@ class Pipeline:
             if state is not None
             else set()
         )
+
+        # ... except the segments only the previous checkpoint references
+        # (those merged away by the latest), which it needs while it is
+        # our fallback. Like any merged away, they go once the next
+        # checkpoint is written.
+        if state is not None and path == ckpt:
+            try:
+                prev = checkpoint.read_checkpoint(f"{ckpt}.prev")
+                self._stale_segments = [
+                    p
+                    for p, _ in prev["segments"]
+                    if os.path.basename(p) not in keep
+                ]
+            except Exception:
+                pass
+            keep.update(os.path.basename(p) for p in self._stale_segments)
+
+        # Remove the rest (only ever our numbered segments, or what is
+        # left of one being merged)
         stem, ext = os.path.splitext(filepath)
-        for path in glob.glob(f"{glob.escape(stem)}.seg*{ext}*"):
-            if os.path.basename(path) not in keep:
-                os.remove(path)
+        for seg in glob.glob(f"{glob.escape(stem)}.seg[0-9]*{ext}*"):
+            if os.path.basename(seg) not in keep:
+                os.remove(seg)
 
         # Without a checkpoint we have nothing to restore
         if state is None:
