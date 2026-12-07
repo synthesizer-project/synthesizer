@@ -2439,7 +2439,22 @@ class DraineLiGrainCurves(AttenuationLaw):
         Returns:
             np.ndarray
                 tau(lam) / tau(V), shaped as in get_tau_at_lam.
+
+        Raises:
+            InconsistentArguments:
+                If the grid does not cover the V band (5500 Angstrom).
         """
+        # The normalisation needs the V band; outside the grid tau(V) would
+        # be zero and every curve would come out as zero
+        grid_lam = self.grid.lam.to("Angstrom").ndview
+        if not grid_lam[0] <= 5500.0 <= grid_lam[-1]:
+            raise exceptions.InconsistentArguments(
+                f"{self.grid.grid_name} ({grid_lam[0]:g} - "
+                f"{grid_lam[-1]:g} Angstrom) does not cover the V band "
+                "(5500 Angstrom), so the curve cannot be normalised there. "
+                "Use get_tau_at_lam for the unnormalised optical depth."
+            )
+
         tau_lam = self.get_tau_at_lam(lam, **params)
         tau_V = self.get_tau_at_lam(5500 * angstrom, **params)
 

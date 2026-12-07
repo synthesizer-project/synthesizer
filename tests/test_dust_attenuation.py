@@ -27,6 +27,7 @@ def _write_opacity_grid(
     kappa,
     materials=("silicate",),
     opacity_units="cm**2/g",
+    lams=LAMS,
 ):
     """Write a minimal mass-opacity grid in the Grid layout.
 
@@ -38,6 +39,7 @@ def _write_opacity_grid(
         materials (tuple): The materials (datasets) to write.
         opacity_units (str/None): The Model attribute opacity_units, or
             None to leave it out.
+        lams (np.ndarray): The wavelengths in Angstrom.
     """
     with h5py.File(path, "w") as hdf:
         hdf.attrs["axes"] = np.array(list(axes), dtype=object)
@@ -49,7 +51,7 @@ def _write_opacity_grid(
             dset = group.create_dataset(name, data=np.asarray(values))
             dset.attrs["Units"] = units
             dset.attrs["log_on_read"] = log
-        wav = hdf.create_dataset("wavelength", data=LAMS)
+        wav = hdf.create_dataset("wavelength", data=lams)
         wav.attrs["Units"] = "Angstrom"
         for curve_type, scale in (("extinction", 1.0), ("attenuation", 0.5)):
             curves = hdf.create_group(f"{curve_type}_curves")
@@ -933,6 +935,50 @@ def test_draine_li_wavelength_cache_is_bounded(lognormal_grid):
         curve.get_tau_at_lam(lam_init, **column),
         _tau(np.array([2.5e4, 1.5e4]), 0.1),
     )
+
+
+def test_draine_li_get_tau_needs_the_v_band(lognormal_grid):
+    """get_tau raises without the V band; zero columns still give zero."""
+    populations = {
+        "silicate": {
+            "names": ["main"],
+            "grain_size": 0.01,
+            "grain_size_sigma": 0.5,
+        }
+    }
+    column = 0.1 * Msun / pc**2
+
+    # The test grid covers 1000 - 3000 Angstrom, so not the V band, and
+    # every call raises (not only the first, uncached one)
+    curve = DraineLiGrainCurves(_grid(lognormal_grid), populations)
+    for _ in range(2):
+        with pytest.raises(exceptions.InconsistentArguments, match="V band"):
+            curve.get_tau(LAMS * angstrom, sigmalos_silicate_main=column)
+    np.testing.assert_allclose(
+        curve.get_tau_at_lam(LAMS * angstrom, sigmalos_silicate_main=column),
+        _tau(KAPPA, 0.1),
+    )
+
+    # With the V band, curves are normalised there and zero columns give
+    # zero
+    lams = np.array([1000.0, 5500.0, 10000.0])
+    path = lognormal_grid.with_name("v_band_grid.hdf5")
+    _write_opacity_grid(
+        path,
+        {
+            "grain_size": ([0.01, 0.1], "um", True),
+            "grain_size_sigma": ([0.5, 1.0], "dimensionless", False),
+        },
+        _lognormal_kappa(),
+        lams=lams,
+    )
+    curve = DraineLiGrainCurves(_grid(path), populations)
+    tau = curve.get_tau(
+        lams * angstrom,
+        sigmalos_silicate_main=np.array([1.0, 0.0]) * column,
+    )
+    np.testing.assert_allclose(tau[0], KAPPA / KAPPA[1])
+    np.testing.assert_array_equal(tau[1], 0.0)
 
 
 class TestParameterApplicationIsIsolated:
