@@ -905,6 +905,34 @@ class Pipeline:
         return get_full_memory(self.io_buffers.outputs) / (1024**2)
 
     @property
+    def n_galaxies_done(self):
+        """Return how many of this rank's galaxies a resumed run will skip.
+
+        This reads the checkpoint left by a previous run (falling back to
+        the previous checkpoint if the latest is damaged), so the galaxies
+        already done need not be loaded again: add_galaxies can be given
+        only the galaxies after them.
+
+        Returns:
+            int: The number of galaxies at the start of this rank's
+                galaxies that are already done (0 if we aren't resuming
+                or there is no checkpoint).
+        """
+        # Without resuming every galaxy is done again
+        if not self._resume:
+            return 0
+
+        # Take the newest checkpoint we can read
+        ckpt = checkpoint.checkpoint_path(self.io_helper.filepath)
+        for path in (ckpt, f"{ckpt}.prev"):
+            try:
+                return int(checkpoint.read_checkpoint(path)["attrs"]["n_done"])
+            except Exception:
+                continue
+
+        return 0
+
+    @property
     def galaxies_memory_usage(self):
         """Return the memory usage of the galaxies loaded into the Pipeline.
 
@@ -5060,24 +5088,34 @@ class Pipeline:
             self._max_npart,
         )
 
-        # The galaxies are identified by what we already know of them
-        # without computing anything, in order
+        # The galaxies are each identified by what we already know of them
+        # without computing anything, in order (one hash each, since a
+        # resumed run may only be given those still to do, see
+        # n_galaxies_done)
         # ponytail: names, redshifts and counts only, hash the particle
         # data if swapped lookalike galaxies ever need catching (costs a
         # pass over every array at each launch)
-        galaxies = [
-            (
-                getattr(gal, "name", None),
-                gal.redshift,
-                getattr(gal.stars, "nstars", None),
-                getattr(gal.black_holes, "nbh", None),
-            )
-            for gal in self.galaxies
-        ]
+        galaxies = np.array(
+            [
+                int(
+                    checkpoint.fingerprint(
+                        (
+                            getattr(gal, "name", None),
+                            gal.redshift,
+                            getattr(gal.stars, "nstars", None),
+                            getattr(gal.black_holes, "nbh", None),
+                        )
+                    )[:16],
+                    16,
+                )
+                for gal in self.galaxies
+            ],
+            dtype=np.uint64,
+        )
 
         return {
             "config": checkpoint.fingerprint(config),
-            "galaxies": checkpoint.fingerprint(galaxies),
+            "galaxies": galaxies,
         }
 
     def _open_segment(self):
@@ -5114,6 +5152,24 @@ class Pipeline:
             n_done = self._restore_checkpoint()
         except Exception as e:
             error = e
+
+        # A resumed run may only have been given the galaxies still to do,
+        # so recount the galaxies from what each rank started with (which
+        # restoring a checkpoint has set). Each galaxy's position in the
+        # full set seeds its noise, so the offsets must be as they were.
+        counts = [self.n_galaxies_local]
+        if self.using_mpi:
+            counts = self.comm.allgather(self.n_galaxies_local)
+        offset = sum(counts[: self.rank])
+        if error is None and n_done > 0 and offset != self.n_galaxies_offset:
+            error = exceptions.InconsistentArguments(
+                f"The checkpoint has n_galaxies_offset="
+                f"{self.n_galaxies_offset} but this run has {offset} (the "
+                "galaxies must be split over the ranks as they were)."
+            )
+        self.n_galaxies_per_rank = counts
+        self.n_galaxies = sum(counts)
+        self.n_galaxies_offset = offset
         if self.using_mpi and any(self.comm.allgather(error is not None)):
             raise error or RuntimeError(
                 "Resuming from a checkpoint failed on another rank."
@@ -5231,8 +5287,15 @@ class Pipeline:
             default=-1,
         )
 
-        # Drop the galaxies already done
-        self.galaxies = self.galaxies[n_done:]
+        # Drop the galaxies already done if we were given them again (we
+        # may only have been given those still to do), and count the
+        # galaxies as the original run did. We keep the checkpoint's hashes
+        # since any galaxies we weren't given can't be hashed again.
+        self._fingerprints["galaxies"] = state["fingerprints"]["galaxies"]
+        if len(self.galaxies) == int(attrs["n_galaxies_local"]):
+            self.galaxies = self.galaxies[n_done:]
+        self.n_galaxies_local = int(attrs["n_galaxies_local"])
+        self.n_galaxies_offset = int(attrs["n_galaxies_offset"])
         self._print(
             f"Resuming from {path} after {n_done} galaxies "
             f"({attrs['status']})."
@@ -5250,29 +5313,44 @@ class Pipeline:
             InconsistentArguments:
                 If the checkpoint was written by a different run.
         """
-        # The galaxies must be partitioned over the ranks as they were
+        # The galaxies must be split over the same number of ranks
         attrs = state["attrs"]
-        expected = {
-            "nranks": self.size,
-            "n_galaxies_local": self.n_galaxies_local,
-            "n_galaxies_offset": self.n_galaxies_offset,
-        }
-        for key, value in expected.items():
-            if attrs[key] != value:
-                raise exceptions.InconsistentArguments(
-                    f"The checkpoint has {key}={attrs[key]} but this run "
-                    f"has {value}."
-                )
+        if attrs["nranks"] != self.size:
+            raise exceptions.InconsistentArguments(
+                f"The checkpoint has nranks={attrs['nranks']} but this run "
+                f"has {self.size}."
+            )
 
-        # The run must be doing the same things to the same galaxies
-        for key, value in self._fingerprints.items():
-            if state["fingerprints"][key] != value:
-                raise exceptions.InconsistentArguments(
-                    f"The checkpoint was written for different {key} "
-                    "(the signalled operations, emission model, "
-                    "instruments or the galaxies and their order must "
-                    "match)."
-                )
+        # We must have been given every galaxy again, or only those still
+        # to do
+        n_local = int(attrs["n_galaxies_local"])
+        n_left = n_local - int(attrs["n_done"])
+        n_given = len(self.galaxies)
+        if n_given not in (n_local, n_left):
+            raise exceptions.InconsistentArguments(
+                f"The checkpoint needs all {n_local} of this rank's "
+                f"galaxies, or only the {n_left} still to do, but this run "
+                f"has {n_given}."
+            )
+
+        # The run must be doing the same things...
+        if state["fingerprints"]["config"] != self._fingerprints["config"]:
+            raise exceptions.InconsistentArguments(
+                "The checkpoint was written for a different configuration "
+                "(the signalled operations, emission model and instruments "
+                "must match)."
+            )
+
+        # ... to the same galaxies (any we weren't given again are at the
+        # start and can't be checked)
+        if (
+            state["fingerprints"]["galaxies"][n_local - n_given :]
+            != self._fingerprints["galaxies"]
+        ).any():
+            raise exceptions.InconsistentArguments(
+                "The checkpoint was written for different galaxies (the "
+                "galaxies and their order must match)."
+            )
 
         # The galaxies already done must still be on disk
         for path, _ in state["segments"]:

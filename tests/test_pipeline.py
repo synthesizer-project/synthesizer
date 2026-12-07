@@ -4455,7 +4455,8 @@ class TestPipelineFlushing:
                     assert (tmp_path / name.decode()).exists()
 
                 # It holds what a resumed run needs to carry on
-                assert set(hdf["Fingerprint"].attrs) == {"config", "galaxies"}
+                assert set(hdf["Fingerprint"].attrs) == {"config"}
+                assert hdf["Fingerprint/galaxies"].shape == (self.NGAL,)
                 assert "avg" in hdf["CosmicSED/Lnu/Stars"]
                 assert sum(hdf["OpCounts"].attrs.values()) > 0
 
@@ -4696,6 +4697,61 @@ class TestPipelineFlushing:
         self._assert_files_match(expected, resumed)
         assert self._run_files(tmp_path, "ckpt.hdf5") == []
 
+    def test_resume_without_loading_done_galaxies(
+        self, run_pipeline, make_galaxies, monkeypatch
+    ):
+        """A resumed run can be given only the galaxies still to do.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            make_galaxies (callable): Makes the galaxies to run.
+            monkeypatch (MonkeyPatch): Used to crash and count the runs.
+        """
+        # Get the reference file, then crash a checkpointed run
+        expected = run_pipeline("expected.hdf5")
+        self._crash(run_pipeline, monkeypatch)
+
+        # Resume with only the galaxies the Pipeline says are left
+        n_done = []
+        resumed, nredone = self._resume(
+            run_pipeline,
+            monkeypatch,
+            galaxies=make_galaxies()[self.NCRASH :],
+            before_run=lambda pipeline: n_done.append(
+                pipeline.n_galaxies_done
+            ),
+        )
+        assert n_done == [self.NCRASH]
+        assert nredone == self.NGAL - self.NCRASH
+        self._assert_files_match(expected, resumed)
+
+    @pytest.mark.parametrize("nskip", [1, 4])
+    def test_resume_rejects_wrong_number_of_galaxies(
+        self, run_pipeline, make_galaxies, monkeypatch, nskip
+    ):
+        """Resuming needs every galaxy, or exactly those still to do.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            make_galaxies (callable): Makes the galaxies to run.
+            monkeypatch (MonkeyPatch): Used to crash the first run.
+            nskip (int): The number of galaxies left out, fewer or more
+                than the checkpoint has done.
+        """
+        # Crash a checkpointed run
+        self._crash(run_pipeline, monkeypatch)
+
+        # Leave out the wrong number of galaxies
+        with pytest.raises(
+            exceptions.InconsistentArguments, match="still to do"
+        ):
+            run_pipeline(
+                "ckpt.hdf5",
+                checkpoint_interval=0,
+                resume=True,
+                galaxies=make_galaxies()[nskip:],
+            )
+
     def test_resume_falls_back_to_prev(
         self, run_pipeline, tmp_path, monkeypatch
     ):
@@ -4935,10 +4991,14 @@ class TestPipelineFlushing:
         )
 
         # Pretend another rank restored a checkpoint with a different seed
-        # (the first allgather shares the errors, the second the seeds)
+        # (the allgathers share the galaxy counts, the errors and the seeds)
         pipeline.using_mpi = True
         pipeline.comm = MagicMock()
-        pipeline.comm.allgather.side_effect = [[False, False], [None, 42]]
+        pipeline.comm.allgather.side_effect = [
+            [0, 0],
+            [False, False],
+            [None, 42],
+        ]
 
         # We have no checkpoint, but must carry on with their seed
         assert pipeline._load_checkpoint() == 0

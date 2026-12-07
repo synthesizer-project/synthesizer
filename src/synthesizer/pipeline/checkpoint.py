@@ -185,7 +185,9 @@ def write_checkpoint(path, attrs, fingerprints, segments, nested, op_counts):
     Args:
         path (str): The path of the checkpoint.
         attrs (dict): The scalar state of the run (written as root attrs).
-        fingerprints (dict): Hashes of the run's configuration and inputs.
+        fingerprints (dict): Hashes of the run's configuration and inputs
+            (arrays of hashes are written as datasets, they can be too big
+            for an attribute).
         segments (list of tuple): The (path, number of rows) of each closed
             segment holding the galaxies done so far.
         nested (dict): Nested dictionaries of running state (e.g. cosmic
@@ -198,7 +200,12 @@ def write_checkpoint(path, attrs, fingerprints, segments, nested, op_counts):
     with h5py.File(tmp, "w") as hdf:
         # Write the scalar state and the fingerprints of the run
         hdf.attrs.update(attrs)
-        hdf.create_group("Fingerprint").attrs.update(fingerprints)
+        fp_group = hdf.create_group("Fingerprint")
+        for key, value in fingerprints.items():
+            if isinstance(value, np.ndarray):
+                fp_group.create_dataset(key, data=value)
+            else:
+                fp_group.attrs[key] = value
 
         # Segments are referenced by name relative to the checkpoint
         seg_group = hdf.create_group("Segments")
@@ -245,7 +252,10 @@ def read_checkpoint(path):
         rows = hdf["Segments/Rows"][()]
         return {
             "attrs": dict(hdf.attrs),
-            "fingerprints": dict(hdf["Fingerprint"].attrs),
+            "fingerprints": {
+                **hdf["Fingerprint"].attrs,
+                **{key: dset[()] for key, dset in hdf["Fingerprint"].items()},
+            },
             "segments": [
                 (os.path.join(dirname, name.decode()), int(nrows))
                 for name, nrows in zip(files, rows)
