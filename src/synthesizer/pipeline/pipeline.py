@@ -5287,6 +5287,16 @@ class Pipeline:
         n_done = int(attrs["n_done"])
         self.rng_seed = int(attrs["rng_seed"])
 
+        # The galaxies already done came from the version that wrote the
+        # checkpoint, which may not do what this one does
+        version = attrs.get("synthesizer_version")
+        if version != __version__:
+            warn(
+                f"Resuming a checkpoint written by synthesizer {version} "
+                f"with synthesizer {__version__}. The galaxies already "
+                "done may not be consistent with those still to do."
+            )
+
         # Restore the running state: the cosmic SEDs summed so far and the
         # number of each operation done
         cosmic = state["nested"]["CosmicSED"]

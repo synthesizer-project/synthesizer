@@ -4852,6 +4852,31 @@ class TestPipelineFlushing:
         # Nothing is left behind once the run is written
         assert [p.name for p in tmp_path.glob("ckpt.*")] == ["ckpt.hdf5"]
 
+    def test_resume_warns_about_different_version(
+        self, run_pipeline, tmp_path, monkeypatch
+    ):
+        """Resuming a checkpoint from another version warns but carries on.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            tmp_path (Path): The directory the runs write to.
+            monkeypatch (MonkeyPatch): Used to crash and count the runs.
+        """
+        # Crash a checkpointed run and make its checkpoint look like
+        # another version wrote it
+        expected = run_pipeline("expected.hdf5")
+        self._crash(run_pipeline, monkeypatch)
+        with h5py.File(tmp_path / "ckpt.ckpt.hdf5", "a") as hdf:
+            hdf.attrs["synthesizer_version"] = "0.0.0"
+
+        # The run still picks up where it left off, with a warning
+        with pytest.warns(
+            RuntimeWarning, match="written by synthesizer 0.0.0"
+        ):
+            resumed, nredone = self._resume(run_pipeline, monkeypatch)
+        assert nredone == self.NGAL - self.NCRASH
+        self._assert_files_match(expected, resumed)
+
     def test_resume_without_checkpoint(self, run_pipeline, tmp_path):
         """Resuming with nothing to resume from starts from scratch.
 
