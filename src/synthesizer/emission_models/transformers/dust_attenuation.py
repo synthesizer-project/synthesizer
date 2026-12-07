@@ -1801,12 +1801,16 @@ class DraineLiGrainCurves(AttenuationLaw):
                 "'cm**2/g'). Remake it with syncretize's "
                 "dust/create_dustextcurve_draine_li.py."
             )
-        # Snapshot the grid, so in-place changes to the user's grid (which
-        # rebind its lam and spectra arrays rather than writing into them)
-        # cannot desynchronise the curve from its wavelength cache. This is
-        # shallow: no opacity data is copied.
+        # Snapshot the grid, so in-place changes to the user's grid cannot
+        # desynchronise the curve from its wavelength cache. Those changes
+        # rebind arrays and add, remove or replace entries of the grid's
+        # lists and dicts (spectra, axes and their metadata, e.g. collapse
+        # pops axes) rather than writing into arrays, so the containers are
+        # copied and the arrays are shared: no opacity data is copied.
         self.grid = copy.copy(grid)
-        self.grid.spectra = dict(grid.spectra)
+        for name, value in vars(grid).items():
+            if isinstance(value, (list, dict)):
+                setattr(self.grid, name, copy.copy(value))
         self.populations = populations
         # Default is extinction curves, overriden at the grid level
         self.curve_type = grid._spectra_group or "extinction_curves"

@@ -886,6 +886,21 @@ def test_draine_li_ignores_later_in_place_grid_changes(lognormal_grid):
         curve.get_tau_at_lam(lam_new, **column), expected, rtol=1e-6
     )
 
+    # Collapsing an axis of the user's grid in place leaves the curve's
+    # axes alone, at cached and new wavelengths
+    grid.collapse(
+        "grain_size_sigma", method="nearest", value=1.0, inplace=True
+    )
+    assert curve.grid.axes == ["grain_size", "grain_size_sigma"]
+    np.testing.assert_allclose(
+        curve.get_tau_at_lam(lam_cached, **column), expected
+    )
+    lam_after = np.array([1500.0, 2999.99])
+    np.testing.assert_allclose(
+        curve.get_tau_at_lam(lam_after * angstrom, **column),
+        _tau(np.interp(lam_after, LAMS, KAPPA), 0.1),
+    )
+
 
 def test_draine_li_wavelength_cache_is_bounded(lognormal_grid):
     """The wavelength cache is bounded but keeps the lam given at init."""
