@@ -18,3 +18,4 @@ There is a low-resolution test grid available via the ``synthesizer-download`` c
    grids_modify
    grids_lines
    create_grids
+   photometry_grids
