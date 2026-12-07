@@ -6,7 +6,7 @@ Compare Draine-Li grain attenuation for a CAMELS-IllustrisTNG galaxy. This
 example generates a reprocessed spectrum for a single galaxy, assigns a
 synthetic set of line-of-sight dust mass columns split between small and
 large lognormal silicate and graphite grains, and then applies the
-corresponding attenuation curves by hand.
+corresponding extinction curves by hand.
 """
 
 import sys
