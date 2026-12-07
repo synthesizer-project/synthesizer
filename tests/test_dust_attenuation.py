@@ -701,6 +701,56 @@ def test_draine_li_ignores_later_in_place_grid_changes(lognormal_grid):
     )
 
 
+def test_draine_li_wavelength_cache_is_bounded(lognormal_grid):
+    """The wavelength cache is bounded but keeps the lam given at init."""
+    lam_init = np.array([1500.0, 2500.0]) * angstrom
+    curve = DraineLiGrainCurves(
+        _grid(lognormal_grid),
+        {
+            "silicate": {
+                "names": ["main"],
+                "grain_size": 0.01,
+                "grain_size_sigma": 0.5,
+            }
+        },
+        lam=lam_init,
+    )
+    column = dict(sigmalos_silicate_main=0.1 * Msun / pc**2)
+    init_key = curve._lam_key(lam_init)
+    size = curve._LAM_CACHE_SIZE
+
+    # More distinct wavelength sets than the cache holds
+    lams = [np.array([1000.0 + i, 2000.0]) * angstrom for i in range(size + 3)]
+    for lam in lams:
+        tau = curve.get_tau_at_lam(lam, **column)
+        np.testing.assert_allclose(
+            tau, _tau(np.interp(lam.value, LAMS, KAPPA), 0.1)
+        )
+    assert len(curve._lam_cache) == size + 1
+    assert init_key in curve._lam_cache
+
+    # The oldest sets were evicted, the newest kept, and an evicted set
+    # gives the same result when it is recomputed
+    assert curve._lam_key(lams[0]) not in curve._lam_cache
+    assert curve._lam_key(lams[-1]) in curve._lam_cache
+    np.testing.assert_allclose(
+        curve.get_tau_at_lam(lams[0], **column),
+        _tau(np.interp(lams[0].value, LAMS, KAPPA), 0.1),
+    )
+
+    # A hit refreshes an entry, so it survives the next eviction
+    oldest, second_oldest = [k for k in curve._lam_cache if k != init_key][:2]
+    curve.get_tau_at_lam(np.array(oldest) * angstrom, **column)
+    curve.get_tau_at_lam(np.array([1200.0, 2000.0]) * angstrom, **column)
+    assert oldest in curve._lam_cache
+    assert second_oldest not in curve._lam_cache
+    assert len(curve._lam_cache) == size + 1
+    np.testing.assert_allclose(
+        curve.get_tau_at_lam(lam_init, **column),
+        _tau(np.array([2.5e4, 1.5e4]), 0.1),
+    )
+
+
 class TestParameterApplicationIsIsolated:
     """Test parameters found on a model or emitter don't mutate the curve.
 

@@ -17,6 +17,7 @@ Example usage::
 
 import copy
 import os
+from collections import OrderedDict
 from typing import Dict, Union
 
 import matplotlib.pyplot as plt
@@ -1750,6 +1751,10 @@ class DraineLiGrainCurves(AttenuationLaw):
             "extinction_curves" or "attenuation_curves".
     """
 
+    # The most wavelength sets, besides the one given at initialisation,
+    # whose resampled opacities are kept
+    _LAM_CACHE_SIZE = 8
+
     @timed("DraineLiGrainCurves.__init__")
     def __init__(
         self,
@@ -1842,11 +1847,15 @@ class DraineLiGrainCurves(AttenuationLaw):
                 )
 
         # The resampled grid and the fixed populations' opacities, keyed by
-        # wavelengths
-        self._lam_cache = {}
+        # wavelengths. This is a least recently used cache holding up to
+        # _LAM_CACHE_SIZE entries, plus the entry for lam (if given), which
+        # is never evicted
+        self._lam_cache = OrderedDict()
+        self._pinned_lam_key = None
         if lam is not None:
             self.lam = lam.to("Angstrom")
             self._get_opacities_at_lam(self.lam)
+            self._pinned_lam_key = self._lam_key(self.lam)
 
     def __repr__(self):
         """Return a string representation of the DraineLiGrainCurves object."""
@@ -2071,8 +2080,9 @@ class DraineLiGrainCurves(AttenuationLaw):
                 each fixed population to its opacity at lam, shape (nlam,).
         """
         lam_arr = np.atleast_1d(np.asarray(lam.ndview, dtype=float))
-        key = tuple(lam_arr)
+        key = self._lam_key(lam)
         if key in self._lam_cache:
+            self._lam_cache.move_to_end(key)
             return self._lam_cache[key]
 
         grid_lam = np.asarray(self.grid.lam.to("Angstrom").ndview, float)
@@ -2116,7 +2126,21 @@ class DraineLiGrainCurves(AttenuationLaw):
                 )[0]
 
         self._lam_cache[key] = (grid, kappa_fixed)
+
+        # Evict the least recently used entries beyond the cache size,
+        # keeping the entry for the lam given at initialisation
+        unpinned = [k for k in self._lam_cache if k != self._pinned_lam_key]
+        for old_key in unpinned[
+            : max(0, len(unpinned) - self._LAM_CACHE_SIZE)
+        ]:
+            del self._lam_cache[old_key]
+
         return self._lam_cache[key]
+
+    @staticmethod
+    def _lam_key(lam: unyt_array):
+        """Return the wavelength cache key of lam (Angstrom)."""
+        return tuple(np.atleast_1d(np.asarray(lam.ndview, dtype=float)))
 
     @timed("DraineLiGrainCurves._interpolate_opacities")
     def _interpolate_opacities(
