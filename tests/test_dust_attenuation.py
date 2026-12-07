@@ -7,6 +7,7 @@ import h5py
 import numpy as np
 import pytest
 from unyt import Msun, angstrom, cm, g, nm, pc, um
+from unyt.exceptions import UnitConversionError
 
 from synthesizer import exceptions
 from synthesizer.emission_models.transformers.dust_attenuation import (
@@ -415,6 +416,78 @@ def test_draine_li_raises_next_to_nan_cells(powerlaw_grid):
             LAMS * angstrom,
             sigmalos_silicate_m=0.1 * Msun / pc**2,
             lo=0.005 * um,
+        )
+
+
+def test_draine_li_shared_parameter_in_each_axis_unit(tmp_path):
+    """A parameter used by axes in different units is converted for each."""
+    # grain_size_min in um and grain_size_max in nm (0.01 - 1 um)
+    kappa = np.array([[1.0, 2.0], [np.nan, 4.0]])[..., None] * KAPPA
+    path = tmp_path / "mixed_units_grid.hdf5"
+    _write_opacity_grid(
+        path,
+        {
+            "grain_size_min": ([0.001, 0.1], "um", True),
+            "grain_size_max": ([10.0, 1000.0], "nm", True),
+        },
+        kappa,
+    )
+    grid = _grid(path)
+    column = 0.1 * Msun / pc**2
+    a = 0.05 * um
+    shared = DraineLiGrainCurves(
+        grid,
+        {
+            "silicate": {
+                "names": ["lo", "hi"],
+                "grain_size_min": ["a", 0.001],
+                "grain_size_max": [1000.0, "a"],
+            }
+        },
+    )
+    tau = shared.get_tau_at_lam(
+        LAMS * angstrom,
+        sigmalos_silicate_lo=column,
+        sigmalos_silicate_hi=column,
+        a=a,
+    )
+
+    # The same as each population on its own, where nothing is shared
+    expected = 0.0
+    for name, a_min, a_max in (("lo", "a", 1000.0), ("hi", 0.001, "a")):
+        alone = DraineLiGrainCurves(
+            grid,
+            {
+                "silicate": {
+                    "names": [name],
+                    "grain_size_min": a_min,
+                    "grain_size_max": a_max,
+                }
+            },
+        )
+        expected = expected + alone.get_tau_at_lam(
+            LAMS * angstrom, **{f"sigmalos_silicate_{name}": column, "a": a}
+        )
+    np.testing.assert_allclose(tau, expected, rtol=1e-6)
+
+
+def test_draine_li_shared_parameter_needs_compatible_units(lognormal_grid):
+    """A parameter used for a radius and for sigma is a unit error."""
+    curve = DraineLiGrainCurves(
+        _grid(lognormal_grid),
+        {
+            "silicate": {
+                "names": ["main"],
+                "grain_size": "x",
+                "grain_size_sigma": "x",
+            }
+        },
+    )
+    with pytest.raises(UnitConversionError):
+        curve.get_tau_at_lam(
+            LAMS * angstrom,
+            sigmalos_silicate_main=0.1 * Msun / pc**2,
+            x=0.05 * um,
         )
 
 

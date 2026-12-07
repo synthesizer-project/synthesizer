@@ -2365,11 +2365,16 @@ class DraineLiGrainCurves(AttenuationLaw):
                 np.asarray(column.to(Msun / pc**2).ndview, dtype=float)
             )
 
-        # Per-particle size parameters, in grid units
+        # Per-particle size parameters, in grid units. A parameter can be
+        # used by several axes, so it is converted to the units of each
+        # (keyed by name and units, sharing a conversion where they agree)
         strings = {}
         for _, pop in active:
             for axis, value in pop["values"].items():
-                if not isinstance(value, str) or value in strings:
+                if not isinstance(value, str):
+                    continue
+                key = (value, self.grid._axes_units[axis])
+                if key in strings:
                     continue
                 if value not in params:
                     raise exceptions.MissingArgument(
@@ -2377,9 +2382,7 @@ class DraineLiGrainCurves(AttenuationLaw):
                         f"{axis} of {pop['material']} population "
                         f"{pop['name']}."
                     )
-                strings[value] = self._as_values(
-                    params[value], self.grid._axes_units[axis]
-                )
+                strings[key] = self._as_values(params[value], key[1])
 
         sizes = {v.size for v in (*columns.values(), *strings.values())}
         nparticles = max(sizes)
@@ -2404,7 +2407,9 @@ class DraineLiGrainCurves(AttenuationLaw):
 
             values = {
                 axis: np.broadcast_to(
-                    strings[value] if isinstance(value, str) else value,
+                    strings[(value, self.grid._axes_units[axis])]
+                    if isinstance(value, str)
+                    else value,
                     (nparticles,),
                 )
                 for axis, value in pop["values"].items()
