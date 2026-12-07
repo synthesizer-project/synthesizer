@@ -2345,6 +2345,9 @@ class DraineLiGrainCurves(AttenuationLaw):
                 otherwise (N_lambda,).
         """
         params = self._gather_params(params)
+        # Only all-scalar parameters give a single curve; any array, even of
+        # length one, keeps the particle dimension
+        squeeze = all(np.ndim(value) == 0 for value in params.values())
         active = [
             (i, pop)
             for i, pop in enumerate(self._populations)
@@ -2421,7 +2424,7 @@ class DraineLiGrainCurves(AttenuationLaw):
             kappa = self._interpolate_opacities(grid, pop, values, valid)
             tau += column[:, np.newaxis] * kappa
 
-        if tau.shape[0] == 1:
+        if squeeze:
             return tau[0]
         return tau
 

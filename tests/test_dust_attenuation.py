@@ -831,6 +831,34 @@ def test_draine_li_grid_precision(lognormal_grid, precision):
             )
 
 
+def test_draine_li_keeps_the_particle_dimension(lognormal_grid):
+    """Length-one arrays give (1, nlam); only scalars give (nlam,)."""
+    curve = DraineLiGrainCurves(
+        _grid(lognormal_grid),
+        {
+            "silicate": {
+                "names": ["main"],
+                "grain_size": "a",
+                "grain_size_sigma": 0.5,
+            }
+        },
+    )
+    column = 0.1 * Msun / pc**2
+    lam = LAMS * angstrom
+    scalar = curve.get_tau_at_lam(
+        lam, sigmalos_silicate_main=column, a=0.01 * um
+    )
+    assert scalar.shape == (LAMS.size,)
+    np.testing.assert_allclose(scalar, _tau(KAPPA, 0.1))
+    for params in (
+        dict(sigmalos_silicate_main=np.array([1.0]) * column, a=0.01 * um),
+        dict(sigmalos_silicate_main=column, a=np.array([0.01]) * um),
+    ):
+        tau = curve.get_tau_at_lam(lam, **params)
+        assert tau.shape == (1, LAMS.size)
+        np.testing.assert_allclose(tau[0], scalar)
+
+
 def test_draine_li_zero_outside_wavelength_range(lognormal_grid):
     """Wavelengths outside the grid warn and get no optical depth."""
     curve = DraineLiGrainCurves(
