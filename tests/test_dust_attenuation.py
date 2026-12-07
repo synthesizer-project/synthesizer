@@ -722,6 +722,40 @@ def test_draine_li_interpolates_linearly_in_wavelength(lognormal_grid):
         )
 
 
+@pytest.mark.parametrize("precision", [np.float32, np.float64])
+def test_draine_li_grid_precision(lognormal_grid, precision):
+    """Grids loaded at either precision work, keeping their precision."""
+    grid = _grid(lognormal_grid, use_precision=precision)
+    populations = {
+        "silicate": {
+            "names": ["fixed", "free"],
+            "grain_size": [0.01, "a"],
+            "grain_size_sigma": 0.5,
+        }
+    }
+    column = 0.1 * Msun / pc**2
+    params = dict(
+        sigmalos_silicate_fixed=column,
+        sigmalos_silicate_free=np.array([1.0, 1.0]) * column,
+        a=np.array([0.01, 0.1]) * um,
+    )
+    # Fixed populations interpolate at construction, on the native
+    # wavelengths, and both kinds at resampled ones
+    for lam in (None, np.array([1500.0, 2500.0]) * angstrom):
+        curve = DraineLiGrainCurves(grid, populations, lam=lam)
+        for at in (LAMS * angstrom, np.array([1500.0, 2500.0]) * angstrom):
+            kappa = np.interp(at.value, LAMS, KAPPA)
+            tau = curve.get_tau_at_lam(at, **params)
+            np.testing.assert_allclose(
+                tau, [_tau(2 * kappa, 0.1), _tau(3 * kappa, 0.1)], rtol=1e-6
+            )
+            resampled, _ = curve._get_opacities_at_lam(at)
+            assert all(
+                spectra.dtype == precision
+                for spectra in resampled.spectra.values()
+            )
+
+
 def test_draine_li_zero_outside_wavelength_range(lognormal_grid):
     """Wavelengths outside the grid warn and get no optical depth."""
     curve = DraineLiGrainCurves(

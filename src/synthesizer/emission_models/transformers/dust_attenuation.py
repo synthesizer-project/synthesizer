@@ -2098,7 +2098,8 @@ class DraineLiGrainCurves(AttenuationLaw):
         grid = copy.copy(self.grid)
         # Interpolate the grid's opacities to the requested wavelengths,
         # here we want to get the shape of the opacity arrays at the requested
-        # wavelengths, so we use linear interpolation, not spectres
+        # wavelengths, so we use linear interpolation, not spectres. The
+        # resampled opacities keep the grid's precision
         grid.spectra = {
             spectra_id: np.ascontiguousarray(
                 interpolate.interp1d(
@@ -2108,7 +2109,8 @@ class DraineLiGrainCurves(AttenuationLaw):
                     kind="linear",
                     bounds_error=False,
                     fill_value=0.0,
-                )(lam_arr)
+                )(lam_arr),
+                dtype=spectra.dtype,
             )
             for spectra_id, spectra in self.grid.spectra.items()
         }
@@ -2173,6 +2175,10 @@ class DraineLiGrainCurves(AttenuationLaw):
         """
         nparticles = valid.size
         label = f"{pop['material']} population {pop['name']}"
+
+        # The axes, particle values and weights must match the precision
+        # of the opacities (set by the grid's use_precision)
+        dtype = grid.spectra[pop["material"]].dtype
         axis_values, part_values = [], []
         for axis, extract in zip(grid.axes, grid._extract_axes):
             vals = values[axis]
@@ -2188,9 +2194,9 @@ class DraineLiGrainCurves(AttenuationLaw):
                 with np.errstate(divide="ignore", invalid="ignore"):
                     vals = np.log10(vals)
             axis_values.append(
-                np.ascontiguousarray(grid._extract_axes_values[extract], float)
+                np.ascontiguousarray(grid._extract_axes_values[extract], dtype)
             )
-            part_values.append(np.ascontiguousarray(vals, dtype=float))
+            part_values.append(np.ascontiguousarray(vals, dtype=dtype))
 
         # Power-law cutoffs must be ordered. This is checked before the
         # interpolation, which would clamp reversed cutoffs outside the
@@ -2242,12 +2248,11 @@ class DraineLiGrainCurves(AttenuationLaw):
                     f"{grid.grid_name}; they are clamped to the axis edges."
                 )
 
-        dtype = grid.spectra[pop["material"]].dtype
         kappa = compute_particle_seds(
             grid.spectra[pop["material"]],
             tuple(axis_values),
             tuple(part_values),
-            np.ones(nparticles),
+            np.ones(nparticles, dtype=dtype),
             np.array(grid.shape, dtype=np.int32),
             len(axis_values),
             nparticles,
