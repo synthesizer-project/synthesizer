@@ -4725,6 +4725,40 @@ class TestPipelineFlushing:
         assert nredone == self.NGAL - self.NCRASH
         self._assert_files_match(expected, resumed)
 
+    def test_resume_remaining_galaxies_from_prev(
+        self, run_pipeline, make_galaxies, tmp_path, monkeypatch
+    ):
+        """The galaxies left are those of the checkpoint we will resume.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            make_galaxies (callable): Makes the galaxies to run.
+            tmp_path (Path): The directory the runs write to.
+            monkeypatch (MonkeyPatch): Used to crash and count the runs.
+        """
+        # Crash a checkpointed run and lose the newest segment, which only
+        # the latest checkpoint references
+        expected = run_pipeline("expected.hdf5")
+        self._crash(run_pipeline, monkeypatch)
+        with h5py.File(tmp_path / "ckpt.ckpt.hdf5") as hdf:
+            newest = hdf["Segments/Files"][-1].decode()
+        (tmp_path / newest).unlink()
+
+        # The previous checkpoint is a galaxy behind, so one more galaxy
+        # is left to do than the latest checkpoint says
+        n_done = []
+        resumed, nredone = self._resume(
+            run_pipeline,
+            monkeypatch,
+            galaxies=make_galaxies()[self.NCRASH - 1 :],
+            before_run=lambda pipeline: n_done.append(
+                pipeline.n_galaxies_done
+            ),
+        )
+        assert n_done == [self.NCRASH - 1]
+        assert nredone == self.NGAL - self.NCRASH + 1
+        self._assert_files_match(expected, resumed)
+
     @pytest.mark.parametrize("nskip", [1, 4])
     def test_resume_rejects_wrong_number_of_galaxies(
         self, run_pipeline, make_galaxies, monkeypatch, nskip

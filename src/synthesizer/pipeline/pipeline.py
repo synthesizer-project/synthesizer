@@ -909,7 +909,8 @@ class Pipeline:
         """Return how many of this rank's galaxies a resumed run will skip.
 
         This reads the checkpoint left by a previous run (falling back to
-        the previous checkpoint if the latest is damaged), so the galaxies
+        the previous checkpoint if the latest is damaged or has lost a
+        segment), so the galaxies
         already done need not be loaded again: add_galaxies can be given
         only the galaxies after them.
 
@@ -922,13 +923,17 @@ class Pipeline:
         if not self._resume:
             return 0
 
-        # Take the newest checkpoint we can read
+        # Take the newest checkpoint we can read whose segments are all
+        # still on disk, as resuming will (the rest of what resuming checks
+        # needs the galaxies)
         ckpt = checkpoint.checkpoint_path(self.io_helper.filepath)
         for path in (ckpt, f"{ckpt}.prev"):
             try:
-                return int(checkpoint.read_checkpoint(path)["attrs"]["n_done"])
+                state = checkpoint.read_checkpoint(path)
             except Exception:
                 continue
+            if all(os.path.exists(seg) for seg, _ in state["segments"]):
+                return int(state["attrs"]["n_done"])
 
         return 0
 
