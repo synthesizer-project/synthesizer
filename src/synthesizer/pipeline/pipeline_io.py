@@ -104,6 +104,9 @@ class PipelineIOBuffers:
         flush_memory (float):
             The memory (in GB) at which to flush to file (None for no
             flushing based on memory).
+        checkpointing (bool):
+            Whether the Pipeline is checkpointing. Each checkpoint flushes
+            the outputs to file, whether or not a flush threshold is set.
         analysis_results (dict):
             The results of each extra analysis function, keyed by the
             function's result key.
@@ -326,6 +329,9 @@ class PipelineIOBuffers:
     flush_ngalaxies: int = None
     flush_memory: float = None
 
+    # Are we checkpointing? (Each checkpoint flushes the outputs.)
+    checkpointing: bool = False
+
     # The outputs themselves
     sfzhs: list = field(init=False, default_factory=list)
     sfhs: list = field(init=False, default_factory=list)
@@ -514,7 +520,9 @@ class PipelineIOBuffers:
     def flushing(self):
         """Return whether outputs are flushed to file while running."""
         return (
-            self.flush_ngalaxies is not None or self.flush_memory is not None
+            self.flush_ngalaxies is not None
+            or self.flush_memory is not None
+            or self.checkpointing
         )
 
     @property
@@ -906,7 +914,8 @@ class PipelineIO:
         if io_buffers.flushing and outpath is None:
             raise exceptions.InconsistentArguments(
                 "An outpath must be given to flush outputs to file while "
-                "running (flush_ngalaxies or flush_memory were set)."
+                "running (flush_ngalaxies, flush_memory or "
+                "checkpoint_interval were set)."
             )
 
         # Attach the buffers holding the outputs we'll write
@@ -965,6 +974,11 @@ class PipelineIO:
         # appearing after a flush is padded with rows_written empty rows so
         # its rows line up with the galaxies.
         self.rows_written = 0
+
+        # The file the per-galaxy rows are written to while the Pipeline is
+        # checkpointing (see open_segment), otherwise they go straight to
+        # the output file
+        self.segment_filepath = None
 
         # Attach the output path (if we have one yet)
         self._outpath = None
@@ -1105,6 +1119,23 @@ class PipelineIO:
             ext = outpath.split(".")[-1]
             self.filepath = outpath.replace(f".{ext}", f"_{self.rank}.{ext}")
 
+    def open_segment(self, filepath):
+        """Send the per-galaxy rows to a new segment file.
+
+        While checkpointing, the rows are written to a series of segment
+        files (rather than the output file) which are merged into the output
+        file at the end of the run. Each checkpoint closes the open segment,
+        so a crash can only damage the galaxies done since.
+
+        Args:
+            filepath (str):
+                The path of the segment to write the rows to from now on.
+        """
+        self.segment_filepath = filepath
+
+        # The new segment doesn't hold any rows yet
+        self.rows_written = 0
+
     @timed("PipelineIO.create_file_with_metadata")
     def create_file_with_metadata(
         self,
@@ -1112,6 +1143,7 @@ class PipelineIO:
         instruments,
         emission_model,
         include_lines=False,
+        rng_seed=None,
     ):
         """Create the HDF5 file and write metadata to it.
 
@@ -1127,6 +1159,9 @@ class PipelineIO:
             emission_model (dict): A dictionary of emission model objects.
             include_lines (bool): Whether to create the root-level line
                 metadata group.
+            rng_seed (int): The base seed of the Pipeline's noise, if
+                any. It's stored as a string since it may not fit in a
+                64 bit integer.
 
         Raises:
             InconsistentArguments:
@@ -1188,6 +1223,8 @@ class PipelineIO:
             with h5py.File(self.filepath, "w") as hdf:
                 # Write out some top level metadata
                 hdf.attrs["synthesizer_version"] = __version__
+                if rng_seed is not None:
+                    hdf.attrs["rng_seed"] = str(rng_seed)
 
                 # Create groups for the instruments, emission model, and
                 # galaxies.
@@ -1265,8 +1302,13 @@ class PipelineIO:
         if data.dtype.kind == "U":
             data = data.astype(h5py.string_dtype())
 
+        # Per-galaxy rows go to the open segment if we're checkpointing
+        filepath = self.filepath
+        if per_galaxy and self.segment_filepath is not None:
+            filepath = self.segment_filepath
+
         # Write the dataset with the appropriate units
-        with h5py.File(self.filepath, "a") as hdf:
+        with h5py.File(filepath, "a") as hdf:
             # Data that isn't per galaxy is only written once, at the end, so
             # if it exists an earlier write failed after writing it. Replace
             # it rather than appending a second copy
