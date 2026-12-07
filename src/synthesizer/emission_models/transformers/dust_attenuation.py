@@ -2468,6 +2468,14 @@ class DraineLiGrainCurves(AttenuationLaw):
         # Zero columns give tau_V = 0; clean up the resulting NaNs and Infs
         with np.errstate(invalid="ignore", divide="ignore"):
             out = tau_lam / tau_V
+        # 0/0 (no dust) is cleaned to zero below, but dust with no opacity
+        # at the V band cannot be normalised
+        if np.any(np.isinf(out)):
+            raise exceptions.InconsistentArguments(
+                f"{self.grid.grid_name} has zero opacity at the V band "
+                "(5500 Angstrom) for a population with a positive dust "
+                "column, so the curve cannot be normalised there."
+            )
         return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
 
     @accepts(lam=angstrom)

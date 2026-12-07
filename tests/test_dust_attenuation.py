@@ -1024,6 +1024,40 @@ def test_draine_li_get_tau_needs_the_v_band(lognormal_grid):
     np.testing.assert_array_equal(tau[1], 0.0)
 
 
+def test_draine_li_get_tau_needs_opacity_at_the_v_band(lognormal_grid):
+    """Dust with zero opacity at V raises; zero columns still give zero."""
+    lams = np.array([1000.0, 5500.0, 10000.0])
+    path = lognormal_grid.with_name("no_v_opacity_grid.hdf5")
+    _write_opacity_grid(
+        path,
+        {
+            "grain_size": ([0.01, 0.1], "um", True),
+            "grain_size_sigma": ([0.5, 1.0], "dimensionless", False),
+        },
+        np.ones((2, 2, 1)) * np.array([3.0e4, 0.0, 1.0e4]),
+        lams=lams,
+    )
+    curve = DraineLiGrainCurves(
+        _grid(path),
+        {
+            "silicate": {
+                "names": ["main"],
+                "grain_size": 0.01,
+                "grain_size_sigma": 0.5,
+            }
+        },
+    )
+    column = 0.1 * Msun / pc**2
+    with pytest.raises(
+        exceptions.InconsistentArguments, match="zero opacity at the V band"
+    ):
+        curve.get_tau(lams * angstrom, sigmalos_silicate_main=column)
+    np.testing.assert_array_equal(
+        curve.get_tau(lams * angstrom, sigmalos_silicate_main=0.0 * column),
+        0.0,
+    )
+
+
 class TestParameterApplicationIsIsolated:
     """Test parameters found on a model or emitter don't mutate the curve.
 
