@@ -138,7 +138,7 @@ def main():
     # Load the silicate/graphite mass-opacity grid and fix the populations
     # on the curve, so only their dust columns are needed per line of sight
     dust_grid = Grid(
-        "dust_extcurve_draine_li_graphite_silicate_lognormal_grid",
+        "dust-extcurve-draine-li-graphite-silicate-lognormal-grid",
         GRID_DIR,
         ignore_lines=True,
     )
