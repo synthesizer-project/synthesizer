@@ -2192,6 +2192,33 @@ class DraineLiGrainCurves(AttenuationLaw):
             )
             part_values.append(np.ascontiguousarray(vals, dtype=float))
 
+        # Power-law cutoffs must be ordered. This is checked before the
+        # interpolation, which would clamp reversed cutoffs outside the
+        # axes onto a valid cell
+        if "grain_size_min" in values and "grain_size_max" in values:
+            units = grid._axes_units
+            a_min = np.asarray(values["grain_size_min"], dtype=float)
+            a_max = (
+                unyt_array(
+                    np.asarray(values["grain_size_max"], dtype=float),
+                    units["grain_size_max"],
+                )
+                .to(units["grain_size_min"])
+                .ndview
+            )
+            reversed_cutoffs = valid & ~(a_min < a_max)
+            if np.any(reversed_cutoffs):
+                i = np.flatnonzero(reversed_cutoffs)[0]
+                raise exceptions.InconsistentArguments(
+                    f"{np.sum(reversed_cutoffs)} particle(s) of {label} have "
+                    "grain_size_min >= grain_size_max, e.g. "
+                    f"grain_size_min={a_min[i]:g}, "
+                    f"grain_size_max={a_max[i]:g} "
+                    f"{units['grain_size_min']}; grain_size_min must be "
+                    "below grain_size_max wherever the dust column is "
+                    "positive."
+                )
+
         if check:
             # Values outside the axes are clamped to the axis edges by the
             # interpolation

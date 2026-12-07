@@ -6,7 +6,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pytest
-from unyt import Msun, angstrom, cm, g, pc, um
+from unyt import Msun, angstrom, cm, g, nm, pc, um
 
 from synthesizer import exceptions
 from synthesizer.emission_models.transformers.dust_attenuation import (
@@ -416,6 +416,83 @@ def test_draine_li_raises_next_to_nan_cells(powerlaw_grid):
             sigmalos_silicate_m=0.1 * Msun / pc**2,
             lo=0.005 * um,
         )
+
+
+def test_draine_li_rejects_reversed_cutoffs(powerlaw_grid):
+    """Reversed power-law cutoffs raise, even outside the axes."""
+    grid = _grid(powerlaw_grid)
+    column = 0.1 * Msun / pc**2
+
+    # Outside the axes, reversed cutoffs would clamp onto the valid
+    # (0.01, 0.1) um cell; fixed ones are rejected at construction
+    for a_min, a_max in ((0.5, 0.3), (0.5, 0.5)):
+        with pytest.raises(
+            exceptions.InconsistentArguments,
+            match="grain_size_min >= grain_size_max",
+        ):
+            DraineLiGrainCurves(
+                grid,
+                {
+                    "silicate": {
+                        "names": ["m"],
+                        "grain_size_min": a_min,
+                        "grain_size_max": a_max,
+                    }
+                },
+            )
+
+    # Per-particle cutoffs are compared in common units, and only where
+    # the dust column is positive
+    curve = DraineLiGrainCurves(
+        grid,
+        {
+            "silicate": {
+                "names": ["m"],
+                "grain_size_min": "lo",
+                "grain_size_max": "hi",
+            }
+        },
+    )
+    lo = np.array([0.001, 0.5, 0.5]) * um
+    hi = np.array([100.0, 300.0, 300.0]) * nm
+    tau = curve.get_tau_at_lam(
+        LAMS * angstrom,
+        sigmalos_silicate_m=np.array([1.0, 0.0, 0.0]) * column,
+        lo=lo,
+        hi=hi,
+    )
+    np.testing.assert_allclose(tau[0], _tau(KAPPA, 0.1), rtol=1e-6)
+    np.testing.assert_array_equal(tau[1:], 0.0)
+    with pytest.raises(
+        exceptions.InconsistentArguments,
+        match="1 particle\\(s\\) .* grain_size_min >= grain_size_max",
+    ):
+        curve.get_tau_at_lam(
+            LAMS * angstrom,
+            sigmalos_silicate_m=np.array([1.0, 0.0, 1.0]) * column,
+            lo=lo,
+            hi=hi,
+        )
+
+    # Ordered cutoffs outside the axes are still clamped, with a warning
+    curve = DraineLiGrainCurves(
+        grid,
+        {
+            "silicate": {
+                "names": ["m"],
+                "grain_size_min": "lo",
+                "grain_size_max": "hi",
+            }
+        },
+    )
+    with pytest.warns(RuntimeWarning, match="clamped"):
+        tau = curve.get_tau_at_lam(
+            LAMS * angstrom,
+            sigmalos_silicate_m=column,
+            lo=0.0001 * um,
+            hi=0.5 * um,
+        )
+    np.testing.assert_allclose(tau, _tau(KAPPA, 0.1), rtol=1e-6)
 
 
 @pytest.mark.parametrize(
