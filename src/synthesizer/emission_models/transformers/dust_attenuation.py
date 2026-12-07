@@ -1761,7 +1761,11 @@ class DraineLiGrainCurves(AttenuationLaw):
 
         Args:
             grid (Grid):
-                The grid to read the dust opacities from.
+                The grid to read the dust opacities from. The curve uses
+                the grid's wavelengths and opacities as they are at
+                initialisation; later in-place changes to the grid (e.g.
+                reduce_rest_frame_range(..., inplace=True)) do not affect
+                it.
             populations (dict):
                 The grain populations of each material in the grid. Each
                 material maps to a dict with "names", a list of population
@@ -1792,7 +1796,12 @@ class DraineLiGrainCurves(AttenuationLaw):
                 "'cm**2/g'). Remake it with syncretize's "
                 "dust/create_dustextcurve_draine_li.py."
             )
-        self.grid = grid
+        # Snapshot the grid, so in-place changes to the user's grid (which
+        # rebind its lam and spectra arrays rather than writing into them)
+        # cannot desynchronise the curve from its wavelength cache. This is
+        # shallow: no opacity data is copied.
+        self.grid = copy.copy(grid)
+        self.grid.spectra = dict(grid.spectra)
         self.populations = populations
         # Default is extinction curves, overriden at the grid level
         self.curve_type = grid._spectra_group or "extinction_curves"

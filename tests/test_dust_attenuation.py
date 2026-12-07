@@ -665,6 +665,42 @@ def test_draine_li_zero_outside_wavelength_range(lognormal_grid):
     np.testing.assert_allclose(tau, [0.0, _tau(2.0e4, 0.1), 0.0])
 
 
+def test_draine_li_ignores_later_in_place_grid_changes(lognormal_grid):
+    """In-place changes to the grid do not change the curve."""
+    grid = _grid(lognormal_grid)
+    curve = DraineLiGrainCurves(
+        grid,
+        {
+            "silicate": {
+                "names": ["main"],
+                "grain_size": 0.01,
+                "grain_size_sigma": 0.5,
+            }
+        },
+    )
+    column = dict(sigmalos_silicate_main=0.1 * Msun / pc**2)
+    expected = _tau(np.array([2.5e4, 1.0e4]), 0.1)
+
+    # Cache one wavelength set before truncating the user's grid
+    lam_cached = np.array([1500.0, 3000.0]) * angstrom
+    np.testing.assert_allclose(
+        curve.get_tau_at_lam(lam_cached, **column), expected
+    )
+    grid.reduce_rest_frame_range(
+        1000.0 * angstrom, 2000.0 * angstrom, inplace=True
+    )
+    assert grid.lam.max() < 3000.0 * angstrom
+
+    # Both the cached and an uncached wavelength set see the original grid
+    np.testing.assert_allclose(
+        curve.get_tau_at_lam(lam_cached, **column), expected
+    )
+    lam_new = np.array([1500.0, 2999.999999]) * angstrom
+    np.testing.assert_allclose(
+        curve.get_tau_at_lam(lam_new, **column), expected, rtol=1e-6
+    )
+
+
 class TestParameterApplicationIsIsolated:
     """Test parameters found on a model or emitter don't mutate the curve.
 
