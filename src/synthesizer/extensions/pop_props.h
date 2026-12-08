@@ -111,24 +111,6 @@ class Populations {
   double get_unit_scale(int idim) const { return unit_scale_[idim]; }
 
   /**
-   * @brief Get the lower bound of the mask's range along a grid axis.
-   *
-   * @param idim: The grid axis index.
-   *
-   * @return The lower bound (in the edges' units).
-   */
-  double get_mask_lo(int idim) const { return mask_lo_[idim]; }
-
-  /**
-   * @brief Get the upper bound of the mask's range along a grid axis.
-   *
-   * @param idim: The grid axis index.
-   *
-   * @return The upper bound (in the edges' units).
-   */
-  double get_mask_hi(int idim) const { return mask_hi_[idim]; }
-
-  /**
    * @brief Clip a bin to the mask's range along an axis.
    *
    * A point (zero width bin) passes or fails entirely, while a finite bin

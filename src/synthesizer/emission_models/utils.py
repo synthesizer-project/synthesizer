@@ -321,6 +321,20 @@ def get_fixed_param_name(param, model):
     return None
 
 
+def get_linear_axis_name(axis_name):
+    """Get the name of a grid axis without any log10 prefix.
+
+    Args:
+        axis_name (str):
+            The name of the grid axis (with or without a log10 prefix).
+
+    Returns:
+        str:
+            The name of the linear quantity along the axis.
+    """
+    return axis_name[5:] if axis_name.startswith("log10") else axis_name
+
+
 def get_linear_axis_value(axis_name, units, model, emitter):
     """Get the linear value of an emitter along a grid axis.
 
@@ -351,7 +365,7 @@ def get_linear_axis_value(axis_name, units, model, emitter):
     """
     # Get the axis name without any log10 prefix
     log = axis_name.startswith("log10")
-    axis = axis_name[5:] if log else axis_name
+    axis = get_linear_axis_name(axis_name)
 
     # A log10 value fixed on the model is used as given
     fixed_name = get_fixed_param_name(axis_name, model)

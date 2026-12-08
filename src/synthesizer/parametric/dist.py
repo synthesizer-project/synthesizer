@@ -46,19 +46,41 @@ class Common:
     """The parent class for all distributions.
 
     Attributes:
+        name (str):
+            The name of this distribution. This is set by the child and
+            encodes the type of the distribution. Possible values are
+            defined in parametrisations above.
         parameters (dict):
             A dictionary containing the parameters of the distribution.
     """
 
-    def __init__(self, **kwargs):
+    def __init__(self, name, **kwargs):
         """Initialise the parent.
 
         Args:
+            name (str):
+                The name of this distribution. This is set by the child and
+                encodes the type of the distribution. Possible values are
+                defined in parametrisations above.
             **kwargs (dict):
                 The parameters of the distribution.
         """
+        # Set the name string
+        self.name = name
+
         # Store the parameters (defined as kwargs)
         self.parameters = kwargs
+
+    def __str__(self):
+        """Print basic summary of the distribution."""
+        pstr = ""
+        pstr += "-" * 10 + "\n"
+        pstr += "SUMMARY OF PARAMETERISED DISTRIBUTION" + "\n"
+        pstr += str(self.__class__) + "\n"
+        for parameter_name, parameter_value in self.parameters.items():
+            pstr += f"{parameter_name}: {parameter_value}" + "\n"
+        pstr += "-" * 10 + "\n"
+        return pstr
 
     def get_cdf(self, values):
         """Prototype for the child defined cumulative distributions.
@@ -110,7 +132,7 @@ class Normal(Common):
                 The standard deviation of the distribution.
         """
         # Instantiate the parent and store the parameters
-        Common.__init__(self, mean=mean, sigma=sigma)
+        Common.__init__(self, name="Normal", mean=mean, sigma=sigma)
         self.mean = mean
         self.sigma = sigma
 
@@ -151,7 +173,9 @@ class LogNormal(Common):
                 The standard deviation of log10(value) in dex.
         """
         # Instantiate the parent and store the parameters
-        Common.__init__(self, log10mean=log10mean, sigma=sigma)
+        Common.__init__(
+            self, name="LogNormal", log10mean=log10mean, sigma=sigma
+        )
         self.log10mean = log10mean
         self.sigma = sigma
 

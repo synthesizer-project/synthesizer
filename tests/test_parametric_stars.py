@@ -3919,6 +3919,25 @@ class TestGridAxesEdgeCases:
         along_axis = np.sum(stars.bin_masses, axis=(0, 1, 2))
         np.testing.assert_allclose(along_axis[2], 1e9)
 
+    def test_function_of_age_beyond_axis_keeps_its_value(self, test_grid):
+        """A value beyond the points of the axis isn't clamped onto them.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = self._stars(
+            test_grid,
+            ionisation_parameter=np.array([1e-4, 1e-3, 1e-2]),
+            ionisation_parameter_dist=lambda age: 0.5,
+        )
+        edges = stars.get_bin_edges("ionisation_parameter", values_only=True)
+        assert edges[-1] == 0.5
+
+        # All the mass is at that value (the last zero width bin)
+        along_axis = np.sum(stars.bin_masses, axis=(0, 1, 2))
+        np.testing.assert_allclose(along_axis[-1], 1e9)
+
     def test_function_of_age_is_weighted_by_mass_formed(self, test_grid):
         """A function of age is averaged over the mass formed in a bin.
 
@@ -4392,9 +4411,7 @@ class TestAxisInterface:
                 for age in ages.ravel()
             ]
         ).reshape(ages.shape + (edges.size - 1,))
-        np.testing.assert_allclose(
-            Stars._get_sample_bin_weights(age_dist, ages, edges), expected
-        )
+        np.testing.assert_allclose(age_dist.get_bin_weights(edges), expected)
 
 
 class TestAxisCoverage:

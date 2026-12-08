@@ -66,11 +66,9 @@ class Common(_dist.Common):
             **kwargs (dict):
                 A dictionary containing the parameters of the model.
         """
-        # Set the name string
-        self.name = name
-
-        # Store the model parameters (defined as kwargs)
-        self.parameters = kwargs
+        # Set the name string and store the model parameters (defined as
+        # kwargs)
+        _dist.Common.__init__(self, name, **kwargs)
 
     def __str__(self):
         """Print basic summary of the metallicity distribution."""
@@ -149,19 +147,6 @@ class Common(_dist.Common):
         ).reshape(half.size, NUMERICAL_CDF_ORDER)
         cdf = np.concatenate(([0.0], np.cumsum(half * (dist @ weights))))
         return np.interp(metals, edges, cdf)
-
-    def get_bin_weights(self, edges):
-        """Get the weight of each metallicity bin.
-
-        Args:
-            edges (np.ndarray of float):
-                The (linear) metallicity bin edges.
-
-        Returns:
-            np.ndarray of float:
-                The integrated weight in each bin.
-        """
-        return np.diff(self.get_cdf(edges))
 
 
 class DeltaConstant(Common):

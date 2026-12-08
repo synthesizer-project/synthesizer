@@ -23,6 +23,7 @@ from unyt import Hz, Unit, c, erg, s, unyt_array, unyt_quantity
 from synthesizer import exceptions
 from synthesizer.emission_models.utils import (
     get_fixed_param_name,
+    get_linear_axis_name,
     get_linear_axis_value,
     get_param,
 )
@@ -1550,7 +1551,7 @@ class ParametricExtractorBase(Extractor):
         """
         # Get the bin axis behind each grid axis (without any log10 prefix)
         grid_bin_axes = [
-            axis.replace("log10", "") for axis in self._emitter_attributes
+            get_linear_axis_name(axis) for axis in self._emitter_attributes
         ]
 
         # Extract the weight variable first, any grid axes the emitter isn't
@@ -1726,7 +1727,7 @@ class ParametricExtractorBase(Extractor):
         # along (the emitter can also be binned along axes the grid doesn't
         # have, so we count the grid axes it has no bins on)
         grid_bin_axes = [
-            axis.replace("log10", "") for axis in self._emitter_attributes
+            get_linear_axis_name(axis) for axis in self._emitter_attributes
         ]
         nextra = sum(axis not in emitter.bin_axes for axis in grid_bin_axes)
         return emitter.bin_masses.reshape(
