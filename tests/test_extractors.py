@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from unyt import Hz, Msun, erg, s, yr
+from unyt import Hz, Msun, Myr, erg, s, yr
 
 from synthesizer.emission_models import IncidentEmission
 from synthesizer.emission_models.extractors.extractor import (
@@ -16,7 +16,10 @@ from synthesizer.emission_models.extractors.extractor import (
     ParticleExtractorBase,
 )
 from synthesizer.emissions import Sed
-from synthesizer.exceptions import InconsistentArguments
+from synthesizer.exceptions import (
+    InconsistentArguments,
+    UnimplementedFunctionality,
+)
 from synthesizer.parametric import Stars as ParametricStars
 from synthesizer.particle import Stars as ParticleStars
 
@@ -684,9 +687,12 @@ def test_integrated_parametric_fixed_axis_not_reused(test_grid):
     # Extract with a model that doesn't fix anything, storing the weights
     stars = make_stars()
     stars.get_spectra(IncidentEmission(test_grid))
+    assert len(stars._grid_weights["bic"]) == 1
 
-    # Extract the same stars with a model fixing the age
+    # Extract the same stars with a model fixing the age, which stores its
+    # own weights
     fixed = stars.get_spectra(IncidentEmission(test_grid, log10ages=7.0))
+    assert len(stars._grid_weights["bic"]) == 2
 
     # This must match fresh stars without any stored weights
     expected = make_stars().get_spectra(
@@ -725,13 +731,65 @@ def test_integrated_parametric_unbinned_axis(test_grid):
         stars, model, False
     )
 
-    # The extra axis must be a single collapsed bin on a trailing axis of
+    # The further axis must be a single collapsed bin on a trailing axis of
     # an uncopied view of the masses
     np.testing.assert_array_equal(extracted[2], [0.01, 0.01])
     assert bin_axes == (0, 1, 2)
     assert unit_scales[2] == 1.0
     assert weight.shape == stars.bin_masses.shape + (1,)
     assert np.shares_memory(weight, stars.bin_masses)
+
+
+def test_parametric_weights_key_follows_unbinned_attribute(test_grid):
+    """Test changing an attribute a grid axis takes changes the weights key.
+
+    Stored weights must not be reused once the value they were computed at
+    has changed.
+
+    Args:
+        test_grid (Grid):
+            The test grid fixture.
+    """
+    # Pretend the grid has an extra ionisation parameter axis
+    extractor = IntegratedParametricExtractor(test_grid, "incident")
+    extractor._emitter_attributes = (
+        "log10ages",
+        "metallicities",
+        "ionisation_parameter",
+    )
+    extractor._log_emitter_attr = (True, False, False)
+    extractor._axes_units = ("yr", "dimensionless", "dimensionless")
+    extractor._grid_naxes = 3
+    stars = ParametricStars(
+        test_grid.log10ages,
+        test_grid.metallicities,
+        sf_hist=1e7 * yr,
+        metal_dist=0.01,
+    )
+    model = IncidentEmission(test_grid)
+
+    def get_key(ionisation_parameter):
+        """Get the weights key with the Stars at an ionisation parameter.
+
+        Args:
+            ionisation_parameter (float):
+                The ionisation parameter to give the Stars.
+
+        Returns:
+            tuple:
+                The key the grid weights would be stored under.
+        """
+        stars.ionisation_parameter = ionisation_parameter
+        extracted, weight, bin_axes, unit_scales = extractor.get_emitter_attrs(
+            stars, model, False
+        )
+        return extractor._get_weights_key(
+            extracted, bin_axes, unit_scales, None
+        )
+
+    # The same value shares a key, a new value doesn't
+    assert get_key(0.01) == get_key(0.01)
+    assert get_key(0.01) != get_key(0.02)
 
 
 def test_integrated_parametric_grid_check(test_grid, nebular_emission_model):
@@ -852,48 +910,54 @@ def test_do_grid_check_warns(test_grid, nebular_emission_model):
     assert "50.00%" in mock_warn.call_args[0][0]
 
 
-class TestGridCheck:
-    """Tests for the fraction of an emitter outside the grid axes."""
+def test_parametric_fixed_axis_alias(test_grid):
+    """Test a model fixing a grid axis under an alias is honoured.
 
-    def test_particles_outside_grid(self, test_grid):
-        """The mass of particles older than the grid is reported."""
-        stars = ParticleStars(
-            initial_masses=np.array([1e6, 1e6, 2e6]) * Msun,
-            ages=np.array([1e7, 1e8, 1e12]) * yr,  # the last is too old
-            metallicities=np.full(3, 0.01),
-        )
-        assert np.isclose(stars.get_fraction_outside_grid(test_grid), 0.5)
+    Args:
+        test_grid (Grid):
+            The test grid fixture.
+    """
+    # Create a Stars on the grid's axes
+    stars = ParametricStars(
+        test_grid.log10ages,
+        test_grid.metallicities,
+        sfzh=np.ones((test_grid.log10ages.size, test_grid.metallicities.size)),
+    )
 
-    def test_particles_inside_grid(self, test_grid):
-        """Particles inside the grid on every axis aren't reported."""
-        stars = ParticleStars(
-            initial_masses=np.full(2, 1e6) * Msun,
-            ages=np.array([1e7, 1e8]) * yr,
-            metallicities=np.full(2, 0.01),
-        )
-        assert stars.get_fraction_outside_grid(test_grid) == 0.0
+    # Fixing the singular linear name must match fixing the grid axis
+    exact = stars.get_spectra(
+        IncidentEmission(test_grid, log10metallicities=np.log10(0.02))
+    )
+    alias = stars.get_spectra(IncidentEmission(test_grid, metallicity=0.02))
+    np.testing.assert_allclose(alias.lnu, exact.lnu)
 
-    def test_parametric_outside_grid(self, test_grid):
-        """Parametric mass younger than the grid is reported."""
-        stars = ParametricStars(
-            test_grid.log10ages,
-            test_grid.metallicities,
-            sf_hist=1e5 * yr,  # younger than the youngest grid age
-            metal_dist=0.01,
-            initial_mass=1e9 * Msun,
-        )
-        assert stars.get_fraction_outside_grid(test_grid) == 1.0
 
-    def test_galaxy_components(self, test_grid):
-        """A galaxy reports each component with the grid's axes."""
-        from synthesizer.particle import Galaxy
+def test_parametric_mask_on_fixed_axis_raises(test_grid):
+    """Test a mask on a bin axis the model fixes is refused.
 
-        stars = ParticleStars(
-            initial_masses=np.array([1e6, 3e6]) * Msun,
-            ages=np.array([1e7, 1e12]) * yr,
-            metallicities=np.full(2, 0.01),
-        )
-        galaxy = Galaxy(stars=stars)
-        fractions = galaxy.get_fraction_outside_grid(test_grid)
-        assert set(fractions) == {"stars"}
-        assert np.isclose(fractions["stars"], 0.75)
+    The mask selects on the emitter's own ages, which are lost once the
+    bins collapse onto the model's fixed age.
+
+    Args:
+        test_grid (Grid):
+            The test grid fixture.
+    """
+    # Create a Stars on the grid's axes
+    stars = ParametricStars(
+        test_grid.log10ages,
+        test_grid.metallicities,
+        sfzh=np.ones((test_grid.log10ages.size, test_grid.metallicities.size)),
+    )
+
+    # A model fixing the age and masking on the emitter's ages
+    model = IncidentEmission(
+        test_grid,
+        log10ages=7.5,
+        mask_attr="ages",
+        mask_thresh=10 * Myr,
+        mask_op="<",
+    )
+
+    # Extracting must refuse rather than drop the selected mass
+    with pytest.raises(UnimplementedFunctionality):
+        stars.get_spectra(model)

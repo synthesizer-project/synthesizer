@@ -21,6 +21,7 @@ from synthesizer.utils import (
     depluralize,
     pluralize,
 )
+from synthesizer.utils.util_funcs import get_attr_unit_conversion
 
 if TYPE_CHECKING:
     from synthesizer.components.component import Component
@@ -282,6 +283,116 @@ def get_emission_label(emission):
     return getattr(emission, "label", emission)
 
 
+def get_fixed_param_name(param, model):
+    """Find the name a model fixes a parameter under.
+
+    A model can fix a parameter under its singular or plural name, and a
+    log10 parameter under its linear name (e.g. "metallicity" for
+    "log10metallicities"), which get_param then logs. A linear parameter
+    isn't matched by a log10 name since the units of the linear value
+    would be unknown.
+
+    Args:
+        param (str):
+            The parameter to look for.
+        model (EmissionModel):
+            The model whose fixed parameters to search, or None.
+
+    Returns:
+        str:
+            The name the parameter is fixed under, or None if the model
+            doesn't fix it.
+    """
+    # Without a model nothing can be fixed
+    fixed = getattr(model, "fixed_parameters", {})
+
+    # The exact name takes precedence over any alias
+    if param in fixed:
+        return param
+
+    # Otherwise try the singular and plural forms, and the linear forms of a
+    # log10 parameter
+    logged = "log10" in param
+    base = param.replace("log10", "")
+    for name in (base, depluralize(base), pluralize(base)):
+        for alias in (f"log10{name}", name) if logged else (name,):
+            if alias in fixed:
+                return alias
+    return None
+
+
+def get_linear_axis_name(axis_name):
+    """Get the name of a grid axis without any log10 prefix.
+
+    Args:
+        axis_name (str):
+            The name of the grid axis (with or without a log10 prefix).
+
+    Returns:
+        str:
+            The name of the linear quantity along the axis.
+    """
+    return axis_name[5:] if axis_name.startswith("log10") else axis_name
+
+
+def get_linear_axis_value(axis_name, units, model, emitter):
+    """Get the linear value of an emitter along a grid axis.
+
+    The value is looked up as any parameter is (on the model's fixed
+    parameters, then the emitter). For a log10 axis the linear value is
+    preferred and converted to the axis' units before anything is logged, so
+    a value given with units (e.g. a density in m**-3 on a cm**-3 axis) is
+    placed correctly, and a log10 attribute cached on the emitter by an
+    earlier lookup can't shadow a later change to the linear value.
+
+    Args:
+        axis_name (str):
+            The name of the grid axis (with any log10 prefix).
+        units (str/unyt.Unit):
+            The units of the grid axis.
+        model (EmissionModel):
+            The emission model, or None.
+        emitter (object):
+            The emitter to look the value up on.
+
+    Returns:
+        np.ndarray of float:
+            The linear value(s) in the axis' units.
+
+    Raises:
+        MissingAttribute:
+            If neither the model nor the emitter has a value for the axis.
+    """
+    # Get the axis name without any log10 prefix
+    log = axis_name.startswith("log10")
+    axis = get_linear_axis_name(axis_name)
+
+    # A log10 value fixed on the model is used as given
+    fixed_name = get_fixed_param_name(axis_name, model)
+    if log and fixed_name is not None and "log10" in fixed_name:
+        value = get_param(fixed_name, model, None, emitter)
+        return 10 ** np.atleast_1d(value)
+
+    # Otherwise prefer the linear value (fixed on the model or the
+    # emitter's), only falling back to a log10 attribute on the emitter
+    try:
+        value = get_param(
+            fixed_name or axis, model, None, emitter, preserve_units=True
+        )
+    except exceptions.MissingAttribute:
+        if not log:
+            raise
+        value = get_param(axis_name, model, None, emitter)
+        return 10 ** np.atleast_1d(value)
+
+    # Convert the linear value into the axis' units. This scales a new array
+    # rather than converting in place, there's at most a value per population
+    # and the caller's quantity must keep its units
+    if isinstance(value, (unyt_array, unyt_quantity)):
+        value = value.ndview * get_attr_unit_conversion(value.units, units)
+    return np.atleast_1d(value)
+
+
 def get_param(
     param,
     model,
@@ -348,20 +459,33 @@ def get_param(
     # Are we looking for a logged parameter?
     logged = "log10" in param
 
-    # Check the model's fixed parameters first
-    if model is not None and param in model.fixed_parameters:
+    # Check the model's fixed parameters first (under any alias of the
+    # parameter)
+    fixed_name = get_fixed_param_name(param, model)
+    if fixed_name is not None:
         # A variation marker is a declaration, not a value. If one is still
         # here then the model tree was never expanded.
-        if isinstance(model.fixed_parameters[param], VARIATION_TYPES):
-            marker_type = type(model.fixed_parameters[param]).__name__
+        value = model.fixed_parameters[fixed_name]
+        if isinstance(value, VARIATION_TYPES):
+            marker_type = type(value).__name__
             raise exceptions.InconsistentArguments(
                 f"Found an unexpanded {marker_type} "
-                f"for '{param}' on model '{model.label}'. Call "
+                f"for '{fixed_name}' on model '{model.label}'. Call "
                 "expand_models() on the root model to generate the variant "
                 "models before generating an emission."
             )
 
-        value = model.fixed_parameters[param]
+        # A log10 parameter fixed under its linear name needs logging, which
+        # we can only do for plain numbers
+        if logged and "log10" not in fixed_name:
+            if isinstance(
+                value, (unyt_array, unyt_quantity, str, ParameterFunction)
+            ):
+                raise exceptions.InconsistentArguments(
+                    f"Model '{model.label}' fixes '{fixed_name}' but "
+                    f"'{param}' is needed. Fix '{param}' itself instead."
+                )
+            value = np.log10(value)
 
     # Check the emission next
     elif emission is not None and hasattr(emission, param):

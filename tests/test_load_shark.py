@@ -152,15 +152,23 @@ def test_parametric_populations_are_exact(shark_file, test_grid):
 
     The reference is many particles spread uniformly through each bin,
     which the binned populations should reproduce to round off.
+
+    Args:
+        shark_file (pathlib.Path):
+            The synthetic SHARK file fixture.
+        test_grid (Grid):
+            The test grid fixture.
     """
     from unyt import Msun, yr
 
     from synthesizer.emission_models import IncidentEmission
     from synthesizer.particle import Stars as ParticleStars
 
+    # Load the first galaxy, its components are the named populations
     stars = load_SHARK(shark_file, test_grid, method="parametric")[0].stars
     assert stars.population_names == list(SFR)
 
+    # Spread many particles uniformly through each non-empty bin
     n = 10000
     ages, masses, metals = [], [], []
     for icomp, comp in enumerate(SFR):
@@ -176,6 +184,7 @@ def test_parametric_populations_are_exact(shark_file, test_grid):
         metallicities=np.concatenate(metals),
     )
 
+    # The binned populations must emit what the dense particles do
     model = IncidentEmission(test_grid)
     lnus = []
     for s in (dense, stars):
