@@ -18,7 +18,10 @@
 #define POP_PROPS_H_
 
 /* Standard includes */
+#include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <memory>
 #include <string>
 
 /* Python includes */
@@ -126,6 +129,40 @@ class Populations {
   double get_mask_hi(int idim) const { return mask_hi_[idim]; }
 
   /**
+   * @brief Clip a bin to the mask's range along an axis.
+   *
+   * A point (zero width bin) passes or fails entirely, while a finite bin
+   * is clipped to the range and keeps the fraction inside it. Mass is
+   * uniform within a bin, so this is exact.
+   *
+   * @param idim: The axis index (a grid axis, or a marginalised axis
+   *              during construction).
+   * @param lo: The bin's lower edge (in the edges' own units), clipped in
+   *            place.
+   * @param hi: The bin's upper edge (in the edges' own units), clipped in
+   *            place.
+   *
+   * @return The fraction of the bin inside the mask's range.
+   */
+  double clip_bin_to_mask(int idim, double &lo, double &hi) const {
+    /* A point is either in the range or not. */
+    if (hi <= lo) {
+      return (lo < mask_lo_[idim] || lo > mask_hi_[idim]) ? 0.0 : 1.0;
+    }
+
+    /* A finite bin keeps the fraction of its width inside the range. */
+    const double clip_lo = std::max(lo, mask_lo_[idim]);
+    const double clip_hi = std::min(hi, mask_hi_[idim]);
+    if (clip_hi <= clip_lo) {
+      return 0.0;
+    }
+    const double scale = (clip_hi - clip_lo) / (hi - lo);
+    lo = clip_lo;
+    hi = clip_hi;
+    return scale;
+  }
+
+  /**
    * @brief Get a bin's index along each grid axis.
    *
    * @param icell: The bin's flat index within its population (in the
@@ -150,6 +187,9 @@ class Populations {
              PyObject *log_flags, PyObject *bin_axes, PyObject *unit_scales,
              PyObject *mask_obj, PyObject *prop_names);
 
+  /* Sum the masses over the input axes the grid doesn't have. */
+  void marginalise_(int ninput);
+
   /* The input (bin) axis matching each grid axis. */
   std::array<int, MAX_GRID_NDIM> bin_axis_;
 
@@ -170,6 +210,11 @@ class Populations {
   /* The masses with shape (npop, input_nbins_[0], ...,
    * input_nbins_[ndim - 1]). */
   const void *masses_;
+
+  /* Our own copy of the masses summed over any input axes the grid doesn't
+   * have (empty when every input axis has a grid axis, masses_ then points
+   * at the caller's array). */
+  std::unique_ptr<void, void (*)(void *)> marginal_masses_{nullptr, std::free};
 
   /* The range [mask_lo_, mask_hi_] (linear units before scaling by
    * unit_scale_, inclusive) along each grid axis that bins are masked to.

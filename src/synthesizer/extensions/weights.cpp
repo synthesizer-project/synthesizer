@@ -543,10 +543,6 @@ static void build_bic_tables(GridProps *grid_props, Populations *pops,
     table.inds.clear();
     table.fracs.clear();
 
-    /* Get the mask's range along this axis. */
-    const double mask_lo = pops->get_mask_lo(dim);
-    const double mask_hi = pops->get_mask_hi(dim);
-
     /* Compute each bin's grid points and fractions and append them. */
     for (int ibin = 0; ibin < pops->nbins[dim]; ibin++) {
       double lo = static_cast<double>(edges[ibin]);
@@ -555,22 +551,7 @@ static void build_bic_tables(GridProps *grid_props, Populations *pops,
       /* Apply the mask (in the edges' own units). A point passes or fails
        * entirely, while a finite bin is clipped to the range and keeps the
        * fraction inside it. */
-      double scale = 1.0;
-      if (hi <= lo) {
-        if (lo < mask_lo || lo > mask_hi) {
-          scale = 0.0;
-        }
-      } else {
-        const double clip_lo = std::max(lo, mask_lo);
-        const double clip_hi = std::min(hi, mask_hi);
-        if (clip_hi <= clip_lo) {
-          scale = 0.0;
-        } else {
-          scale = (clip_hi - clip_lo) / (hi - lo);
-          lo = clip_lo;
-          hi = clip_hi;
-        }
-      }
+      const double scale = pops->clip_bin_to_mask(dim, lo, hi);
 
       /* A bin entirely outside the mask contributes nothing, so it gets an
        * empty run. Otherwise append its (scaled) grid points and fractions.

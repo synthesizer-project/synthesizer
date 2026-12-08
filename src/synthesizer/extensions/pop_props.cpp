@@ -5,6 +5,7 @@
 #include <array>
 #include <limits>
 #include <string>
+#include <vector>
 
 /* Local includes */
 #include "pop_props.h"
@@ -20,21 +21,25 @@
  *
  * The masses and mask are ordered by the populations' own (input) bin axes,
  * while edges_tuple, log_flags, bin_axes and unit_scales have one entry per
- * grid axis.
+ * grid axis. The populations can have input axes the grid doesn't have,
+ * their edges and bin axes follow the grid axes' and the masses are summed
+ * over them (see marginalise_).
  *
  * @param edges_tuple: A tuple of 1D bin edge arrays, one per grid axis (in
- *                     linear units).
+ *                     linear units), then one per input axis the grid
+ *                     doesn't have.
  * @param np_masses: The masses with shape (npop, nbins_0, ..., nbins_N) in
  *                   the input axis order.
  * @param log_flags: A sequence of booleans, one per grid axis, flagging
  *                   axes whose grid coordinates are log10 values.
- * @param bin_axes: A sequence of ints, one per grid axis, giving the input
- *                  axis matching it (a permutation of 0, ..., ndim - 1).
+ * @param bin_axes: A sequence of ints giving the input axis matching each
+ *                  grid axis, then any input axes the grid doesn't have (a
+ *                  permutation of the input axes).
  * @param unit_scales: A sequence of floats, one per grid axis, converting the
  *                     matching input axis' edges into the grid axis' units.
  * @param mask_obj: The mask, a float64 array of shape (nmask, 2) holding the
  *                  allowed [lo, hi] range (linear units, inclusive) along
- *                  the first nmask <= ndim input axes, or None. Input axes
+ *                  the first nmask input axes, or None. Input axes
  *                  without a row are left open. The bounds must be finite
  *                  (use the largest finite float for an open bound).
  * @param prop_names: The names of the grid axes (for error messages).
@@ -63,13 +68,15 @@ Populations::Populations(PyObject *edges_tuple, PyArrayObject *np_masses,
  * Python error is set and the method returns early.
  *
  * @param edges_tuple: A tuple of 1D bin edge arrays, one per grid axis (in
- *                     linear units).
+ *                     linear units), then one per input axis the grid
+ *                     doesn't have.
  * @param np_masses: The masses with shape (npop, nbins_0, ..., nbins_N) in
  *                   the input axis order.
  * @param log_flags: A sequence of booleans, one per grid axis, flagging
  *                   axes whose grid coordinates are log10 values.
- * @param bin_axes: A sequence of ints, one per grid axis, giving the input
- *                  axis matching it (a permutation of 0, ..., ndim - 1).
+ * @param bin_axes: A sequence of ints giving the input axis matching each
+ *                  grid axis, then any input axes the grid doesn't have (a
+ *                  permutation of the input axes).
  * @param unit_scales: A sequence of floats, one per grid axis, converting the
  *                     matching input axis' edges into the grid axis' units.
  * @param mask_obj: The mask, a float64 array of shape (nmask, 2), or None
@@ -86,18 +93,32 @@ void Populations::init_(PyObject *edges_tuple, PyArrayObject *np_masses,
   mask_lo_.fill(-std::numeric_limits<double>::max());
   mask_hi_.fill(std::numeric_limits<double>::max());
 
-  /* We need one set of edges, log flag, bin axis and unit scale per grid
-   * axis. */
-  if (!PyTuple_Check(edges_tuple) || PyTuple_Size(edges_tuple) != ndim) {
+  /* We need one set of edges per grid axis, and can be given more for
+   * input axes the grid doesn't have (which the masses are summed over). */
+  if (!PyTuple_Check(edges_tuple) || PyTuple_Size(edges_tuple) < ndim ||
+      PyTuple_Size(edges_tuple) > MAX_GRID_NDIM) {
     PyErr_Format(PyExc_ValueError,
                  "[Populations.__init__]: edges must be a tuple with one "
-                 "array per grid axis (%d).",
-                 ndim);
+                 "array per grid axis (%d), plus one per input axis the "
+                 "grid doesn't have (at most %d in total).",
+                 ndim, MAX_GRID_NDIM);
     return;
   }
-  PyObject *per_axis[3] = {log_flags, bin_axes, unit_scales};
-  const char *per_axis_names[3] = {"log_flags", "bin_axes", "unit_scales"};
-  for (int i = 0; i < 3; i++) {
+  const int ninput = static_cast<int>(PyTuple_Size(edges_tuple));
+
+  /* We need a bin axis for every input axis. */
+  if (!PySequence_Check(bin_axes) || PySequence_Size(bin_axes) != ninput) {
+    PyErr_Format(PyExc_ValueError,
+                 "[Populations.__init__]: bin_axes must be a sequence with "
+                 "one entry per set of edges (%d).",
+                 ninput);
+    return;
+  }
+
+  /* We need one log flag and unit scale per grid axis. */
+  PyObject *per_axis[2] = {log_flags, unit_scales};
+  const char *per_axis_names[2] = {"log_flags", "unit_scales"};
+  for (int i = 0; i < 2; i++) {
     if (!PySequence_Check(per_axis[i]) ||
         PySequence_Size(per_axis[i]) != ndim) {
       PyErr_Format(PyExc_ValueError,
@@ -110,12 +131,12 @@ void Populations::init_(PyObject *edges_tuple, PyArrayObject *np_masses,
 
   /* The masses must have a leading population axis then one per axis. */
   if (!PyArray_Check(reinterpret_cast<PyObject *>(np_masses)) ||
-      PyArray_NDIM(np_masses) != ndim + 1) {
+      PyArray_NDIM(np_masses) != ninput + 1) {
     PyErr_Format(PyExc_ValueError,
                  "[Populations.__init__]: masses must be an array of shape "
                  "(npop, nbins_0, ..., "
                  "nbins_%d).",
-                 ndim - 1);
+                 ninput - 1);
     return;
   }
   npop = static_cast<int>(PyArray_DIM(np_masses, 0));
@@ -129,15 +150,17 @@ void Populations::init_(PyObject *edges_tuple, PyArrayObject *np_masses,
   /* Storage for the edge labels, since float_names only holds pointers. */
   std::array<std::string, MAX_GRID_NDIM> edge_labels;
 
-  /* Validate each grid axis, counting the bins in a single population. */
+  /* Validate each axis (the grid's first, then any the grid doesn't have),
+   * counting the bins a single population has on the grid's axes. */
   std::array<bool, MAX_GRID_NDIM> seen = {};
   ncells = 1;
-  for (int idim = 0; idim < ndim; idim++) {
+  for (int idim = 0; idim < ninput; idim++) {
 
     /* Extract the axis name (if given) so errors can name the axis. A
      * missing or invalid name is not fatal, we just fall back to the axis
      * index. */
-    axis_names_[idim] = "grid axis " + std::to_string(idim);
+    axis_names_[idim] = (idim < ndim ? "grid axis " : "marginalised axis ") +
+                        std::to_string(idim);
     if (prop_names != NULL && PySequence_Check(prop_names) &&
         !PyUnicode_Check(prop_names)) {
       PyObject *name_obj = PySequence_GetItem(prop_names, idim);
@@ -167,7 +190,7 @@ void Populations::init_(PyObject *edges_tuple, PyArrayObject *np_masses,
     if (PyErr_Occurred()) {
       return;
     }
-    if (axis < 0 || axis >= ndim || seen[axis]) {
+    if (axis < 0 || axis >= ninput || seen[axis]) {
       PyErr_SetString(PyExc_ValueError,
                       "[Populations.__init__]: bin_axes must be a permutation "
                       "of the input axes.");
@@ -212,6 +235,12 @@ void Populations::init_(PyObject *edges_tuple, PyArrayObject *np_masses,
                    axis_name, nbins[idim]);
       return;
     }
+
+    /* An axis the grid doesn't have is summed over, so it has no cells of
+     * its own, log flag or unit scale. */
+    if (idim >= ndim) {
+      continue;
+    }
     ncells *= nbins[idim];
 
     /* Get the log flag for this axis. */
@@ -246,7 +275,7 @@ void Populations::init_(PyObject *edges_tuple, PyArrayObject *np_masses,
   }
 
   /* Check the dtypes match and the arrays are contiguous. */
-  if (!is_matching_float_dtypes(float_arrays, float_names, ndim + 1,
+  if (!is_matching_float_dtypes(float_arrays, float_names, ninput + 1,
                                 &float_typenum_)) {
     return;
   }
@@ -259,7 +288,7 @@ void Populations::init_(PyObject *edges_tuple, PyArrayObject *np_masses,
 
   /* Store the pointers and check the edges are non-decreasing. */
   masses_ = PyArray_DATA(np_masses);
-  for (int idim = 0; idim < ndim; idim++) {
+  for (int idim = 0; idim < ninput; idim++) {
     PyArrayObject *np_edges =
         reinterpret_cast<PyArrayObject *>(PyTuple_GetItem(edges_tuple, idim));
     if (PyArray_TYPE(np_edges) != float_typenum_) {
@@ -302,12 +331,12 @@ void Populations::init_(PyObject *edges_tuple, PyArrayObject *np_masses,
     /* The mask must be a contiguous (nmask, 2) float64 array with at most
      * one row per axis. */
     if (PyArray_TYPE(np_mask) != NPY_FLOAT64 || PyArray_NDIM(np_mask) != 2 ||
-        PyArray_DIM(np_mask, 0) > ndim || PyArray_DIM(np_mask, 1) != 2) {
+        PyArray_DIM(np_mask, 0) > ninput || PyArray_DIM(np_mask, 1) != 2) {
       PyErr_Format(PyExc_ValueError,
                    "[Populations.__init__]: mask must be a float64 array of "
                    "shape (nmask, 2), with nmask <= %d, holding the allowed "
                    "range along each axis.",
-                   ndim);
+                   ninput);
       return;
     }
     if (!is_c_contiguous(np_mask, "mask")) {
@@ -318,11 +347,111 @@ void Populations::init_(PyObject *edges_tuple, PyArrayObject *np_masses,
      * (input axes without a row stay open). */
     const int nmask = static_cast<int>(PyArray_DIM(np_mask, 0));
     const double *ranges = static_cast<const double *>(PyArray_DATA(np_mask));
-    for (int idim = 0; idim < ndim; idim++) {
+    for (int idim = 0; idim < ninput; idim++) {
       if (bin_axis_[idim] < nmask) {
         mask_lo_[idim] = ranges[2 * bin_axis_[idim]];
         mask_hi_[idim] = ranges[2 * bin_axis_[idim] + 1];
       }
     }
+  }
+
+  /* Sum the masses over any input axes the grid doesn't have, from here on
+   * we only have the grid's axes. */
+  if (ninput > ndim) {
+    marginalise_(ninput);
+  }
+}
+
+/**
+ * @brief Sum the masses over the input axes the grid doesn't have.
+ *
+ * The grid can't tell bins along these axes apart, so their masses are
+ * summed into a copy of the masses with only the grid's axes (in the grid's
+ * axis order). The mask is applied along them here, each bin only
+ * contributes the fraction of it inside the mask's range, so a mask on an
+ * axis the grid doesn't have still works.
+ *
+ * NOTE: This is a single serial pass over the masses, done once per
+ * extraction. Thread it over the populations if it ever shows up in a
+ * profile.
+ *
+ * @param ninput: The number of input axes (grid axes plus those the grid
+ *                doesn't have).
+ */
+void Populations::marginalise_(int ninput) {
+
+  /* Get the fraction of every bin along the marginalised axes that is
+   * inside the mask's range (1 without a mask). */
+  std::array<std::vector<double>, MAX_GRID_NDIM> scales;
+  for (int idim = ndim; idim < ninput; idim++) {
+    scales[idim].resize(nbins[idim]);
+    dispatch_float(float_typenum_, [&](auto r) {
+      using Real = decltype(r);
+      const Real *edges = get_edges<Real>(idim);
+      for (int ibin = 0; ibin < nbins[idim]; ibin++) {
+        double lo = static_cast<double>(edges[ibin]);
+        double hi = static_cast<double>(edges[ibin + 1]);
+        scales[idim][ibin] = clip_bin_to_mask(idim, lo, hi);
+      }
+      return true;
+    });
+  }
+
+  /* Count the bins a single population has across every input axis. */
+  int ninput_cells = 1;
+  for (int idim = 0; idim < ninput; idim++) {
+    ninput_cells *= nbins[idim];
+  }
+
+  /* Make somewhere to sum the masses into (zeroed, at the masses' dtype). */
+  const size_t item_size = float_typenum_ == NPY_FLOAT64 ? 8 : 4;
+  marginal_masses_.reset(
+      std::calloc(static_cast<size_t>(npop) * ncells, item_size));
+  if (marginal_masses_ == nullptr) {
+    PyErr_NoMemory();
+    return;
+  }
+
+  /* Sum each input bin into the bin holding it on the grid's axes. */
+  dispatch_float(float_typenum_, [&](auto r) {
+    using Real = decltype(r);
+    const Real *in = static_cast<const Real *>(masses_);
+    Real *out = static_cast<Real *>(marginal_masses_.get());
+    std::array<int, MAX_GRID_NDIM> input_inds;
+    for (int icell = 0; icell < ninput_cells; icell++) {
+
+      /* Unravel the index in the masses' (input axis) layout. */
+      get_indices_from_flat(icell, ninput, input_nbins_, input_inds);
+
+      /* Get the fraction of this bin inside the mask along the
+       * marginalised axes, there is nothing to add if it is outside. */
+      double scale = 1.0;
+      for (int idim = ndim; idim < ninput; idim++) {
+        scale *= scales[idim][input_inds[bin_axis_[idim]]];
+      }
+      if (scale <= 0.0) {
+        continue;
+      }
+
+      /* Get the flat index of the bin holding it on the grid's axes. */
+      int iout = 0;
+      for (int idim = 0; idim < ndim; idim++) {
+        iout = iout * nbins[idim] + input_inds[bin_axis_[idim]];
+      }
+
+      /* Add this bin's mass for every population. */
+      for (int ipop = 0; ipop < npop; ipop++) {
+        out[static_cast<size_t>(ipop) * ncells + iout] += static_cast<Real>(
+            in[static_cast<size_t>(ipop) * ninput_cells + icell] * scale);
+      }
+    }
+    return true;
+  });
+
+  /* The masses are now our copy, laid out in the grid's axis order. */
+  masses_ = marginal_masses_.get();
+  for (int idim = 0; idim < ndim; idim++) {
+    bin_axis_[idim] = idim;
+    input_nbins_[idim] = nbins[idim];
   }
 }

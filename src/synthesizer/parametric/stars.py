@@ -1305,32 +1305,6 @@ class Stars(StarsComponent):
 
         return axis_edges, axis_units
 
-    @staticmethod
-    def _marginalise(edges, masses, keep):
-        """Sum bins over every axis not in keep.
-
-        Args:
-            edges (dict):
-                The bin edges keyed by axis name, in the order of the masses'
-                axes (after the population axis).
-            masses (np.ndarray):
-                The bin masses.
-            keep (iterable of str):
-                The axes to keep.
-
-        Returns:
-            tuple:
-                The edges and masses along the kept axes.
-        """
-        # Sum over the dropped axes (offset by the population axis)
-        axes = list(edges)
-        drop = tuple(i + 1 for i, axis in enumerate(axes) if axis not in keep)
-        if drop:
-            masses = np.sum(masses, axis=drop)
-
-        # Keep the edges of the remaining axes in order
-        return {axis: edges[axis] for axis in axes if axis in keep}, masses
-
     @timed("ParametricStars._get_bins_at_earlier_time")
     def _get_bins_at_earlier_time(self, age_offset):
         """Get the bins describing this population at an earlier time.
@@ -1540,15 +1514,8 @@ class Stars(StarsComponent):
             self.log10metallicities if log_metals else self.metallicities
         )
 
-        # Sum over any other axes, the mask then only applies to the ages
-        # and metallicities
-        edges, masses = self._marginalise(
-            edges, masses, ("ages", "metallicities")
-        )
-        if mask is not None:
-            mask = np.ascontiguousarray(mask[..., :2, :])
-
-        # Spread the bins onto the axis points (ages are always log10)
+        # Spread the bins onto the axis points (ages are always log10), the
+        # extension sums over any axes after the ages and metallicities
         return compute_parametric_weights(
             (
                 np.ascontiguousarray(self.log10ages, dtype=np.float64),
@@ -1556,11 +1523,11 @@ class Stars(StarsComponent):
             ),
             tuple(
                 np.ascontiguousarray(edges[axis], dtype=np.float64)
-                for axis in ("ages", "metallicities")
+                for axis in edges
             ),
             np.ascontiguousarray(masses, dtype=np.float64),
             (True, log_metals),
-            (0, 1),
+            tuple(range(len(edges))),
             (1.0, 1.0),
             1,
             mask,
@@ -1612,8 +1579,8 @@ class Stars(StarsComponent):
         """Map bins onto a grid's axes.
 
         Bin axes the grid doesn't have (or that aren't mapped onto) are
-        summed over, and a grid axis with no bins has all the mass at a
-        single value (see _get_unbinned_axis_value).
+        summed over by the extension, and a grid axis with no bins has all
+        the mass at a single value (see _get_unbinned_axis_value).
 
         Args:
             grid (Grid):
@@ -1643,13 +1610,11 @@ class Stars(StarsComponent):
             compute_parametric_weights,
         )
 
-        # Sum over the bin axes the grid doesn't have (or we aren't mapping
-        # onto)
+        # Get the grid axes we are mapping onto and the bin axis behind each
         grid_axes = grid._extract_axes[:naxes]
         grid_bin_axes = [
             a[5:] if a.startswith("log10") else a for a in grid_axes
         ]
-        edges, masses = self._marginalise(edges, masses, grid_bin_axes)
         axes = list(edges)
 
         # Set up lists for the bin edges along each grid axis, whether the
@@ -1695,6 +1660,16 @@ class Stars(StarsComponent):
                     units, grid._axes_units[bin_axis]
                 )
             )
+
+        # The extension sums over the bin axes the grid doesn't have (or we
+        # aren't mapping onto), their edges and bin axes go after the grid
+        # axes'
+        for i, bin_axis in enumerate(axes):
+            if bin_axis not in grid_bin_axes:
+                grid_edges.append(
+                    np.ascontiguousarray(edges[bin_axis], dtype=np.float64)
+                )
+                bin_axes.append(i)
 
         # Spread the bins onto the grid points
         return compute_parametric_weights(

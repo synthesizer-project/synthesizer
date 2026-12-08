@@ -562,7 +562,10 @@ static void integrated_spectra_loop(GridProps *grid_props,
  *                     grid axis.
  * @param np_masses: The masses with shape (npop, nbins_0, ..., nbins_N).
  * @param log_flags: One boolean per grid axis flagging log10 grid axes.
- * @param bin_axes: The input (masses/mask) axis matching each grid axis.
+ * @param bin_axes: The input (masses/mask) axis matching each grid axis,
+ *                  then any input axes the grid doesn't have (their edges
+ *                  follow the grid axes' and the masses are summed over
+ *                  them).
  * @param unit_scales: The factor converting each grid axis' edges into the
  *                     grid axis' units.
  * @param nthreads: The number of threads to use.
@@ -713,7 +716,10 @@ PyObject *compute_integrated_parametric_sed(PyObject *self, PyObject *args) {
  *                     grid axis.
  * @param np_masses: The masses with shape (npop, nbins_0, ..., nbins_N).
  * @param log_flags: One boolean per grid axis flagging log10 grid axes.
- * @param bin_axes: The input (masses/mask) axis matching each grid axis.
+ * @param bin_axes: The input (masses/mask) axis matching each grid axis,
+ *                  then any input axes the grid doesn't have (their edges
+ *                  follow the grid axes' and the masses are summed over
+ *                  them).
  * @param unit_scales: The factor converting each grid axis' edges into the
  *                     grid axis' units.
  * @param nthreads: The number of threads to use.
@@ -883,7 +889,10 @@ PyObject *compute_population_seds(PyObject *self, PyObject *args) {
  *                     grid axis.
  * @param np_masses: The masses with shape (npop, nbins_0, ..., nbins_N).
  * @param log_flags: One boolean per grid axis flagging log10 grid axes.
- * @param bin_axes: The input (masses/mask) axis matching each grid axis.
+ * @param bin_axes: The input (masses/mask) axis matching each grid axis,
+ *                  then any input axes the grid doesn't have (their edges
+ *                  follow the grid axes' and the masses are summed over
+ *                  them).
  * @param unit_scales: The factor converting each grid axis' edges into the
  *                     grid axis' units.
  * @param nthreads: The number of threads to use.

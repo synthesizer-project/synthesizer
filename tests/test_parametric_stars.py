@@ -3456,11 +3456,33 @@ class TestGridAxes:
                 lnus.append(emitter.get_spectra(model).lnu.value)
             np.testing.assert_allclose(lnus[0], lnus[1], rtol=1e-10)
 
-        # But a mask on the missing axis can't be applied
+        # A mask on the missing axis still applies, here it only keeps the
+        # upper point holding 3/4 of the mass
+        unmasked = plain.get_spectra(IncidentEmission(test_grid)).lnu.value
         model = IncidentEmission(test_grid)
         model.add_mask("ionisation_parameter", ">", 1e-3 * dimensionless)
-        with pytest.raises(exceptions.InconsistentArguments):
-            stars.get_spectra(model)
+        np.testing.assert_allclose(
+            stars.get_spectra(model).lnu.value, 0.75 * unmasked, rtol=1e-10
+        )
+
+        # A finite bin keeps the fraction of it inside the mask, so cutting
+        # a single bin along the missing axis in half halves the emission
+        age_edges = np.array([1e7, 1e8])
+        metal_edges = np.array([0.005, 0.02])
+        binned = Stars.from_binned(
+            age_edges,
+            metal_edges,
+            np.ones((1, 1, 1)),
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
+            ionisation_parameter_edges=[1e-4, 1e-2],
+        )
+        full = binned.get_spectra(IncidentEmission(test_grid)).lnu.value
+        model = IncidentEmission(test_grid)
+        model.add_mask("ionisation_parameter", ">", 5.05e-3 * dimensionless)
+        np.testing.assert_allclose(
+            binned.get_spectra(model).lnu.value, 0.5 * full, rtol=1e-10
+        )
 
     def test_missing_value_raises(self, u_grid):
         """A grid axis with no bins or value raises.

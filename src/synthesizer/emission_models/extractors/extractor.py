@@ -1515,7 +1515,8 @@ class ParametricExtractorBase(Extractor):
         units and axis order, so we also return the bin axis matching each
         grid axis and the factor converting each axis' edges into the
         grid's units. An axis the emitter is binned along that the grid
-        doesn't have is summed over.
+        doesn't have is summed over by the extension, so its edges (which
+        any mask along it needs) and bin axis follow the grid axes'.
 
         Args:
             emitter (Stars):
@@ -1552,17 +1553,11 @@ class ParametricExtractorBase(Extractor):
             axis.replace("log10", "") for axis in self._emitter_attributes
         ]
 
-        # Get the axes the emitter is binned along that the grid has, any
-        # others are summed over in the weight variable
-        kept_axes = [
-            axis for axis in emitter.bin_axes if axis in grid_bin_axes
-        ]
-
         # Extract the weight variable first, any grid axes the emitter isn't
         # binned along are its trailing axes (of length 1 until a value per
         # population is spread along one below)
         weight = self._get_emitter_weights(emitter, model)
-        next_axis = len(kept_axes)
+        next_axis = len(emitter.bin_axes)
 
         # Set up lists to store the extracted attributes, the bin axis
         # matching each grid axis and its unit conversion factor
@@ -1591,7 +1586,7 @@ class ParametricExtractorBase(Extractor):
                     if isinstance(value, unyt_array)
                     else 1.0
                 )
-                bin_axes.append(kept_axes.index(bin_axis))
+                bin_axes.append(emitter.bin_axes.index(bin_axis))
                 extracted.append(
                     emitter.get_bin_edges(bin_axis, values_only=True)
                 )
@@ -1674,7 +1669,7 @@ class ParametricExtractorBase(Extractor):
             # Get the input axis this grid axis takes, either the emitter's
             # bin axis or the next of the weight variable's trailing axes
             if bin_axis in emitter.bin_axes:
-                bin_axes.append(kept_axes.index(bin_axis))
+                bin_axes.append(emitter.bin_axes.index(bin_axis))
             else:
                 bin_axes.append(next_axis)
                 next_axis += 1
@@ -1690,6 +1685,16 @@ class ParametricExtractorBase(Extractor):
             )
             unit_scales.append(1.0)
 
+        # The extension sums over any axes the emitter is binned along that
+        # the grid doesn't have, their edges and bin axes go after the grid
+        # axes'
+        for i, bin_axis in enumerate(emitter.bin_axes):
+            if bin_axis not in grid_bin_axes:
+                bin_axes.append(i)
+                extracted.append(
+                    emitter.get_bin_edges(bin_axis, values_only=True)
+                )
+
         # Check if the mass is outside the grid axes if necessary
         if do_grid_check:
             self.check_emitter_attrs(
@@ -1703,8 +1708,7 @@ class ParametricExtractorBase(Extractor):
 
         These are the bin masses, with a trailing length 1 axis for each grid
         axis the emitter isn't binned along. This is a view, so nothing is
-        copied, unless the emitter is binned along axes the grid doesn't
-        have, which are summed over.
+        copied.
 
         Args:
             emitter (Stars):
@@ -1718,41 +1722,16 @@ class ParametricExtractorBase(Extractor):
             np.ndarray:
                 The weights, without units.
         """
-        # Sum over any axes the emitter is binned along that the grid doesn't
-        # have
-        masses = emitter.bin_masses
-        dropped = self._get_dropped_axes(emitter)
-        if len(dropped) > 0:
-            masses = np.sum(masses, axis=tuple(i + 1 for i in dropped))
-
         # Add a length 1 axis for each grid axis the emitter isn't binned
-        # along
-        nextra = max(self._grid_naxes - (masses.ndim - 1), 0)
-        return masses.reshape(masses.shape + (1,) * nextra)
-
-    def _get_dropped_axes(self, emitter):
-        """Get the axes the emitter is binned along that the grid lacks.
-
-        Args:
-            emitter (Stars):
-                The parametric emitter object.
-
-        Returns:
-            list of int:
-                The index (in the emitter's bin axes) of each axis the grid
-                doesn't have.
-        """
-        # Get the bin axis behind each grid axis (without any log10 prefix)
+        # along (the emitter can also be binned along axes the grid doesn't
+        # have, so we count the grid axes it has no bins on)
         grid_bin_axes = [
             axis.replace("log10", "") for axis in self._emitter_attributes
         ]
-
-        # Find the emitter's bin axes that aren't among them
-        return [
-            i
-            for i, axis in enumerate(emitter.bin_axes)
-            if axis not in grid_bin_axes
-        ]
+        nextra = sum(axis not in emitter.bin_axes for axis in grid_bin_axes)
+        return emitter.bin_masses.reshape(
+            emitter.bin_masses.shape + (1,) * nextra
+        )
 
     def _get_weights_key(self, extracted, weight, bin_axes, unit_scales, mask):
         """Get the key an extraction's grid weights are stored under.
@@ -1827,9 +1806,6 @@ class ParametricExtractorBase(Extractor):
         takes a single set of ranges, so here we drop the excluded
         populations from the weights and return the shared ranges.
 
-        The ranges follow the emitter's bin axes, so any along axes the grid
-        doesn't have (which the weights were summed over) are removed.
-
         Args:
             emitter (Stars):
                 The parametric emitter.
@@ -1845,44 +1821,13 @@ class ParametricExtractorBase(Extractor):
                 The weights of the included populations, the (nbin_axes, 2)
                 ranges they share (or None) and which populations were
                 included (or None if they all were).
-
-        Raises:
-            InconsistentArguments:
-                If the mask restricts an axis the grid doesn't have.
         """
-        # Nothing to do without a mask
-        if mask is None:
+        # Nothing to do without a range per population
+        if mask is None or mask.ndim == 2:
             return weight, mask, None
 
-        # Find which populations the mask includes (before removing any
-        # axes, an excluded population is flagged by an emptied range)
-        include = emitter.get_population_mask(mask) if mask.ndim == 3 else None
-
-        # Remove the ranges along any axes the grid doesn't have
-        dropped = self._get_dropped_axes(emitter)
-        if len(dropped) > 0:
-            # Only the included populations' ranges need checking
-            ranges = mask if include is None else mask[include]
-
-            # NOTE: the masses are already summed over these axes, so a
-            # range restricting one can't be applied. Clip the bins before
-            # summing if this is ever needed
-            for i in dropped:
-                edges = emitter.get_bin_edges(
-                    emitter.bin_axes[i], values_only=True
-                )
-                if np.any(ranges[..., i, 0] > edges[0]) or np.any(
-                    ranges[..., i, 1] < edges[-1]
-                ):
-                    raise exceptions.InconsistentArguments(
-                        f"Can't mask on {emitter.bin_axes[i]}, the grid "
-                        f"({self._emitter_attributes}) has no such axis."
-                    )
-            mask = np.delete(mask, dropped, axis=-2)
-
-        # Nothing more to do without a range per population
-        if mask.ndim == 2:
-            return weight, mask, None
+        # Find which populations the mask includes
+        include = emitter.get_population_mask(mask)
 
         # If every population is excluded any of the (empty) ranges will
         # exclude everything
