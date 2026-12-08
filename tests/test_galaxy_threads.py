@@ -248,3 +248,78 @@ def test_threaded_flushing_matches_serial(
     assert len(outputs) > 0
     for key in outputs:
         np.testing.assert_array_equal(expected[key], found[key], err_msg=key)
+
+
+def test_threaded_checkpoint_resume_matches_serial(
+    no_gil, monkeypatch, test_grid, nebular_emission_model, tmp_path
+):
+    """Test a threaded run killed and resumed writes the serial file.
+
+    Args:
+        no_gil (None): Pretends the GIL is disabled.
+        monkeypatch (MonkeyPatch): Used to kill the run.
+        test_grid (Grid): The grid the galaxies are made with.
+        nebular_emission_model (EmissionModel): The model to run with.
+        tmp_path (Path): The directory to write the files to.
+    """
+    # Write a serial run without checkpointing
+    serial = _run(test_grid, nebular_emission_model, 1)
+    serial.write(tmp_path / "serial.hdf5")
+
+    # Kill a threaded run (checkpointing after every galaxy) while it
+    # finishes its fourth galaxy. By then the workers have already
+    # processed galaxies the checkpoint doesn't hold.
+    original = Pipeline._unpack_results
+    calls = []
+
+    def _crashing_unpack(pipeline, gal):
+        """Unpack a galaxy, failing once 3 have been done.
+
+        Args:
+            pipeline (Pipeline): The pipeline unpacking the galaxy.
+            gal (Galaxy): The galaxy to unpack.
+
+        Raises:
+            RuntimeError: If 3 galaxies have already been unpacked.
+        """
+        calls.append(gal)
+        if len(calls) > 3:
+            raise RuntimeError("killed")
+        original(pipeline, gal)
+
+    monkeypatch.setattr(Pipeline, "_unpack_results", _crashing_unpack)
+    with pytest.raises(RuntimeError, match="killed"):
+        _run(
+            test_grid,
+            nebular_emission_model,
+            2,
+            outpath=tmp_path / "threaded.hdf5",
+            checkpoint_interval=0,
+        )
+    monkeypatch.setattr(Pipeline, "_unpack_results", original)
+    assert len(calls) == 4
+
+    # Resume it on threads from the checkpoint left after 3 galaxies
+    resumed = _run(
+        test_grid,
+        nebular_emission_model,
+        2,
+        outpath=tmp_path / "threaded.hdf5",
+        checkpoint_interval=0,
+        resume=True,
+    )
+    resumed.write()
+
+    # Each operation should be counted once per galaxy, despite the first
+    # run having processed galaxies it never finished
+    assert resumed._op_counts == serial._op_counts
+
+    # Every output should match, including its galaxy ordering
+    expected = _read_datasets(tmp_path / "serial.hdf5")
+    found = _read_datasets(tmp_path / "threaded.hdf5")
+    outputs = [
+        key for key in expected if key.startswith(("Galaxies", "CosmicSED"))
+    ]
+    assert len(outputs) > 0
+    for key in outputs:
+        np.testing.assert_array_equal(expected[key], found[key], err_msg=key)
