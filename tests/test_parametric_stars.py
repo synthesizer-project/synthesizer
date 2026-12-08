@@ -3601,7 +3601,7 @@ class TestAgeDependence:
         Args:
             grid (Grid):
                 The grid whose axes the population is defined on.
-            metal_dist (ZDist.*):
+            metal_dist (ZDist.*/callable/float):
                 The metallicity distribution.
             **kwargs (dict):
                 Any other arguments for the Stars.
@@ -3668,16 +3668,16 @@ class TestAgeDependence:
                 The test grid fixture.
         """
         for fixed, func in (
+            (ZDist.DeltaConstant(metallicity=0.01), lambda age: 0.01),
             (
                 ZDist.DeltaConstant(metallicity=0.01),
-                ZDist.DeltaConstant(metallicity=lambda age: 0.01),
+                lambda age: ZDist.DeltaConstant(metallicity=0.01),
             ),
             (
                 ZDist.Normal(mean=0.01, sigma=0.003),
-                ZDist.Normal(mean=lambda age: 0.01, sigma=0.003),
+                lambda age: ZDist.Normal(mean=0.01, sigma=0.003),
             ),
         ):
-            assert func.depends_on_age and not fixed.depends_on_age
             np.testing.assert_allclose(
                 self._lnu(self._stars(test_grid, func), test_grid),
                 self._lnu(self._stars(test_grid, fixed), test_grid),
@@ -3691,9 +3691,7 @@ class TestAgeDependence:
             test_grid (Grid):
                 The test grid fixture.
         """
-        stars = self._stars(
-            test_grid, ZDist.DeltaConstant(metallicity=self._z_of_t)
-        )
+        stars = self._stars(test_grid, self._z_of_t)
         np.testing.assert_allclose(
             self._lnu(stars, test_grid),
             self._lnu(self._dense_particles(), test_grid),
@@ -3730,7 +3728,7 @@ class TestAgeDependence:
 
         stars = self._stars(
             u_grid,
-            ZDist.DeltaConstant(metallicity=self._z_of_t),
+            self._z_of_t,
             ionisation_parameter=10 ** np.linspace(-4, -2, 9),
             ionisation_parameter_dist=u_of_age,
         )
@@ -3778,9 +3776,7 @@ class TestAgeDependence:
             test_grid (Grid):
                 The test grid fixture.
         """
-        stars = self._stars(
-            test_grid, ZDist.DeltaConstant(metallicity=lambda age: 0.5)
-        )
+        stars = self._stars(test_grid, lambda age: 0.5)
         assert stars.get_bin_edges("metallicities", values_only=True)[-1] == (
             0.5
         )
@@ -3880,11 +3876,23 @@ class TestGridAxesEdgeCases:
             test_grid (Grid):
                 The test grid fixture.
         """
+
         # Young stars get a U far beyond the axis
-        dist = Dist.Normal(
-            mean=lambda age: np.where(age > 1e8 * yr, 5e-3, 1.0),
-            sigma=1e-3,
-        )
+        def dist(age):
+            """Return a normal whose mean depends on age.
+
+            Args:
+                age (unyt_array):
+                    The ages of the samples.
+
+            Returns:
+                Dist.Normal:
+                    The distribution at each age.
+            """
+            return Dist.Normal(
+                mean=np.where(age > 1e8 * yr, 5e-3, 1.0), sigma=1e-3
+            )
+
         with pytest.raises(exceptions.InconsistentArguments):
             self._stars(
                 test_grid,
@@ -4306,26 +4314,47 @@ class TestAxisInterface:
         """
         shapes = []
 
-        def mean(age):
-            """Record the shape of the ages and return a mean metallicity.
+        def dist(age):
+            """Record the shape of the ages and return a distribution.
 
             Args:
                 age (unyt_array):
                     The ages of the samples.
 
             Returns:
-                unyt_array:
-                    The mean metallicity at each age.
+                Dist.Normal:
+                    The distribution at each age.
             """
             shapes.append(np.shape(age))
-            return 0.01 + 0.0 * age / yr
+            return Dist.Normal(0.01 + 0.0 * age / yr, 1e-3)
 
         self._stars(
             test_grid,
             ionisation_parameter=[1e-4, 1e-2],
-            ionisation_parameter_dist=Dist.Normal(mean, 1e-3),
+            ionisation_parameter_dist=dist,
         )
         assert len(shapes) == 1 and len(shapes[0]) == 2
+
+    def test_metallicity_function_returning_nan_raises(self, test_grid):
+        """A metallicity function of age must return numbers.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        with pytest.raises(exceptions.InconsistentArguments):
+            Stars(
+                test_grid.log10ages,
+                test_grid.metallicities,
+                sf_hist=SFH.Constant(max_age=1e8 * yr),
+                metal_dist=lambda age: np.nan,
+                initial_mass=1e9 * Msun,
+            )
+
+    def test_function_as_a_parameter_raises(self):
+        """A distribution's parameters are numbers, not functions."""
+        with pytest.raises(exceptions.InconsistentArguments):
+            Dist.Normal(lambda age: 0.01, 1e-3).get_cdf([0.01])
 
     @pytest.mark.parametrize(
         "dist, kwargs",
@@ -4345,17 +4374,15 @@ class TestAxisInterface:
             dist (type):
                 The ZDist class.
             kwargs (dict):
-                Its fixed parameters, the first made a function of age.
+                Its fixed parameters, the first made to vary with age.
         """
-        # Make the first parameter depend on age
+        # Give the first parameter a value per sample
         name = next(iter(kwargs))
         value = kwargs[name]
-        age_dist = dist(
-            **{**kwargs, name: lambda age: value * (1 + age / Gyr)}
-        )
+        ages = np.array([[1e6, 1e8], [1e9, 5e9]])
+        age_dist = dist(**{**kwargs, name: value * (1 + ages / 1e9)})
 
         # Compare against evaluating each sample separately
-        ages = np.array([[1e6, 1e8], [1e9, 5e9]])
         edges = np.array([0.0, 0.003, 0.01, 0.02, 0.05])
         expected = np.array(
             [
@@ -4428,8 +4455,8 @@ class TestAxisCoverage:
         aged = self._stars(
             test_grid,
             ionisation_parameter=points,
-            ionisation_parameter_dist=Dist.Normal(
-                lambda age: 3e-3 + 0.0 * age / yr, 2e-3
+            ionisation_parameter_dist=lambda age: Dist.Normal(
+                3e-3 + 0.0 * age / yr, 2e-3
             ),
         )
         np.testing.assert_allclose(aged._bin_masses, fixed._bin_masses)

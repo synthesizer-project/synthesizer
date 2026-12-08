@@ -24,9 +24,9 @@ The parameters are plain numbers in the units of the axis. The points of the
 axis should span the distribution, weight below the first point goes in a bin
 from zero and weight above the last point is dropped.
 
-Any parameter can instead be a function of the stars' age. It is called once
-with the ages of every sample (a unyt_array in yr), so it must be vectorised
-(e.g. use np.exp rather than math.exp).
+A parameter can also be an array, which gives one distribution per element:
+get_cdf and get_bin_weights then return an array of the parameters' shape
+with a trailing axis for the values.
 """
 
 import numpy as np
@@ -59,43 +59,6 @@ class Common:
         """
         # Store the parameters (defined as kwargs)
         self.parameters = kwargs
-
-    @property
-    def depends_on_age(self):
-        """Whether any parameter is a function of the stars' age.
-
-        Returns:
-            bool:
-                True if any parameter is callable.
-        """
-        return any(callable(value) for value in self.parameters.values())
-
-    def at_age(self, age):
-        """Get this distribution with its parameters evaluated at an age.
-
-        Args:
-            age (unyt_quantity/unyt_array):
-                The age of the stars. An array of ages gives each evaluated
-                parameter a trailing axis, so get_cdf and get_bin_weights of
-                a closed form distribution broadcast to age.shape + (n,).
-
-        Returns:
-            Common:
-                A distribution of the same type with fixed parameters.
-        """
-        # Evaluate every function of age once over all the ages, adding a
-        # trailing axis for the values when given an array of ages
-        trailing = (Ellipsis, None) if np.ndim(age) > 0 else Ellipsis
-        return type(self)(
-            **{
-                name: (
-                    _to_float(value(age))[trailing]
-                    if callable(value)
-                    else value
-                )
-                for name, value in self.parameters.items()
-            }
-        )
 
     def get_cdf(self, values):
         """Prototype for the child defined cumulative distributions.
@@ -165,7 +128,7 @@ class Normal(Common):
         # The CDF of a normal
         values = np.asarray(values, dtype=np.float64)
         scale = _check_sigma(self.sigma) * np.sqrt(2.0)
-        return 0.5 * (1.0 + erf((values - _to_float(self.mean)) / scale))
+        return 0.5 * (1.0 + erf((values - _get_param(self.mean)) / scale))
 
 
 class LogNormal(Common):
@@ -207,7 +170,7 @@ class LogNormal(Common):
         # is ignored, the CDF is zero there)
         values = np.asarray(values, dtype=np.float64)
         with np.errstate(divide="ignore", invalid="ignore"):
-            x = (np.log10(values) - _to_float(self.log10mean)) / (
+            x = (np.log10(values) - _get_param(self.log10mean)) / (
                 _check_sigma(self.sigma) * np.sqrt(2.0)
             )
         return np.where(values > 0, 0.5 * (1.0 + erf(x)), 0.0)
@@ -222,19 +185,48 @@ def _check_sigma(sigma):
 
     Returns:
         np.ndarray of float:
-            The width without units.
+            The width without units (see _get_param).
 
     Raises:
         InconsistentArguments:
-            If the width isn't positive.
+            If the width isn't positive or is a function.
     """
     # Strip any units, then make sure we have a width to work with
-    sigma = _to_float(sigma)
+    sigma = _get_param(sigma)
     if not np.all(sigma > 0):
         raise exceptions.InconsistentArguments(
             "The sigma of a distribution must be positive."
         )
     return sigma
+
+
+def _get_param(value):
+    """Get a parameter as floats that broadcast against the values.
+
+    Args:
+        value (float/np.ndarray/unyt_array):
+            The parameter.
+
+    Returns:
+        np.ndarray of float:
+            The parameter without units. An array gets a trailing axis, so
+            each element is its own distribution over the values.
+
+    Raises:
+        InconsistentArguments:
+            If the parameter is a function.
+    """
+    # A distribution that varies is a function returning the distribution,
+    # not a distribution of functions
+    if callable(value):
+        raise exceptions.InconsistentArguments(
+            "The parameters of a distribution must be numbers, not "
+            "functions. Pass a function returning the distribution instead."
+        )
+
+    # Strip any units, a single number broadcasts as it is
+    value = _to_float(value)
+    return value[..., None] if value.ndim > 0 else value
 
 
 def _to_float(value):

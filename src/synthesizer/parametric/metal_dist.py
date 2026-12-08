@@ -15,11 +15,12 @@ Example usage:
 
     metal_dist.get_dist_weight(metals)
 
-Any parameter can instead be a function of the stars' age, called once with
-the ages of every sample (a unyt_array in yr), so it must be vectorised (e.g.
-use np.exp rather than math.exp), e.g. for an enrichment history:
+For a metallicity distribution that changes with the stars' age (e.g. an
+enrichment history) give Stars a function of age instead, returning either
+the metallicity at each age or a ZDist:
 
-    metal_dist = ZDist.DeltaConstant(metallicity=lambda age: ...)
+    metal_dist = lambda age: ...
+    metal_dist = lambda age: ZDist.LogNormal(log10metallicity=..., sigma=0.2)
 
 """
 
@@ -27,7 +28,6 @@ import numpy as np
 
 from synthesizer import exceptions
 from synthesizer.parametric import dist as _dist
-from synthesizer.parametric.dist import _to_float
 
 # The number of log spaced panels the numerical CDF integrates the
 # distribution over (spanning 8 decades below the highest metallicity needed)
@@ -202,41 +202,13 @@ class DeltaConstant(Common):
         )
 
         # Handled wether we've been passed logged or linear metallicity and
-        # set the attributes accordingly (a function of age is evaluated
-        # when the population is binned, see Common.at_age)
-        if self.depends_on_age:
-            self.metallicity_ = None
-            self.log10metallicity_ = None
-        elif metallicity is not None:
+        # set the attributes accordingly.
+        if metallicity is not None:
             self.metallicity_ = metallicity
             self.log10metallicity_ = np.log10(self.metallicity_)
         else:
             self.log10metallicity_ = log10metallicity
             self.metallicity_ = 10**self.log10metallicity_
-
-    def get_metallicities(self, ages):
-        """Get the metallicity of stars formed at each of a set of ages.
-
-        Args:
-            ages (unyt_array):
-                The ages of the stars (any shape).
-
-        Returns:
-            np.ndarray of float:
-                The (linear) metallicity at each age.
-        """
-        # Evaluate whichever metallicity was given (at every age at once if
-        # it's a function of age)
-        metal = self.parameters["metallicity"]
-        log10metal = self.parameters["log10metallicity"]
-        if metal is None:
-            value = log10metal(ages) if callable(log10metal) else log10metal
-            value = 10 ** _to_float(value)
-        else:
-            value = _to_float(metal(ages) if callable(metal) else metal)
-
-        # A fixed value is the same at every age
-        return np.broadcast_to(value, np.shape(ages))
 
     def get_metallicity(self, *args):
         """Return the single metallicity.

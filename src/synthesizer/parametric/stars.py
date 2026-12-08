@@ -293,7 +293,7 @@ class Stars(StarsComponent):
                     - An array describing the star formation history.
                     - An instance of one of the child classes of SFH. This
                       will be used to calculate an array describing the SFH.
-            metal_dist (float/unyt_quantity/np.ndarray of float/ZDist.*):
+            metal_dist (float/unyt_quantity/np.ndarray/ZDist.*/callable):
                 Either:
                     - A metallicity at which to compute an instantaneous
                       ZH, i.e. all stellar mass populating a single Z bin.
@@ -301,6 +301,11 @@ class Stars(StarsComponent):
                     - An instance of one of the child classes of ZH. This
                       will be used to calculate an array describing the
                       metallicity distribution.
+                    - A function of age returning the metallicity at each
+                      age or a ZDist whose parameters are arrays over the
+                      ages (e.g. an enrichment history). It is called once
+                      with every age (a unyt_array), so it must be
+                      vectorised.
             fesc (float):
                 The escape fraction of incident radiation from the stars.
             fesc_ly_alpha (float):
@@ -321,17 +326,18 @@ class Stars(StarsComponent):
                 either:
                     - An array of the weight at each point of the axis.
                       These are normalised, so the mass is unchanged.
-                    - A distribution object (e.g. Dist.LogNormal), whose
-                      parameters can be functions of age. The points should
-                      span the distribution, weight below the first point
-                      goes in a bin from zero and weight above the last is
-                      dropped.
+                    - A distribution object (e.g. Dist.LogNormal). The
+                      points should span the distribution, weight below the
+                      first point goes in a bin from zero and weight above
+                      the last is dropped.
                     - A function of age returning the value at each age.
                       Each value is split linearly between the points
                       either side of it, so the points should include the
                       grid's (simplest is to pass the grid's own axis). It
                       is called once with every age (a unyt_array), so it
-                      must be vectorised.
+                      must be vectorised. It can instead return a
+                      distribution object whose parameters are arrays over
+                      the ages.
                 Each distribution is combined with the age and metallicity
                 bins as an outer product (use from_binned for a joint
                 distribution). A value for the axis fixed on the emission
@@ -414,8 +420,8 @@ class Stars(StarsComponent):
             )
 
         # Store the metallicity distribution we've been given, either...
-        if issubclass(type(metal_dist), ZDistCommon):
-            self.metal_dist_func = metal_dist  # a ZDist function
+        if issubclass(type(metal_dist), ZDistCommon) or callable(metal_dist):
+            self.metal_dist_func = metal_dist  # a ZDist or function of age
             self.metal_dist = None
             self._instant_metallicity = None
         elif isinstance(metal_dist, (unyt_quantity, float, np.floating)):
@@ -771,15 +777,21 @@ class Stars(StarsComponent):
         # Bin the ages
         age_edges, age_masses = self._get_age_bins(0.0)
 
-        # A metallicity distribution that depends on age is averaged over
-        # the mass formed in each age bin, so it differs between age bins
-        dist = self.metal_dist_func
-        if dist is not None and dist.depends_on_age:
+        # A metallicity distribution that is a function of age is averaged
+        # over the mass formed in each age bin, so it differs between age
+        # bins
+        if callable(self.metal_dist_func):
             # Sample the ages within each age bin, along with the fraction
             # of the bin's mass formed at each
             metals = np.asarray(self.metallicities, dtype=np.float64)
             ages, weights = self._get_age_samples(age_edges, self.sf_hist_func)
-            if dist.name == "DeltaConstant":
+
+            # Evaluate the function at every sample's age, a single
+            # metallicity "distribution" is just the metallicity at each
+            dist = self.metal_dist_func(unyt_array(ages, yr))
+            if getattr(dist, "name", None) == "DeltaConstant":
+                dist = dist.get_metallicity()
+            if not isinstance(dist, ZDistCommon):
                 # Each metallicity is a point, split linearly between the
                 # points of a fine metallicity axis
                 points = self._get_fine_edges(metals)[1:]
@@ -787,7 +799,14 @@ class Stars(StarsComponent):
                 # Add points for any metallicities beyond the axis (where
                 # mass forms), so they keep their value (as a constant one
                 # does) and aren't clamped onto its ends
-                values = dist.get_metallicities(ages * yr)
+                values = np.broadcast_to(
+                    np.asarray(dist, dtype=np.float64), ages.shape
+                )
+                if not np.all(np.isfinite(values)):
+                    raise exceptions.InconsistentArguments(
+                        "The metallicity function of age returned NaN or "
+                        "infinite values."
+                    )
                 formed = values[weights * age_masses[:, None] > 0]
                 ends = (
                     np.array([formed.min(), formed.max()])
@@ -811,8 +830,8 @@ class Stars(StarsComponent):
                     weights,
                 )
             else:
-                # Any other distribution is integrated over fine bins of
-                # the axis at each sample's age, then averaged
+                # A distribution is integrated over fine bins of the axis
+                # at each sample's age, then averaged
                 metal_edges = self._get_fine_edges(metals)
                 metal_weights = self._average_over_samples(
                     self._get_sample_bin_weights(dist, ages, metal_edges),
@@ -911,13 +930,13 @@ class Stars(StarsComponent):
     def _get_sample_bin_weights(dist, ages, edges):
         """Get the bin weights of an age dependent distribution per sample.
 
-        The distribution's functions of age are called once with every
-        sample's age, and its closed form CDF broadcasts over the resulting
-        per sample parameters.
+        The distribution's closed form CDF broadcasts over its per sample
+        parameters.
 
         Args:
             dist (object):
-                The distribution, with at_age and get_bin_weights methods.
+                The distribution a function of age returned for the
+                samples' ages, with a get_bin_weights method.
             ages (np.ndarray of float):
                 The age (in yr) of each sample, (n_age_bins, n_samples).
             edges (np.ndarray of float):
@@ -927,10 +946,10 @@ class Stars(StarsComponent):
             np.ndarray:
                 The (n_age_bins, n_samples, n_bins) bin weights.
         """
-        # A function may return a single value for every age, so broadcast
+        # The parameters may be single values for every age, so broadcast
         # the weights to every sample
         return np.broadcast_to(
-            dist.at_age(ages * yr).get_bin_weights(edges),
+            dist.get_bin_weights(edges),
             ages.shape + (edges.size - 1,),
         )
 
@@ -1106,17 +1125,29 @@ class Stars(StarsComponent):
             if points.size == 1 and hasattr(dist, "get_bin_weights"):
                 dist = np.ones(1)
 
-            # A function of age or a distribution that depends on age
-            # differs between age bins, so it is averaged over the mass
-            # formed in each
-            if callable(dist) or getattr(dist, "depends_on_age", False):
+            # A function of age differs between age bins, so it is averaged
+            # over the mass formed in each
+            if callable(dist):
                 # Get the age samples if we don't have them yet
                 if samples is None:
                     samples = age_samples()
                 ages, sample_weights = samples
-                if callable(dist):
-                    # Evaluate the function at every sample's age
-                    values = dist(ages * yr)
+
+                # Evaluate the function at every sample's age
+                values = dist(unyt_array(ages, yr))
+                if hasattr(values, "get_bin_weights") and points.size == 1:
+                    # A distribution along a single point puts all the mass
+                    # there
+                    axis_edges = np.repeat(points, 2)
+                    per_sample = np.ones(ages.shape + (1,))
+                elif hasattr(values, "get_bin_weights"):
+                    # A distribution is integrated over fine bins of the
+                    # axis at each sample's age
+                    axis_edges = cls._get_fine_edges(points)
+                    per_sample = cls._get_sample_bin_weights(
+                        values, ages, axis_edges
+                    )
+                else:
                     if isinstance(values, unyt_array):
                         # Scale into the axis' units, leaving the returned
                         # array (which the function may have stored) alone
@@ -1136,13 +1167,6 @@ class Stars(StarsComponent):
                     # Split each value between the points either side of it
                     per_sample = cls._deposit_on_points(values, points)
                     axis_edges = np.repeat(points, 2)
-                else:
-                    # A distribution is integrated over fine bins of the
-                    # axis at each sample's age
-                    axis_edges = cls._get_fine_edges(points)
-                    per_sample = cls._get_sample_bin_weights(
-                        dist, ages, axis_edges
-                    )
 
                 # Average over the samples in each age bin
                 age_weights = cls._average_over_samples(
