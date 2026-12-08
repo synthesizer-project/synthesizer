@@ -405,6 +405,7 @@ class Component(ABC):
         grid_assignment_method="cic",
         out_dtype=None,
         covering_fraction=None,
+        nr_model_threads=1,
         **kwargs,
     ):
         """Generate stellar spectra as described by the emission model.
@@ -440,6 +441,11 @@ class Component(ABC):
             covering_fraction (dict):
                 No longer supported, passing it raises an error.
                 Modify the EmissionModel (or the emitter) instead.
+            nr_model_threads (int):
+                The number of threads to execute independent emission models
+                with concurrently. This requires a free-threaded (no-GIL)
+                build of Python; with the GIL enabled a warning is issued and
+                the models are executed serially.
             **kwargs (dict):
                 Any additional keyword arguments to pass to
                 EmissionModel._get_spectra, which raises an error for any it
@@ -468,6 +474,7 @@ class Component(ABC):
             if self.component_type == "Stars"
             else {"blackhole": self},
             verbose=verbose,
+            nr_model_threads=nr_model_threads,
             nthreads=nthreads,
             grid_assignment_method=grid_assignment_method,
             out_dtype=out_dtype,
@@ -497,6 +504,7 @@ class Component(ABC):
         verbose=True,
         out_dtype=None,
         covering_fraction=None,
+        nr_model_threads=1,
         **kwargs,
     ):
         """Generate stellar lines as described by the emission model.
@@ -526,6 +534,11 @@ class Component(ABC):
             covering_fraction (dict):
                 No longer supported, passing it raises an error.
                 Modify the EmissionModel (or the emitter) instead.
+            nr_model_threads (int):
+                The number of threads to execute independent emission models
+                with concurrently. This requires a free-threaded (no-GIL)
+                build of Python; with the GIL enabled a warning is issued and
+                the models are executed serially.
             kwargs (dict):
                 Any additional keyword arguments to pass to
                 EmissionModel._get_lines, which raises an error for any it
@@ -553,6 +566,7 @@ class Component(ABC):
             if self.component_type == "Stars"
             else {"blackhole": self},
             verbose=verbose,
+            nr_model_threads=nr_model_threads,
             out_dtype=out_dtype,
             **kwargs,
         )
@@ -581,6 +595,7 @@ class Component(ABC):
         cosmo=None,
         phot_type="lnu",
         postprocess=True,
+        rng_seed=None,
     ):
         """Make an ImageCollection from component luminosities or fluxes.
 
@@ -633,6 +648,9 @@ class Component(ABC):
             postprocess (bool):
                 If True, automatically apply the instrument-defined imaging
                 post-processing after raw image generation.
+            rng_seed (int):
+                The base seed for any noise the instrument applies, or None
+                for unseeded noise.
 
         Returns:
             ImageCollection/dict
@@ -771,6 +789,7 @@ class Component(ABC):
             instrument=instrument,
             phot_type=phot_type,
             limit_to=labels,
+            rng_seed=rng_seed,
         )
 
         # Return either the single image or the dict of images
@@ -788,6 +807,7 @@ class Component(ABC):
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection from component luminosities.
 
@@ -833,6 +853,11 @@ class Component(ABC):
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             ImageCollection/dict
@@ -849,6 +874,7 @@ class Component(ABC):
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="lnu",
+            rng_seed=rng_seed,
         )
 
     def get_images_flux(
@@ -861,6 +887,7 @@ class Component(ABC):
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection from component fluxes.
 
@@ -906,6 +933,11 @@ class Component(ABC):
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             ImageCollection/dict
@@ -922,6 +954,7 @@ class Component(ABC):
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="fnu",
+            rng_seed=rng_seed,
         )
 
     def _generate_line_maps(
@@ -937,6 +970,7 @@ class Component(ABC):
         cosmo=None,
         phot_type="lnu",
         postprocess=True,
+        rng_seed=None,
     ):
         """Make an ImageCollection of emission line maps per line id.
 
@@ -994,6 +1028,9 @@ class Component(ABC):
             postprocess (bool):
                 If True, automatically apply the instrument-defined mapping
                 post-processing after raw map generation.
+            rng_seed (int):
+                The base seed for any noise the instrument applies, or None
+                for unseeded noise.
 
         Returns:
             dict
@@ -1141,6 +1178,7 @@ class Component(ABC):
             instrument=instrument,
             phot_type=phot_type,
             limit_to=labels,
+            rng_seed=rng_seed,
         )
 
         if len(labels) == 1:
@@ -1158,6 +1196,7 @@ class Component(ABC):
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection of emission line maps from luminosities.
 
@@ -1201,6 +1240,11 @@ class Component(ABC):
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             dict
@@ -1218,6 +1262,7 @@ class Component(ABC):
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="lnu",
+            rng_seed=rng_seed,
         )
 
     def get_line_maps_flux(
@@ -1231,6 +1276,7 @@ class Component(ABC):
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection of emission line maps from fluxes.
 
@@ -1274,6 +1320,11 @@ class Component(ABC):
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             dict
@@ -1291,6 +1342,7 @@ class Component(ABC):
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="fnu",
+            rng_seed=rng_seed,
         )
 
     @deprecated(
