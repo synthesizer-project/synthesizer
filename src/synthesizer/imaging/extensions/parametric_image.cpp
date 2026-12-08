@@ -98,15 +98,22 @@ static const double MAX_LOG_STEP = 0.05;
 static const int MAX_SPLITS = 256;
 
 /**
- * @brief The regularised lower incomplete gamma function P(a, x).
+ * @brief The regularised incomplete gamma functions P(a, x) and Q(a, x).
+ *
+ * Whichever of the two is small is the one computed (P from its series, Q
+ * from its continued fraction), so asking for the small one never loses it
+ * to rounding in 1 - (1 - small).
  *
  * @param a: The shape (> 0).
  * @param x: The argument (>= 0).
- * @return P(a, x).
+ * @param upper: Whether to return the upper function Q = 1 - P rather than
+ *               the lower function P.
+ * @return P(a, x), or Q(a, x) if upper.
  */
-static double gamma_p(double a, double x) {
-  if (x <= 0.0) return 0.0;
-  if (x >= UNBOUNDED) return 1.0;
+static double incomplete_gamma(double a, double x, bool upper) {
+  /* The ends of the range need no work. */
+  if (x <= 0.0) return upper ? 1.0 : 0.0;
+  if (x >= UNBOUNDED) return upper ? 0.0 : 1.0;
   const double gln = std::lgamma(a);
   if (x < a + 1.0) {
     /* Series representation. */
@@ -117,7 +124,8 @@ static double gamma_p(double a, double x) {
       sum += del;
       if (std::fabs(del) < std::fabs(sum) * 1e-16) break;
     }
-    return sum * std::exp(-x + a * std::log(x) - gln);
+    const double p = sum * std::exp(-x + a * std::log(x) - gln);
+    return upper ? 1.0 - p : p;
   }
   /* Continued fraction representation (modified Lentz). */
   const double tiny = 1e-300;
@@ -134,7 +142,8 @@ static double gamma_p(double a, double x) {
     h *= del;
     if (std::fabs(del - 1.0) < 1e-16) break;
   }
-  return 1.0 - std::exp(-x + a * std::log(x) - gln) * h;
+  const double q = std::exp(-x + a * std::log(x) - gln) * h;
+  return upper ? q : 1.0 - q;
 }
 
 /**
@@ -180,24 +189,39 @@ struct Profile {
     return std::sqrt(a * a + b * b);
   }
 
-  /* The (unnormalised) surface brightness at a radius. */
-  inline double intensity(double r) const {
+  /* The log of the (unnormalised) surface brightness at a radius. */
+  inline double log_intensity(double r) const {
     if (type == SERSIC) {
-      return std::exp(-bn * (std::pow(r / scale, 1.0 / index) - 1.0));
+      return -bn * (std::pow(r / scale, 1.0 / index) - 1.0);
     }
     const double u = r / scale;
-    return std::exp(-0.5 * u * u);
+    return -0.5 * u * u;
   }
 
-  /* The fraction of the light within a radius. */
-  inline double enclosed(double r) const {
-    if (r <= 0.0) return 0.0;
-    if (r >= UNBOUNDED) return 1.0;
+  /* The (unnormalised) surface brightness at a radius. */
+  inline double intensity(double r) const {
+    return std::exp(log_intensity(r));
+  }
+
+  /* The fraction of the light within a radius, or beyond it if asked. */
+  inline double enclosed(double r, bool beyond = false) const {
+    if (r <= 0.0) return beyond ? 1.0 : 0.0;
+    if (r >= UNBOUNDED) return beyond ? 0.0 : 1.0;
     if (type == SERSIC) {
-      return gamma_p(2.0 * index, bn * std::pow(r / scale, 1.0 / index));
+      return incomplete_gamma(2.0 * index,
+                              bn * std::pow(r / scale, 1.0 / index), beyond);
     }
     const double u = r / scale;
-    return 1.0 - std::exp(-0.5 * u * u);
+    const double tail = std::exp(-0.5 * u * u);
+    return beyond ? tail : 1.0 - tail;
+  }
+
+  /* The fraction of the light between two radii. Far out the fractions
+   * within each radius both round to one, so there the difference is taken
+   * between the fractions beyond each radius instead. */
+  inline double between(double lo, double hi) const {
+    if (enclosed(lo) > 0.5) return enclosed(lo, true) - enclosed(hi, true);
+    return enclosed(hi) - enclosed(lo);
   }
 
   /* The length over which the surface brightness changes by a factor e at
@@ -260,6 +284,12 @@ static inline void get_arcs(double r, double centre, double amp, double phase,
 
 /**
  * @brief The overlap of two arcs on a circle (each at most half of it).
+ *
+ * @param s1: The start angle of the first arc.
+ * @param l1: The length of the first arc.
+ * @param s2: The start angle of the second arc.
+ * @param l2: The length of the second arc.
+ * @return The length of the circle covered by both arcs.
  */
 static inline double arc_overlap(double s1, double l1, double s2, double l2) {
   if (l1 <= 0.0 || l2 <= 0.0) return 0.0;
@@ -280,6 +310,12 @@ static inline double arc_overlap(double s1, double l1, double s2, double l2) {
  * tangent to one of the pixel's edges (where the fraction grows as a
  * square root).
  *
+ * @param prof: The population's profile.
+ * @param xl: The lower x edge of the pixel.
+ * @param xh: The upper x edge of the pixel.
+ * @param yl: The lower y edge of the pixel.
+ * @param yh: The upper y edge of the pixel.
+ * @param res: The pixel size.
  * @return The pixel's (unnormalised) light.
  */
 static double integrate_pixel_shells(const Profile &prof, double xl, double xh,
@@ -362,18 +398,26 @@ static double integrate_pixel_shells(const Profile &prof, double xl, double xh,
    * changes steeply (e.g. a narrow Gaussian along its minor axis) is
    * split until it changes by at most MAX_LOG_STEP across each piece. */
   double light = 0.0;
-  double lo = rmin, f_lo = prof.enclosed(rmin);
+
+  /* The light inside each shell edge. Far out this rounds to one, so there
+   * we count (minus) the light beyond the edge instead, the difference
+   * across a shell is its light either way. */
+  const bool far_out = prof.enclosed(rmin) > 0.5;
+  auto cumulative = [&](double r) {
+    return far_out ? -prof.enclosed(r, true) : prof.enclosed(r);
+  };
+  double lo = rmin, f_lo = cumulative(rmin);
   for (const double hi : edges) {
     if (hi <= lo) continue;
     if (hi > rmax) break;
     const double log_step =
-        std::fabs(std::log(prof.intensity(lo)) - std::log(prof.intensity(hi)));
+        std::fabs(prof.log_intensity(lo) - prof.log_intensity(hi));
     const int nsub = std::min(
         std::max((int)std::ceil(log_step / MAX_LOG_STEP), 1), MAX_SPLITS);
     double sub_lo = lo, sub_f_lo = f_lo;
     for (int k = 1; k <= nsub; k++) {
       const double sub_hi = k == nsub ? hi : lo + (hi - lo) * k / nsub;
-      const double sub_f_hi = prof.enclosed(sub_hi);
+      const double sub_f_hi = cumulative(sub_hi);
       const double mass = sub_f_hi - sub_f_lo;
       if (mass > 0.0) light += shell_light(sub_lo, sub_hi, mass);
       sub_lo = sub_hi;
@@ -393,6 +437,13 @@ static const double GL_WEIGHTS[3] = {5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0};
 /**
  * @brief Integrate a population's light over a rectangle with the 3x3
  * Gauss-Legendre rule.
+ *
+ * @param prof: The population's profile.
+ * @param xl: The lower x edge of the rectangle.
+ * @param xh: The upper x edge of the rectangle.
+ * @param yl: The lower y edge of the rectangle.
+ * @param yh: The upper y edge of the rectangle.
+ * @return The rectangle's (unnormalised) light.
  */
 static inline double gauss_legendre(const Profile &prof, double xl, double xh,
                                     double yl, double yh) {
@@ -414,6 +465,16 @@ static inline double gauss_legendre(const Profile &prof, double xl, double xh,
  *
  * The rectangle's estimate is compared with the sum of its four quarters'
  * and each quarter subdivided further until they agree to the tolerance.
+ *
+ * @param prof: The population's profile.
+ * @param xl: The lower x edge of the rectangle.
+ * @param xh: The upper x edge of the rectangle.
+ * @param yl: The lower y edge of the rectangle.
+ * @param yh: The upper y edge of the rectangle.
+ * @param coarse: The Gauss-Legendre estimate over the whole rectangle.
+ * @param tol: The absolute tolerance of the rectangle's integral.
+ * @param depth: How many times the pixel has been subdivided already.
+ * @return The rectangle's (unnormalised) light.
  */
 static double adaptive_cubature(const Profile &prof, double xl, double xh,
                                 double yl, double yh, double coarse,
@@ -444,15 +505,18 @@ static double adaptive_cubature(const Profile &prof, double xl, double xh,
  *                 (npix_y + 4) * (npix_x + 4).
  * @param weights: The output normalised light in each pixel (row major in
  *                 y, x).
+ * @return Whether the profile has any light within the population's annulus
+ *         (if not the weights are all zero).
  */
-static void population_weights(const Profile &prof, double res, int npix_x,
+static bool population_weights(const Profile &prof, double res, int npix_x,
                                int npix_y, double tol, int nthreads,
                                std::vector<double> &centres,
                                std::vector<double> &weights) {
   std::fill(weights.begin(), weights.end(), 0.0);
-  const double norm =
-      prof.total * (prof.enclosed(prof.rhi) - prof.enclosed(prof.rlo));
-  if (!(norm > 0.0)) return;
+
+  /* Normalise by the profile's light within the annulus. */
+  const double norm = prof.total * prof.between(prof.rlo, prof.rhi);
+  if (!(norm > 0.0)) return false;
 
   /* A point source puts all its light in the pixel containing it. */
   if (prof.type == POINT) {
@@ -461,7 +525,7 @@ static void population_weights(const Profile &prof, double res, int npix_x,
     if (ix >= 0 && ix < npix_x && iy >= 0 && iy < npix_y) {
       weights[(size_t)iy * npix_x + ix] = 1.0;
     }
-    return;
+    return true;
   }
 
   const int mx = npix_x + 4;
@@ -541,6 +605,7 @@ static void population_weights(const Profile &prof, double res, int npix_x,
       weights[(size_t)j * npix_x + i] = light / norm;
     }
   }
+  return true;
 }
 
 /**
@@ -559,6 +624,7 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
   (void)self;
   tic("make_parametric_images");
 
+  /* Unpack the arguments. */
   PyArrayObject *np_profiles, *np_signals;
   double res, tol;
   int npix_x, npix_y, nthreads;
@@ -566,6 +632,8 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
                         &npix_x, &npix_y, &tol, &nthreads)) {
     return NULL;
   }
+
+  /* We need a row of parameters for each population... */
   if (PyArray_TYPE(np_profiles) != NPY_FLOAT64 ||
       !is_c_contiguous(np_profiles, "profiles") ||
       PyArray_NDIM(np_profiles) != 2 ||
@@ -575,6 +643,8 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
                     "(npop, NPARAMS).");
     return NULL;
   }
+
+  /* ... a row of signals for each population... */
   if (!is_float32_or_float64(np_signals, "signals") ||
       !is_c_contiguous(np_signals, "signals") ||
       PyArray_NDIM(np_signals) != 2 ||
@@ -584,37 +654,56 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
                     "(npop, nsignal).");
     return NULL;
   }
+
+  /* ... and an image with some pixels. */
   if (npix_x <= 0 || npix_y <= 0 || !(res > 0.0)) {
     PyErr_SetString(PyExc_ValueError,
                     "The image needs a positive resolution and size.");
     return NULL;
   }
 
+  /* Get the shapes and the profile parameters. */
   const int npop = (int)PyArray_DIM(np_profiles, 0);
   const int nsig = (int)PyArray_DIM(np_signals, 1);
   const double *params = data_ptr<const double>(np_profiles);
   const int sig_typenum = PyArray_TYPE(np_signals);
   const size_t npix = (size_t)npix_x * npix_y;
 
+  /* Allocate the images (at the precision of the signals). */
   npy_intp dims[3] = {npix_y, npix_x, nsig};
   PyArrayObject *np_img =
       (PyArrayObject *)PyArray_ZEROS(3, dims, sig_typenum, 0);
   if (np_img == NULL) return NULL;
 
+  /* The number of populations emitting something whose profile has no light
+   * within their annulus. */
+  int nlost = 0;
+
+  /* Add each population to the images in turn. */
   dispatch_float(sig_typenum, [&](auto s) {
     using SigReal = decltype(s);
     const SigReal *signals = data_ptr<const SigReal>(np_signals);
     SigReal *img = data_ptr<SigReal>(np_img);
 
+    /* Scratch space shared by every population. */
     std::vector<double> centres((size_t)(npix_x + 4) * (npix_y + 4));
     std::vector<double> weights(npix);
 
     Py_BEGIN_ALLOW_THREADS;
     for (int p = 0; p < npop; p++) {
       const Profile prof(params + (size_t)p * NPARAMS);
-      population_weights(prof, res, npix_x, npix_y, tol, nthreads, centres,
-                         weights);
       const SigReal *sig = signals + (size_t)p * nsig;
+
+      /* Get the fraction of this population's light in each pixel. A
+       * population with nowhere to put its light is left out (and counted
+       * if it has anything to leave out). */
+      if (!population_weights(prof, res, npix_x, npix_y, tol, nthreads,
+                              centres, weights)) {
+        if (std::any_of(sig, sig + nsig, [](SigReal v) { return v != 0; })) {
+          nlost++;
+        }
+        continue;
+      }
 
       /* Add this population's light times its signal to every image. */
 #pragma omp parallel for num_threads(nthreads) schedule(static)
@@ -629,6 +718,17 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
     }
     Py_END_ALLOW_THREADS;
   });
+
+  /* Tell the user if anything went missing. */
+  if (nlost > 0 &&
+      PyErr_WarnFormat(PyExc_RuntimeWarning, 1,
+                       "The profile of %d populations has no light within "
+                       "their annuli, their emission will be missing from "
+                       "the image.",
+                       nlost) < 0) {
+    Py_DECREF(np_img);
+    return NULL;
+  }
 
   toc("make_parametric_images");
   return Py_BuildValue("N", np_img);

@@ -1415,6 +1415,31 @@ class TestImagingExtension:
         with pytest.raises(exceptions.InconsistentArguments):
             annuli.get_weighted_density_grid(RESOLUTION, NPIX, np.ones(3))
 
+    def test_far_annuli_keep_their_light(self):
+        """An annulus far out in the profile still gets its light.
+
+        The fraction of a Gaussian within 30 sigma rounds to one, so the
+        light of an annulus out there has to come from the fractions beyond
+        its edges. Further out still the profile underflows to nothing, and
+        the annulus is dropped with a warning.
+        """
+        gauss = Gaussian2D(0 * kpc, 0 * kpc, 1 * kpc, 1 * kpc)
+
+        # An annulus the profile still has (a tiny amount of) light in
+        annuli = Annuli(gauss, unyt_array([0.0, 30.0, 45.0], kpc))
+        grids = annuli.get_weighted_density_grid(
+            1 * kpc, (100, 100), np.eye(2)
+        )
+        np.testing.assert_allclose(grids.sum(axis=(0, 1)), 1.0, rtol=1e-3)
+
+        # An annulus the profile has no light in at all
+        annuli = Annuli(gauss, unyt_array([0.0, 45.0, 60.0], kpc))
+        with pytest.warns(RuntimeWarning, match="no light within"):
+            grids = annuli.get_weighted_density_grid(
+                1 * kpc, (130, 130), np.eye(2)
+            )
+        assert np.all(grids[..., 1] == 0)
+
     def test_incompatible_resolution_units(self):
         """A resolution the profile can't convert to is rejected."""
         sersic = Sersic2D(
