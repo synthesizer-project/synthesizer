@@ -42,7 +42,7 @@ import os
 
 import h5py
 import numpy as np
-from unyt import Hz, Msun, Unit, erg, s, unyt_array
+from unyt import Hz, Unit, erg, s, unyt_array
 
 from synthesizer import exceptions
 from synthesizer._version import __version__
@@ -549,10 +549,12 @@ class PhotometryGrid(Grid):
             for (axis, nodes), axis_inds in zip(axes.items(), inds):
                 values = nodes[axis_inds]
                 if not Unit(units[axis]).is_dimensionless:
-                    values = values * Unit(units[axis])
+                    values = unyt_array(values, units=units[axis])
                 star_kwargs[axis] = values
             stars = Stars(
-                initial_masses=np.ones(flat_inds.size) * Msun,
+                initial_masses=unyt_array(
+                    np.ones(flat_inds.size), units="Msun"
+                ),
                 **star_kwargs,
             )
 

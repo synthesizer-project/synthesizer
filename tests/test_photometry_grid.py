@@ -7,7 +7,7 @@ for the same stars.
 
 import numpy as np
 import pytest
-from unyt import Msun, Myr, yr
+from unyt import unyt_array
 
 from synthesizer import exceptions
 from synthesizer.emission_models import LOSStellarEmission
@@ -80,7 +80,7 @@ def get_direct_photo_lnu(model, filters, ages, metallicities, tau_v):
     """
     # Make stars of unit initial mass carrying the fixed attributes
     stars = Stars(
-        initial_masses=np.ones(ages.size) * Msun,
+        initial_masses=unyt_array(np.ones(ages.size), units="Msun"),
         ages=ages,
         metallicities=metallicities,
         tau_v=tau_v,
@@ -106,7 +106,7 @@ def get_random_stars(nstars=500):
             The ages, metallicities and optical depths of the stars.
     """
     rng = np.random.default_rng(42)
-    ages = 10 ** rng.uniform(6.0, 10.5, nstars) * yr
+    ages = unyt_array(10 ** rng.uniform(6.0, 10.5, nstars), units="yr")
     metallicities = 10 ** rng.uniform(-4.5, -1.5, nstars)
     tau_v = 10 ** rng.uniform(-2.5, 1.0, nstars)
     return ages, metallicities, tau_v
@@ -195,7 +195,7 @@ def test_coordinate_forms(setup):
     # Ages in other units are converted to the axis units
     in_myr = pgrid.get_photo_lnu(
         LABEL,
-        ages=ages.value / 1e6 * Myr,
+        ages=unyt_array(ages.value / 1e6, units="Myr"),
         metallicities=metallicities,
         tau_v=tau_v,
     )
