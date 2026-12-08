@@ -5,7 +5,19 @@ only contains common attributes and methods to reduce boilerplate.
 """
 
 import numpy as np
-from unyt import Gyr, Mpc, Msun, Myr, arcsecond, degree, km, kpc, pc, s, yr
+from unyt import (
+    Gyr,
+    Mpc,
+    Msun,
+    Myr,
+    arcsecond,
+    degree,
+    km,
+    kpc,
+    pc,
+    s,
+    unyt_quantity,
+)
 
 from synthesizer import exceptions
 from synthesizer.cosmology import (
@@ -4028,7 +4040,7 @@ class BaseGalaxy:
                 )
             sigma_sfr = sfr / (np.pi * radius**2)
         elif not hasattr(sigma_sfr, "units"):
-            sigma_sfr = (sigma_sfr * Msun).in_base("galactic") / yr / kpc**2
+            sigma_sfr = unyt_quantity(sigma_sfr, units="Msun/yr/kpc**2")
 
         # Sample an inclination if a specific one was not provided
         if inclination is None:

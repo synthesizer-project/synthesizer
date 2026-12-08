@@ -24,7 +24,7 @@ from copy import deepcopy
 
 import matplotlib.pyplot as plt
 import numpy as np
-from unyt import Mpc, Msun, Myr, km, s, unyt_quantity, yr
+from unyt import Mpc, Msun, Myr, km, s, unyt_array, unyt_quantity, yr
 
 from synthesizer import exceptions
 from synthesizer.components.stellar import StarsComponent
@@ -812,13 +812,11 @@ class Stars(Particles, StarsComponent):
 
         # Create new particle stars object from non-empty SFZH entries
         new_stars = self.__class__(
-            (stars.sfzh[stars.sfzh > 0] * Msun).in_base("galactic"),
+            unyt_array(stars.sfzh[stars.sfzh > 0], units="Msun"),
             10 ** grid.log10ages[grid_indexes[:, 0]] * yr,
             grid.metallicities[grid_indexes[:, 1]],
             redshift=self.redshift,
-            masses=(np.zeros(np.sum(stars.sfzh > 0)) * Msun).in_base(
-                "galactic"
-            ),
+            masses=unyt_array(np.zeros(np.sum(stars.sfzh > 0)), units="Msun"),
         )
 
         # Save the old stars privately
@@ -1135,7 +1133,7 @@ class Stars(Particles, StarsComponent):
             orig_total_mass = (
                 np.sum(to_resample[2])
                 if to_resample[2] is not None
-                else (n_total * Msun).in_base("galactic")
+                else unyt_quantity(n_total, units="Msun")
             )
 
             # Derive grid axes from the particle population (sorted, finely
@@ -1817,7 +1815,7 @@ class Stars(Particles, StarsComponent):
 
         surviving_mass = np.sum(_stars.sfzh * grid.stellar_fraction)
 
-        return (surviving_mass * Msun).in_base("galactic")
+        return unyt_quantity(surviving_mass, units="Msun")
 
     def _prepare_sfh_args(
         self,
