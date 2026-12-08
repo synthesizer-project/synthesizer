@@ -1570,42 +1570,164 @@ class Stars(StarsComponent):
             ),
         )
 
-    def _get_unbinned_axis_value(self, grid, axis_name, model=None):
-        """Get the value along a grid axis this population has no bins on.
+    def _match_bins_to_axes(
+        self, axis_names, axis_units, edges, masses, model=None, mask=None
+    ):
+        """Match a set of bins to a set of grid axes.
 
-        The value is looked up exactly as particle attributes are (on the
-        emission model's fixed parameters, then on this object).
+        This gets everything the extensions need to spread bins onto grid
+        axes. The bin axes are matched to the grid axes by name (with any
+        log10 prefix removed) and keep their own units and order, so we
+        also return the bin axis matching each grid axis and the factor
+        converting its edges into the grid's units.
+
+        A grid axis without bins (or one the model fixes) has all the mass
+        at a single value, looked up exactly as particle attributes are (on
+        the model's fixed parameters, then on this object). A grid axis
+        without bins can instead have a value per population, each
+        population then has its own (zero width) bin along it. A bin axis
+        the grid doesn't have is summed over by the extension, so its edges
+        (which any mask along it needs) and bin axis follow the grid axes'.
 
         Args:
-            grid (Grid):
-                The grid the axis belongs to.
-            axis_name (str):
-                The name of the grid's axis (with any log10 prefix).
+            axis_names (list of str):
+                The names of the grid axes (with any log10 prefix).
+            axis_units (list of unyt.Unit/str):
+                The units of each grid axis.
+            edges (dict):
+                The bin edges keyed by axis name.
+            masses (np.ndarray):
+                The bin masses.
             model (EmissionModel):
                 The emission model, or None.
+            mask (np.ndarray of float):
+                The allowed range along each bin axis (see get_mask), or
+                None.
 
         Returns:
-            np.ndarray of float:
-                The linear value(s) in the grid's units.
+            tuple:
+                The edges along each grid axis then each bin axis the grid
+                doesn't have (those with a value per population are
+                (npop, 2) arrays), the masses (a view with a trailing axis
+                for each grid axis without bins), the bin axis matching
+                each set of edges and the unit conversion factor for each
+                grid axis.
 
         Raises:
+            InconsistentArguments:
+                If a grid axis without bins doesn't have a single value or
+                one value per population.
+            UnimplementedFunctionality:
+                If the mask narrows a bin axis the model fixes.
             MissingAttribute:
-                If there is no value for the axis.
+                If neither the model nor this object has a value for a grid
+                axis without bins.
         """
-        # Get the name of the axis without any log10 prefix
-        axis = get_linear_axis_name(axis_name)
+        # Get the bin axis behind each grid axis
+        grid_bin_axes = [get_linear_axis_name(a) for a in axis_names]
+        axes = list(edges)
 
-        # Look the linear value up on the model then this object
-        try:
-            return get_linear_axis_value(
-                axis_name, grid._axes_units[axis], model, self
-            )
-        except exceptions.MissingAttribute:
-            raise exceptions.MissingAttribute(
-                f"This parametric Stars has no bins or value along {axis}. "
-                f"Give it {axis} and {axis}_dist, or set a value on the "
-                "emission model or the Stars."
-            ) from None
+        # Set up lists for the edges along each grid axis, the bin axis
+        # matching it and the factor converting the edges into its units
+        matched = []
+        bin_axes = []
+        unit_scales = []
+
+        # Loop over the grid's axes matching each to a bin axis
+        for axis_name, bin_axis, units in zip(
+            axis_names, grid_bin_axes, axis_units
+        ):
+            # If we have bins along this axis (and the model doesn't fix
+            # it) we can use the bin edges as they are, with the factor
+            # converting them into the grid's units if they have any
+            if (
+                bin_axis in edges
+                and get_fixed_param_name(axis_name, model) is None
+            ):
+                matched.append(edges[bin_axis])
+                bin_axes.append(axes.index(bin_axis))
+                bin_units = self._bin_units[bin_axis]
+                unit_scales.append(
+                    1.0
+                    if bin_units is None
+                    else get_attr_unit_conversion(bin_units, units)
+                )
+                continue
+
+            # A mask narrowing this axis selects on our own bins, which are
+            # lost once they collapse onto the model's value (an emptied
+            # range on any axis excludes the whole population, which still
+            # works). The mask may hold a range per population, so check
+            # them all
+            if mask is not None and bin_axis in edges:
+                ranges = mask[..., axes.index(bin_axis), :]
+                lo, hi = ranges.reshape(-1, 2).T
+                bound = np.finfo(np.float64).max
+                included = ~np.any(mask[..., 0] > mask[..., 1], axis=-1)
+                if np.any(np.ravel(included) & ((lo > -bound) | (hi < bound))):
+                    raise exceptions.UnimplementedFunctionality(
+                        f"Can't mask a {self.__class__.__name__} on "
+                        f"{bin_axis} when the model fixes {axis_name}."
+                    )
+
+            # Otherwise, get the linear value in the grid's units from the
+            # model or this object (flattened so a column of values works
+            # too)
+            try:
+                value = np.ravel(
+                    get_linear_axis_value(axis_name, units, model, self)
+                )
+            except exceptions.MissingAttribute:
+                raise exceptions.MissingAttribute(
+                    f"This parametric Stars has no bins or value along "
+                    f"{bin_axis}. Give it {bin_axis} and {bin_axis}_dist, "
+                    "or set a value on the emission model or the Stars."
+                ) from None
+
+            # The edges are linear and already in the grid's units
+            unit_scales.append(1.0)
+
+            # A fixed axis we have bins along collapses every bin onto the
+            # model's value
+            if bin_axis in edges:
+                if value.size != 1:
+                    raise exceptions.InconsistentArguments(
+                        f"A {self.__class__.__name__} binned along "
+                        f"{bin_axis} needs a single fixed value for it, "
+                        f"got {value.size}."
+                    )
+                matched.append(np.full(edges[bin_axis].size, value[0]))
+                bin_axes.append(axes.index(bin_axis))
+                continue
+
+            # Without bins the mass sits in a single zero width bin on a
+            # new trailing axis, at one value or at each population's own
+            if value.size == 1:
+                matched.append(np.repeat(value, 2))
+            elif value.size == masses.shape[0]:
+                matched.append(np.repeat(value[:, None], 2, axis=1))
+            else:
+                raise exceptions.InconsistentArguments(
+                    f"A {self.__class__.__name__} that isn't binned "
+                    f"along {bin_axis} needs a single value for it (or one "
+                    f"per population), got {value.size}. To distribute the "
+                    f"mass along it give {bin_axis}_dist too."
+                )
+            bin_axes.append(masses.ndim - 1)
+            masses = masses[..., None]
+
+        # The extension sums over the bin axes the grid doesn't have, their
+        # edges and bin axes go after the grid axes'
+        for i, bin_axis in enumerate(axes):
+            if bin_axis not in grid_bin_axes:
+                matched.append(edges[bin_axis])
+                bin_axes.append(i)
+
+        # The extension needs contiguous arrays at the masses' dtype
+        matched = tuple(
+            np.ascontiguousarray(e, dtype=masses.dtype) for e in matched
+        )
+        return matched, masses, tuple(bin_axes), tuple(unit_scales)
 
     @timed("ParametricStars._bins_to_grid")
     def _bins_to_grid(self, grid, edges, masses, naxes=None):
@@ -1613,7 +1735,8 @@ class Stars(StarsComponent):
 
         Bin axes the grid doesn't have (or that aren't mapped onto) are
         summed over by the extension, and a grid axis with no bins has all
-        the mass at a single value (see _get_unbinned_axis_value).
+        the mass at a single value or one per population (see
+        _match_bins_to_axes).
 
         Args:
             grid (Grid):
@@ -1635,81 +1758,29 @@ class Stars(StarsComponent):
             MissingAttribute:
                 If the grid has an axis this object has no bins or value
                 along.
-            InconsistentArguments:
-                If a grid axis without bins has a value per population.
         """
         # Imported here to avoid importing the extension at module load
         from synthesizer.extensions.parametric_spectra import (
             compute_parametric_weights,
         )
 
-        # Get the grid axes we are mapping onto and the bin axis behind each
+        # Match the bins to the grid axes we are mapping onto
         grid_axes = grid._extract_axes[:naxes]
-        grid_bin_axes = [get_linear_axis_name(a) for a in grid_axes]
-        axes = list(edges)
-
-        # Set up lists for the bin edges along each grid axis, whether the
-        # grid axis is log10, the bin axis matching it and the factor
-        # converting the edges into the grid's units
-        grid_edges = []
-        log_flags = []
-        bin_axes = []
-        unit_scales = []
-
-        # Loop over the grid's axes matching each to a bin axis
-        for axis_name, bin_axis in zip(grid_axes, grid_bin_axes):
-            log_flags.append(axis_name.startswith("log10"))
-
-            # Without bins along this axis all the mass is at one value
-            # (already in the grid's units), on a new trailing axis
-            if bin_axis not in edges:
-                value = self._get_unbinned_axis_value(grid, axis_name)
-                if value.size != 1:
-                    # TODO: no value per population here, expand the
-                    # masses as the extractor does if this is ever needed
-                    raise exceptions.InconsistentArguments(
-                        f"Mapping onto a grid needs a single {bin_axis}, "
-                        f"got one per population."
-                    )
-                grid_edges.append(np.repeat(value, 2))
-                bin_axes.append(masses.ndim - 1)
-                unit_scales.append(1.0)
-                masses = masses[..., None]
-                continue
-
-            # Otherwise use the bin edges, with the factor converting them
-            # into the grid's units if they have any
-            grid_edges.append(
-                np.ascontiguousarray(edges[bin_axis], dtype=np.float64)
-            )
-            bin_axes.append(axes.index(bin_axis))
-            units = self._bin_units[bin_axis]
-            unit_scales.append(
-                1.0
-                if units is None
-                else get_attr_unit_conversion(
-                    units, grid._axes_units[bin_axis]
-                )
-            )
-
-        # The extension sums over the bin axes the grid doesn't have (or we
-        # aren't mapping onto), their edges and bin axes go after the grid
-        # axes'
-        for i, bin_axis in enumerate(axes):
-            if bin_axis not in grid_bin_axes:
-                grid_edges.append(
-                    np.ascontiguousarray(edges[bin_axis], dtype=np.float64)
-                )
-                bin_axes.append(i)
+        grid_edges, masses, bin_axes, unit_scales = self._match_bins_to_axes(
+            grid_axes,
+            [grid._axes_units[get_linear_axis_name(a)] for a in grid_axes],
+            edges,
+            np.ascontiguousarray(masses, dtype=np.float64),
+        )
 
         # Spread the bins onto the grid points
         return compute_parametric_weights(
             tuple(grid._extract_axes_values[a] for a in grid_axes),
-            tuple(grid_edges),
-            np.ascontiguousarray(masses, dtype=np.float64),
-            tuple(log_flags),
-            tuple(bin_axes),
-            tuple(unit_scales),
+            grid_edges,
+            masses,
+            tuple(a.startswith("log10") for a in grid_axes),
+            bin_axes,
+            unit_scales,
             1,
             None,
             tuple(grid_axes),

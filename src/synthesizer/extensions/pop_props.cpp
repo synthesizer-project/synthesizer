@@ -27,7 +27,9 @@
  *
  * @param edges_tuple: A tuple of 1D bin edge arrays, one per grid axis (in
  *                     linear units), then one per input axis the grid
- *                     doesn't have.
+ *                     doesn't have. A grid axis can instead have a 2D
+ *                     (npop, nbins + 1) array, giving each population its
+ *                     own edges along it.
  * @param np_masses: The masses with shape (npop, nbins_0, ..., nbins_N) in
  *                   the input axis order.
  * @param log_flags: A sequence of booleans, one per grid axis, flagging
@@ -69,7 +71,9 @@ Populations::Populations(PyObject *edges_tuple, PyArrayObject *np_masses,
  *
  * @param edges_tuple: A tuple of 1D bin edge arrays, one per grid axis (in
  *                     linear units), then one per input axis the grid
- *                     doesn't have.
+ *                     doesn't have. A grid axis can instead have a 2D
+ *                     (npop, nbins + 1) array, giving each population its
+ *                     own edges along it.
  * @param np_masses: The masses with shape (npop, nbins_0, ..., nbins_N) in
  *                   the input axis order.
  * @param log_flags: A sequence of booleans, one per grid axis, flagging
@@ -201,21 +205,34 @@ void Populations::init_(PyObject *edges_tuple, PyArrayObject *np_masses,
 
     /* Get the edges along this axis. */
     PyObject *edges_obj = PyTuple_GetItem(edges_tuple, idim);
-    if (edges_obj == NULL || !PyArray_Check(edges_obj) ||
-        PyArray_NDIM(reinterpret_cast<PyArrayObject *>(edges_obj)) != 1) {
+    if (edges_obj == NULL || !PyArray_Check(edges_obj)) {
       PyErr_Format(PyExc_ValueError,
                    "[Populations.__init__]: The bin edges along the %s "
-                   "axis must be a 1D array.",
+                   "axis must be an array.",
                    axis_name);
       return;
     }
     PyArrayObject *np_edges = reinterpret_cast<PyArrayObject *>(edges_obj);
+
+    /* The edges are shared by every population (1D), or along a grid axis
+     * each population can have its own (a row each). */
+    const int edges_ndim = PyArray_NDIM(np_edges);
+    per_pop_[idim] = edges_ndim == 2;
+    if (edges_ndim != 1 &&
+        !(per_pop_[idim] && idim < ndim && PyArray_DIM(np_edges, 0) == npop)) {
+      PyErr_Format(PyExc_ValueError,
+                   "[Populations.__init__]: The bin edges along the %s "
+                   "axis must be a 1D array (or, for a grid axis, a 2D "
+                   "array with a row per population).",
+                   axis_name);
+      return;
+    }
     float_arrays[idim + 1] = np_edges;
     edge_labels[idim] = axis_names_[idim] + " bin edges";
     float_names[idim + 1] = edge_labels[idim].c_str();
 
     /* There is one fewer bin than there are edges. */
-    const npy_intp nedges = PyArray_DIM(np_edges, 0);
+    const npy_intp nedges = PyArray_DIM(np_edges, edges_ndim - 1);
     if (nedges < 2) {
       PyErr_Format(PyExc_ValueError,
                    "[Populations.__init__]: The bin edges along the %s "
@@ -300,13 +317,18 @@ void Populations::init_(PyObject *edges_tuple, PyArrayObject *np_masses,
     edges_[idim] = PyArray_DATA(np_edges);
 
     /* Check the edges are non-decreasing at their dtype (the negated
-     * comparison also rejects NaNs). */
+     * comparison also rejects NaNs), within each population's row if they
+     * have their own. */
+    const int nrows = per_pop_[idim] ? npop : 1;
     bool sorted = dispatch_float(float_typenum_, [&](auto r) {
       using Real = decltype(r);
       const Real *edges = get_edges<Real>(idim);
-      for (int i = 0; i < nbins[idim]; i++) {
-        if (!(edges[i + 1] >= edges[i])) {
-          return false;
+      for (int irow = 0; irow < nrows; irow++) {
+        const Real *row = edges + irow * (nbins[idim] + 1);
+        for (int i = 0; i < nbins[idim]; i++) {
+          if (!(row[i + 1] >= row[i])) {
+            return false;
+          }
         }
       }
       return true;

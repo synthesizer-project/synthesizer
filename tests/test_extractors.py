@@ -784,7 +784,7 @@ def test_parametric_weights_key_follows_unbinned_attribute(test_grid):
             stars, model, False
         )
         return extractor._get_weights_key(
-            extracted, weight, bin_axes, unit_scales, None
+            extracted, bin_axes, unit_scales, None
         )
 
     # The same value shares a key, a new value doesn't

@@ -3339,6 +3339,41 @@ class TestGridAxes:
         column.ionisation_parameter = np.array([[2e-4], [5e-3]])
         np.testing.assert_allclose(self._lnu(column, u_grid), expected)
 
+    def test_per_population_values_with_population_mask(self, u_grid):
+        """A mask excluding populations keeps the others at their own U.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        # Three populations, two sharing a value
+        sfzh = self._sfzh(u_grid)
+        pops = [
+            Stars(
+                u_grid.log10ages,
+                u_grid.metallicities,
+                sfzh=sfzh,
+                ionisation_parameter=u,
+            )
+            for u in (2e-4, 5e-3, 5e-3)
+        ]
+        combined = Stars.from_populations(pops)
+
+        # A mask on the value drops the first population
+        model = IncidentEmission(u_grid)
+        model.add_mask("ionisation_parameter", ">", 1e-3 * dimensionless)
+        spec = combined.get_spectra(model).lnu.value
+        separate = [self._lnu(p, u_grid) for p in pops]
+        np.testing.assert_allclose(spec, separate[1] + separate[2])
+
+        # And the others still emit at their own values
+        model = IncidentEmission(u_grid, per_population=True)
+        model.add_mask("ionisation_parameter", ">", 1e-3 * dimensionless)
+        combined.get_spectra(model)
+        pop_spec = combined.population_spectra["incident"].lnu.value
+        assert np.all(pop_spec[0] == 0)
+        np.testing.assert_allclose(pop_spec[1:], separate[1:])
+
     def test_extraction_leaves_units_alone(self, nh_grid):
         """Extracting doesn't convert the value of an axis in place.
 

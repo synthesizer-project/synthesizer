@@ -73,7 +73,9 @@ class Populations {
    * @tparam Real The floating-point type of the population arrays.
    * @param idim: The grid axis index.
    *
-   * @return A pointer to the (nbins[idim] + 1) bin edges along the axis.
+   * @return A pointer to the (nbins[idim] + 1) bin edges along the axis,
+   *         or to a row of them for each population (see
+   *         is_per_population).
    */
   template <typename Real>
   const Real *get_edges(int idim) const {
@@ -91,6 +93,15 @@ class Populations {
   const Real *get_masses() const {
     return static_cast<const Real *>(masses_);
   }
+
+  /**
+   * @brief Does each population have its own bin edges along a grid axis?
+   *
+   * @param idim: The grid axis index.
+   *
+   * @return True if the edges have a row per population.
+   */
+  bool is_per_population(int idim) const { return per_pop_[idim]; }
 
   /**
    * @brief Are the grid coordinates along a grid axis log10 values?
@@ -147,19 +158,26 @@ class Populations {
   /**
    * @brief Get a bin's index along each grid axis.
    *
+   * Along an axis where each population has its own edges the index counts
+   * through the populations' rows of bins, so it picks out this
+   * population's bin.
+   *
    * @param icell: The bin's flat index within its population (in the
    *               masses' layout).
+   * @param ipop: The population the bin belongs to.
    * @param bin_inds: The output index along each grid axis.
    */
-  void get_bin_inds(int icell,
+  void get_bin_inds(int icell, int ipop,
                     std::array<int, MAX_GRID_NDIM> &bin_inds) const {
     /* Unravel the index in the masses' (input axis) layout. */
     std::array<int, MAX_GRID_NDIM> input_inds;
     get_indices_from_flat(icell, ndim, input_nbins_, input_inds);
 
-    /* Reorder it to match the grid's axes. */
+    /* Reorder it to match the grid's axes, offsetting to this population's
+     * row of bins where it has its own. */
     for (int idim = 0; idim < ndim; idim++) {
-      bin_inds[idim] = input_inds[bin_axis_[idim]];
+      bin_inds[idim] = input_inds[bin_axis_[idim]] +
+                       (per_pop_[idim] ? ipop * nbins[idim] : 0);
     }
   }
 
@@ -181,6 +199,9 @@ class Populations {
   /* The bin edges along each grid axis, in linear (physical) units before
    * scaling by unit_scale_. These are read at the population dtype. */
   std::array<const void *, MAX_GRID_NDIM> edges_;
+
+  /* Does each population have its own row of edges along each axis? */
+  std::array<bool, MAX_GRID_NDIM> per_pop_ = {};
 
   /* Is the grid axis matching each bin axis in log10 space? */
   std::array<bool, MAX_GRID_NDIM> log_axis_;
