@@ -1,6 +1,8 @@
 """Tests for the pipeline module."""
 
 import copy
+import os
+import signal
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,12 +31,15 @@ from synthesizer.particle.galaxy import Galaxy as ParticleGalaxy
 from synthesizer.particle.stars import Stars
 from synthesizer.pipeline.pipeline import Pipeline
 from synthesizer.pipeline.pipeline_utils import (
+    accumulate_pipeline_results_from_child,
     cached_split,
+    clear_pipeline_outputs,
     combine_list_of_dicts,
     count_and_check_dict_recursive,
     discover_attr_paths_recursive,
     discover_dict_recursive,
     discover_dict_structure,
+    get_buffered_nbytes,
     get_dataset_properties,
     get_full_memory,
     unify_dict_structure_across_ranks,
@@ -624,7 +629,7 @@ class TestPipelineNotReady:
         """Later get_lines calls must request a subset of the first call."""
         base_pipeline.get_lines(line_ids=["Ha"])
         base_pipeline.get_lines(line_ids=["H 1 6562.80A"], write=False)
-        assert base_pipeline.line_ids == ["Ha"]
+        assert base_pipeline.io_buffers.line_ids == ["Ha"]
         with pytest.raises(exceptions.InconsistentArguments):
             base_pipeline.get_lines(line_ids=["Hb"])
 
@@ -854,7 +859,9 @@ class TestPipelineOperations:
             "Spectra not flagged for writing"
         )
         assert (
-            count_and_check_dict_recursive(pipeline_with_galaxies.lnu_spectra)
+            count_and_check_dict_recursive(
+                pipeline_with_galaxies.io_buffers.lnu_spectra
+            )
             > 0
         ), "No spectra were calculated"
 
@@ -903,7 +910,9 @@ class TestPipelineOperations:
             "Spectra not flagged for writing"
         )
         assert (
-            count_and_check_dict_recursive(pipeline_with_galaxies.fnu_spectra)
+            count_and_check_dict_recursive(
+                pipeline_with_galaxies.io_buffers.fnu_spectra
+            )
             > 0
         ), "No spectra were calculated"
 
@@ -914,13 +923,22 @@ class TestPipelineOperations:
         """Galaxy fluxes are stacked in place, not under a stray key."""
         pipeline = pipeline_with_galaxies
         spec = unyt_array([1.0, 2.0], "erg/s/cm**2/Hz")
-        pipeline.fnu_spectra["Galaxy"]["total"] = [spec, spec]
+        pipeline.io_buffers.fnu_spectra["Galaxy"]["total"] = [spec, spec]
 
         pipeline._clean_outputs()
 
-        assert set(pipeline.fnu_spectra) == {"Galaxy", "Stars", "BlackHole"}
-        assert isinstance(pipeline.fnu_spectra["Galaxy"]["total"], unyt_array)
-        assert pipeline.fnu_spectra["Galaxy"]["total"].shape == (2, 2)
+        assert set(pipeline.io_buffers.fnu_spectra) == {
+            "Galaxy",
+            "Stars",
+            "BlackHole",
+        }
+        assert isinstance(
+            pipeline.io_buffers.fnu_spectra["Galaxy"]["total"], unyt_array
+        )
+        assert pipeline.io_buffers.fnu_spectra["Galaxy"]["total"].shape == (
+            2,
+            2,
+        )
 
     def test_run_pipeline_photometry_lums(
         self,
@@ -940,7 +958,9 @@ class TestPipelineOperations:
             "Luminosities not flagged for writing"
         )
         assert (
-            count_and_check_dict_recursive(pipeline_with_galaxies.luminosities)
+            count_and_check_dict_recursive(
+                pipeline_with_galaxies.io_buffers.luminosities
+            )
             > 0
         ), "No luminosities were calculated"
 
@@ -990,7 +1010,10 @@ class TestPipelineOperations:
             "Fluxes not flagged for writing"
         )
         assert (
-            count_and_check_dict_recursive(pipeline_with_galaxies.fluxes) > 0
+            count_and_check_dict_recursive(
+                pipeline_with_galaxies.io_buffers.fluxes
+            )
+            > 0
         ), "No fluxes were calculated"
 
     def test_pipeline_spectroscopy_frames(self, base_pipeline):
@@ -1053,16 +1076,61 @@ class TestPipelineOperations:
         pipeline_with_galaxies.write(output)
 
         # Both frames are written with one spectrum per galaxy per type (this
-        # emission model only produces stellar spectra)
+        # emission model only produces stellar spectra), each in its own
+        # frame's units
         with h5py.File(output) as hdf:
-            for name in (
-                "SpectralLuminosityDensities",
-                "SpectralFluxDensities",
+            for name, units in (
+                ("SpectralLuminosityDensities", "erg/(Hz*s)"),
+                ("SpectralFluxDensities", "nJy"),
             ):
                 group = hdf[f"Galaxies/Stars/Spectroscopy/{name}/spec"]
                 assert len(group) > 0
                 for spec_type in group:
                     assert group[spec_type].shape == (ngal, inst.lam.size)
+                    assert group[spec_type].attrs["Units"] == units
+
+    def test_pipeline_writes_lsf_spectroscopy(
+        self, pipeline_with_galaxies, tmp_path
+    ):
+        """Test the pipeline writes spectroscopy with an LSF applied.
+
+        It should be written next to the spectroscopy without the LSF, only
+        for instruments that have an LSF.
+        """
+        # Request both kinds of spectroscopy for an instrument with an LSF
+        # and one without
+        lam = np.linspace(4000.0, 8000.0, 100) * angstrom
+        instruments = (
+            SpectroscopicInstrument(
+                "lsf", lam=lam, lsfs=np.tile([0.25, 0.5, 0.25], (100, 1))
+            ),
+            SpectroscopicInstrument("plain", lam=lam),
+        )
+        ngal = len(pipeline_with_galaxies.galaxies)
+        for inst in instruments:
+            pipeline_with_galaxies.get_spectroscopy_lnu(inst)
+            pipeline_with_galaxies.get_spectroscopy_fnu(inst, cosmo=cosmo)
+        pipeline_with_galaxies.run()
+        output = tmp_path / "spectroscopy.hdf5"
+        pipeline_with_galaxies.write(output)
+
+        # Both instruments have spectroscopy without the LSF. Only the one
+        # with an LSF has spectroscopy with it: one spectrum per galaxy per
+        # type, differing from the spectrum without
+        with h5py.File(output) as hdf:
+            for name in (
+                "SpectralLuminosityDensities",
+                "SpectralFluxDensities",
+            ):
+                plain = hdf[f"Galaxies/Stars/Spectroscopy/{name}"]
+                group = hdf[f"Galaxies/Stars/LSFSpectroscopy/{name}"]
+                assert set(plain) == {"lsf", "plain"}
+                assert set(group) == {"lsf"}
+                assert len(group["lsf"]) > 0
+                for spec_type in group["lsf"]:
+                    spec = group["lsf"][spec_type][...]
+                    assert spec.shape == (ngal, lam.size)
+                    assert not np.allclose(spec, plain["lsf"][spec_type])
 
     def test_pipeline_writes_data_cubes(
         self,
@@ -1123,19 +1191,21 @@ class TestPipelineOperations:
             "Lines not flagged for writing"
         )
         assert (
-            count_and_check_dict_recursive(pipeline_with_galaxies.line_lums)
+            count_and_check_dict_recursive(
+                pipeline_with_galaxies.io_buffers.line_lums
+            )
             > 0
         ), "No line luminosities were calculated"
         assert (
             count_and_check_dict_recursive(
-                pipeline_with_galaxies.line_cont_lums
+                pipeline_with_galaxies.io_buffers.line_cont_lums
             )
             > 0
         ), "No line continua were calculated"
-        assert pipeline_with_galaxies.line_lams is not None, (
+        assert pipeline_with_galaxies.io_buffers.line_lams is not None, (
             "Line wavelengths not calculated"
         )
-        assert pipeline_with_galaxies.line_ids is not None, (
+        assert pipeline_with_galaxies.io_buffers.line_ids is not None, (
             "Line IDs not included"
         )
 
@@ -1160,16 +1230,18 @@ class TestPipelineOperations:
             "Lines not flagged for writing"
         )
         assert (
-            count_and_check_dict_recursive(pipeline_with_galaxies.line_fluxes)
+            count_and_check_dict_recursive(
+                pipeline_with_galaxies.io_buffers.line_fluxes
+            )
             > 0
         ), "No line fluxes were calculated"
         assert (
             count_and_check_dict_recursive(
-                pipeline_with_galaxies.line_cont_fluxes
+                pipeline_with_galaxies.io_buffers.line_cont_fluxes
             )
             > 0
         ), "No line continua were calculated"
-        assert pipeline_with_galaxies.line_obs_lams is not None, (
+        assert pipeline_with_galaxies.io_buffers.line_obs_lams is not None, (
             "Line wavelengths not calculated"
         )
 
@@ -1219,33 +1291,67 @@ class TestPipelineOperations:
         """Rank 0 gets a value held only by another rank."""
         # Pretend to be one rank of two where only rank 1 has the value
         pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
-        pipeline.using_mpi = True
-        pipeline.rank = rank
-        pipeline.comm = MagicMock()
-        pipeline.comm.gather.return_value = [None, "lams"]
+        io_helper = pipeline.io_helper
+        io_helper.is_parallel = True
+        io_helper.rank = rank
+        io_helper.comm = MagicMock()
+        io_helper.comm.gather.return_value = [None, "lams"]
 
         # Only rank 0 receives the value, gathered rather than allgathered
-        result = pipeline._first_from_any_rank("lams" if rank else None)
+        result = io_helper._first_from_any_rank("lams" if rank else None)
         assert result == ("lams" if rank == 0 else None)
-        pipeline.comm.gather.assert_called_once()
-        pipeline.comm.allgather.assert_not_called()
-
-    def test_first_from_any_rank_all_ranks(self, nebular_emission_model):
-        """Every rank gets the value with all_ranks=True."""
-        # Pretend to be a non-root rank without the value
-        pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
-        pipeline.using_mpi = True
-        pipeline.rank = 1
-        pipeline.comm = MagicMock()
-        pipeline.comm.allgather.return_value = [None, "props", "other"]
-
-        # The first value which isn't None is returned on this rank too
-        assert pipeline._first_from_any_rank(None, all_ranks=True) == "props"
+        io_helper.comm.gather.assert_called_once()
+        io_helper.comm.allgather.assert_not_called()
 
     def test_first_from_any_rank_without_mpi(self, nebular_emission_model):
         """Without MPI the rank's own value is returned."""
         pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
-        assert pipeline._first_from_any_rank("lams") == "lams"
+        assert pipeline.io_helper._first_from_any_rank("lams") == "lams"
+
+    def test_write_data_cubes_and_spectroscopy(
+        self, kernel, pipeline_with_galaxies_per_particle, tmp_path
+    ):
+        """Data cubes and spectroscopy are written with a row per galaxy."""
+        # Give the IFU a PSF so we also get processed cubes
+        lam = np.logspace(3, 4, 10) * angstrom
+        psf = np.ones((3, 3)) / 9
+        ifu = IntegratedFieldUnit(
+            label="IFU",
+            lam=lam,
+            resolution=1 * kpc,
+            psfs=psf,
+            psf_pixel_scale=1 * kpc,
+        )
+        spectrometer = SpectroscopicInstrument(label="Spec", lam=lam)
+
+        # Request every flavour of data cube and spectroscopy
+        pipeline = pipeline_with_galaxies_per_particle
+        pipeline.get_data_cubes_lnu(ifu, kernel=kernel, fov=10 * kpc)
+        pipeline.get_data_cubes_fnu(
+            ifu, kernel=kernel, fov=10 * kpc, cosmo=cosmo
+        )
+        pipeline.get_spectroscopy_lnu(spectrometer)
+        pipeline.get_spectroscopy_fnu(spectrometer, cosmo=cosmo)
+        output = tmp_path / "ifu.hdf5"
+        pipeline.write(output)
+
+        # Each should have a row per galaxy sampled on the instrument's
+        # wavelengths
+        ngal = pipeline.n_galaxies_local
+        with h5py.File(output) as hdf:
+            for path in (
+                "DataCubes/SpectralLuminosityDensities/IFU",
+                "DataCubes/SpectralFluxDensities/IFU",
+                "ProcessedDataCubes/SpectralLuminosityDensities/IFU",
+                "ProcessedDataCubes/SpectralFluxDensities/IFU",
+                "Spectroscopy/SpectralLuminosityDensities/Spec",
+                "Spectroscopy/SpectralFluxDensities/Spec",
+            ):
+                group = hdf[f"Galaxies/Stars/{path}"]
+                assert len(group) > 0
+                for dset in group.values():
+                    assert dset.shape[0] == ngal
+                    assert dset.shape[-1] == len(lam)
 
     def test_run_pipeline_lines_luminosity_subset(
         self,
@@ -1265,23 +1371,26 @@ class TestPipelineOperations:
             "Lines not flagged for writing"
         )
         assert (
-            count_and_check_dict_recursive(pipeline_with_galaxies.line_lums)
+            count_and_check_dict_recursive(
+                pipeline_with_galaxies.io_buffers.line_lums
+            )
             > 0
         ), "No line luminosities were calculated"
         assert (
             count_and_check_dict_recursive(
-                pipeline_with_galaxies.line_cont_lums
+                pipeline_with_galaxies.io_buffers.line_cont_lums
             )
             > 0
         ), "No line continua were calculated"
-        assert pipeline_with_galaxies.line_lams is not None, (
+        assert pipeline_with_galaxies.io_buffers.line_lams is not None, (
             "Line wavelengths not calculated"
         )
-        assert pipeline_with_galaxies.line_ids is not None, (
+        assert pipeline_with_galaxies.io_buffers.line_ids is not None, (
             "Line IDs not included"
         )
         assert np.all(
-            pipeline_with_galaxies.line_ids == test_grid.available_lines[:10]
+            pipeline_with_galaxies.io_buffers.line_ids
+            == test_grid.available_lines[:10]
         ), "Line IDs do not match requested subset"
 
     def test_run_pipeline_images_luminosity(
@@ -1308,7 +1417,7 @@ class TestPipelineOperations:
         )
         assert (
             count_and_check_dict_recursive(
-                pipeline_with_galaxies_per_particle.images_lum
+                pipeline_with_galaxies_per_particle.io_buffers.images_lum
             )
             > 0
         ), "No images were calculated"
@@ -1339,7 +1448,7 @@ class TestPipelineOperations:
         )
         assert (
             count_and_check_dict_recursive(
-                pipeline_with_galaxies_per_particle.images_flux
+                pipeline_with_galaxies_per_particle.io_buffers.images_flux
             )
             > 0
         ), "No images were calculated"
@@ -1368,13 +1477,13 @@ class TestPipelineOperations:
         )
         assert (
             count_and_check_dict_recursive(
-                pipeline_with_galaxies_per_particle.images_lum_psf
+                pipeline_with_galaxies_per_particle.io_buffers.images_lum_psf
             )
             > 0
         ), "No images were calculated"
         assert (
             count_and_check_dict_recursive(
-                pipeline_with_galaxies_per_particle.images_lum
+                pipeline_with_galaxies_per_particle.io_buffers.images_lum
             )
             > 0
         ), "Base images were removed"
@@ -1404,13 +1513,13 @@ class TestPipelineOperations:
         )
         assert (
             count_and_check_dict_recursive(
-                pipeline_with_galaxies_per_particle.images_flux_psf
+                pipeline_with_galaxies_per_particle.io_buffers.images_flux_psf
             )
             > 0
         ), "No images were calculated"
         assert (
             count_and_check_dict_recursive(
-                pipeline_with_galaxies_per_particle.images_flux
+                pipeline_with_galaxies_per_particle.io_buffers.images_flux
             )
             > 0
         ), "Base images were removed"
@@ -1448,13 +1557,15 @@ class TestPipelineOperations:
         )
         assert (
             count_and_check_dict_recursive(
-                pipeline_with_galaxies_per_particle.line_maps_lum
+                pipeline_with_galaxies_per_particle.io_buffers.line_maps_lum
             )
             > 0
         ), "No line maps were calculated"
-        line_map = pipeline_with_galaxies_per_particle.line_maps_lum["Stars"][
-            "test_line_imager"
-        ]["nebular"][line_ids[0]]
+        line_map = (
+            pipeline_with_galaxies_per_particle.io_buffers.line_maps_lum[
+                "Stars"
+            ]["test_line_imager"]["nebular"][line_ids[0]]
+        )
         assert line_map.dtype == np.float32
 
         output = tmp_path / "line_maps_luminosity.hdf5"
@@ -1495,13 +1606,15 @@ class TestPipelineOperations:
         )
         assert (
             count_and_check_dict_recursive(
-                pipeline_with_galaxies_per_particle.line_maps_lum
+                pipeline_with_galaxies_per_particle.io_buffers.line_maps_lum
             )
             > 0
         ), "No line maps were calculated"
-        line_map = pipeline_with_galaxies_per_particle.line_maps_lum["Stars"][
-            "test_line_imager"
-        ]["nebular"][", ".join(line_ids[0])]
+        line_map = (
+            pipeline_with_galaxies_per_particle.io_buffers.line_maps_lum[
+                "Stars"
+            ]["test_line_imager"]["nebular"][", ".join(line_ids[0])]
+        )
         assert line_map.dtype == np.float32
 
         output = tmp_path / "blended_line_maps.hdf5"
@@ -1544,13 +1657,15 @@ class TestPipelineOperations:
         )
         assert (
             count_and_check_dict_recursive(
-                pipeline_with_galaxies_per_particle.line_maps_flux
+                pipeline_with_galaxies_per_particle.io_buffers.line_maps_flux
             )
             > 0
         ), "No flux line maps were calculated"
-        line_map = pipeline_with_galaxies_per_particle.line_maps_flux["Stars"][
-            "test_line_imager_flux"
-        ]["nebular"][line_ids[0]]
+        line_map = (
+            pipeline_with_galaxies_per_particle.io_buffers.line_maps_flux[
+                "Stars"
+            ]["test_line_imager_flux"]["nebular"][line_ids[0]]
+        )
         assert line_map.dtype == np.float32
 
         output = tmp_path / "line_maps_flux.hdf5"
@@ -1579,7 +1694,10 @@ class TestPipelineOperations:
             "SFZH not flagged for writing"
         )
         assert (
-            count_and_check_dict_recursive(pipeline_with_galaxies.sfzhs) > 0
+            count_and_check_dict_recursive(
+                pipeline_with_galaxies.io_buffers.sfzhs
+            )
+            > 0
         ), "No SFZH was calculated"
 
     def test_run_pipeline_sfh(
@@ -1598,7 +1716,10 @@ class TestPipelineOperations:
         )
         assert pipeline_with_galaxies._write_sfh, "SFH not flagged for writing"
         assert (
-            count_and_check_dict_recursive(pipeline_with_galaxies.sfhs) > 0
+            count_and_check_dict_recursive(
+                pipeline_with_galaxies.io_buffers.sfhs
+            )
+            > 0
         ), "No SFH was calculated"
 
     def test_write_sfzh_and_sfh_particle(
@@ -2460,7 +2581,9 @@ class TestAngularCoordinates:
         assert pipeline_with_galaxies_per_particle._analysis_complete
 
         # Verify images were created
-        assert len(pipeline_with_galaxies_per_particle.images_lum) > 0
+        assert (
+            len(pipeline_with_galaxies_per_particle.io_buffers.images_lum) > 0
+        )
 
     def test_cartesian_resolution_without_cosmo(
         self,
@@ -2512,7 +2635,9 @@ class TestAngularCoordinates:
         assert pipeline_with_galaxies_per_particle._analysis_complete
 
         # Verify images were created
-        assert len(pipeline_with_galaxies_per_particle.images_lum) > 0
+        assert (
+            len(pipeline_with_galaxies_per_particle.io_buffers.images_lum) > 0
+        )
 
     def test_angular_resolution_missing_cosmo_raises_error(
         self,
@@ -2959,6 +3084,95 @@ class TestGalaxySplitting:
         pipeline.add_galaxies(galaxies)
         return pipeline
 
+    def test_split_matches_unsplit_lsf_spectroscopy(
+        self,
+        random_particle_galaxy,
+        nebular_emission_model,
+    ):
+        """Spectroscopy with an LSF should be chunk-invariant."""
+        split_threshold = max(2, random_particle_galaxy.stars.nparticles // 4)
+        instrument = SpectroscopicInstrument(
+            "lsf",
+            lam=np.linspace(4000.0, 8000.0, 100) * angstrom,
+            lsfs=np.tile([0.25, 0.5, 0.25], (100, 1)),
+        )
+
+        # Run the same galaxy whole and in chunks
+        results = []
+        for max_npart in (None, split_threshold):
+            pipeline = self._make_pipeline(
+                copy.deepcopy(nebular_emission_model),
+                [copy.deepcopy(random_particle_galaxy)],
+                max_npart=max_npart,
+            )
+            pipeline.get_spectroscopy_fnu(instrument, cosmo=cosmo)
+            pipeline.run()
+            results.append(
+                pipeline.io_buffers.spectroscopy_lsf_fnu["Stars"]["lsf"]
+            )
+
+        # The chunks add up to the spectroscopy of the whole galaxy
+        assert len(results[0]) > 0
+        for spec_type, spec in results[0].items():
+            np.testing.assert_allclose(results[1][spec_type], spec, rtol=1e-5)
+
+    def test_processed_data_cubes_accumulate_and_clear(self):
+        """Processed data cubes are summed onto the parent and cleared."""
+
+        def make_galaxy(value):
+            """Return a stand-in galaxy holding cubes on it and its stars.
+
+            Args:
+                value (float):
+                    The value filling every cube.
+
+            Returns:
+                SimpleNamespace:
+                    The stand-in galaxy.
+            """
+            # Hold a raw and processed cube on the galaxy and its stars
+            cubes = {
+                attr: {"IFU": {"total": np.full((2, 2, 3), value)}}
+                for attr in (
+                    "data_cubes_lnu",
+                    "data_cubes_fnu",
+                    "processed_data_cubes_lnu",
+                    "processed_data_cubes_fnu",
+                )
+            }
+            return SimpleNamespace(
+                stars=SimpleNamespace(**copy.deepcopy(cubes)),
+                gas=None,
+                black_holes=None,
+                **cubes,
+            )
+
+        # Accumulate two child chunks onto an empty parent
+        parent = SimpleNamespace(
+            stars=SimpleNamespace(), gas=None, black_holes=None
+        )
+        accumulate_pipeline_results_from_child(
+            parent, make_galaxy(1.0), make_galaxy(2.0)
+        )
+
+        # The parent and its stars should hold the sum of the chunks
+        for obj in (parent, parent.stars):
+            for attr in (
+                "data_cubes_lnu",
+                "data_cubes_fnu",
+                "processed_data_cubes_lnu",
+                "processed_data_cubes_fnu",
+            ):
+                np.testing.assert_array_equal(
+                    getattr(obj, attr)["IFU"]["total"], 3.0
+                )
+
+        # Clearing the outputs should leave nothing behind for a later run
+        clear_pipeline_outputs(parent)
+        for obj in (parent, parent.stars):
+            assert obj.processed_data_cubes_lnu == {}
+            assert obj.processed_data_cubes_fnu == {}
+
     def test_split_matches_unsplit_integrated_outputs(
         self,
         random_particle_galaxy,
@@ -3011,10 +3225,10 @@ class TestGalaxySplitting:
             pipeline.get_sfh(log10ages=test_grid.log10ages)
             pipeline.run()
 
-        assert any(unsplit_pipeline.cosmic_lnus.values())
-        assert any(unsplit_pipeline.cosmic_fnus.values())
-        assert any(split_pipeline.cosmic_lnus.values())
-        assert any(split_pipeline.cosmic_fnus.values())
+        assert any(unsplit_pipeline.io_buffers.cosmic_lnus.values())
+        assert any(unsplit_pipeline.io_buffers.cosmic_fnus.values())
+        assert any(split_pipeline.io_buffers.cosmic_lnus.values())
+        assert any(split_pipeline.io_buffers.cosmic_fnus.values())
 
         for attr in (
             "lnu_spectra",
@@ -3025,8 +3239,8 @@ class TestGalaxySplitting:
             "sfhs",
         ):
             _assert_nested_allclose(
-                getattr(unsplit_pipeline, attr),
-                getattr(split_pipeline, attr),
+                getattr(unsplit_pipeline.io_buffers, attr),
+                getattr(split_pipeline.io_buffers, attr),
             )
 
     def test_cosmic_sed_average_and_volume(
@@ -3070,34 +3284,38 @@ class TestGalaxySplitting:
         )
         avg_pipeline.run()
 
-        assert any(sum_pipeline.cosmic_lnus.values())
-        assert any(sum_pipeline.cosmic_fnus.values())
-        assert any(avg_pipeline.cosmic_lnus.values())
-        assert any(avg_pipeline.cosmic_fnus.values())
+        assert any(sum_pipeline.io_buffers.cosmic_lnus.values())
+        assert any(sum_pipeline.io_buffers.cosmic_fnus.values())
+        assert any(avg_pipeline.io_buffers.cosmic_lnus.values())
+        assert any(avg_pipeline.io_buffers.cosmic_fnus.values())
 
-        for component in sum_pipeline.cosmic_lnus:
-            if "sum" not in sum_pipeline.cosmic_lnus[component]:
+        for component in sum_pipeline.io_buffers.cosmic_lnus:
+            if "sum" not in sum_pipeline.io_buffers.cosmic_lnus[component]:
                 continue
-            assert "avg" in avg_pipeline.cosmic_lnus[component]
-            for model_label, spec in sum_pipeline.cosmic_lnus[component][
-                "sum"
-            ].items():
+            assert "avg" in avg_pipeline.io_buffers.cosmic_lnus[component]
+            for model_label, spec in sum_pipeline.io_buffers.cosmic_lnus[
+                component
+            ]["sum"].items():
                 expected = spec / n_contributors / volume
                 _assert_nested_allclose(
-                    avg_pipeline.cosmic_lnus[component]["avg"][model_label],
+                    avg_pipeline.io_buffers.cosmic_lnus[component]["avg"][
+                        model_label
+                    ],
                     expected,
                 )
 
-        for component in sum_pipeline.cosmic_fnus:
-            if "sum" not in sum_pipeline.cosmic_fnus[component]:
+        for component in sum_pipeline.io_buffers.cosmic_fnus:
+            if "sum" not in sum_pipeline.io_buffers.cosmic_fnus[component]:
                 continue
-            assert "avg" in avg_pipeline.cosmic_fnus[component]
-            for model_label, spec in sum_pipeline.cosmic_fnus[component][
-                "sum"
-            ].items():
+            assert "avg" in avg_pipeline.io_buffers.cosmic_fnus[component]
+            for model_label, spec in sum_pipeline.io_buffers.cosmic_fnus[
+                component
+            ]["sum"].items():
                 expected = spec / n_contributors / volume
                 _assert_nested_allclose(
-                    avg_pipeline.cosmic_fnus[component]["avg"][model_label],
+                    avg_pipeline.io_buffers.cosmic_fnus[component]["avg"][
+                        model_label
+                    ],
                     expected,
                 )
 
@@ -3142,29 +3360,33 @@ class TestGalaxySplitting:
         )
         avg_pipeline.run()
 
-        for component in sum_pipeline.cosmic_lnus:
-            if "sum" not in sum_pipeline.cosmic_lnus[component]:
+        for component in sum_pipeline.io_buffers.cosmic_lnus:
+            if "sum" not in sum_pipeline.io_buffers.cosmic_lnus[component]:
                 continue
-            assert "dup" in avg_pipeline.cosmic_lnus[component]
-            for model_label, spec in sum_pipeline.cosmic_lnus[component][
-                "sum"
-            ].items():
+            assert "dup" in avg_pipeline.io_buffers.cosmic_lnus[component]
+            for model_label, spec in sum_pipeline.io_buffers.cosmic_lnus[
+                component
+            ]["sum"].items():
                 expected = spec / n_contributors
                 _assert_nested_allclose(
-                    avg_pipeline.cosmic_lnus[component]["dup"][model_label],
+                    avg_pipeline.io_buffers.cosmic_lnus[component]["dup"][
+                        model_label
+                    ],
                     expected,
                 )
 
-        for component in sum_pipeline.cosmic_fnus:
-            if "sum" not in sum_pipeline.cosmic_fnus[component]:
+        for component in sum_pipeline.io_buffers.cosmic_fnus:
+            if "sum" not in sum_pipeline.io_buffers.cosmic_fnus[component]:
                 continue
-            assert "dup" in avg_pipeline.cosmic_fnus[component]
-            for model_label, spec in sum_pipeline.cosmic_fnus[component][
-                "sum"
-            ].items():
+            assert "dup" in avg_pipeline.io_buffers.cosmic_fnus[component]
+            for model_label, spec in sum_pipeline.io_buffers.cosmic_fnus[
+                component
+            ]["sum"].items():
                 expected = spec / n_contributors
                 _assert_nested_allclose(
-                    avg_pipeline.cosmic_fnus[component]["dup"][model_label],
+                    avg_pipeline.io_buffers.cosmic_fnus[component]["dup"][
+                        model_label
+                    ],
                     expected,
                 )
 
@@ -3209,13 +3431,13 @@ class TestGalaxySplitting:
             pipeline.run()
 
         _assert_nested_allclose(
-            unsplit_pipeline.images_lum,
-            split_pipeline.images_lum,
+            unsplit_pipeline.io_buffers.images_lum,
+            split_pipeline.io_buffers.images_lum,
             rtol=3e-6,
         )
         _assert_nested_allclose(
-            unsplit_pipeline.images_flux,
-            split_pipeline.images_flux,
+            unsplit_pipeline.io_buffers.images_flux,
+            split_pipeline.io_buffers.images_flux,
             rtol=3e-6,
         )
 
@@ -3257,8 +3479,8 @@ class TestGalaxySplitting:
 
         for attr in ("lnu_spectra", "sfzhs", "sfhs"):
             _assert_nested_allclose(
-                getattr(unsplit_pipeline, attr),
-                getattr(split_pipeline, attr),
+                getattr(unsplit_pipeline.io_buffers, attr),
+                getattr(split_pipeline.io_buffers, attr),
             )
 
 
@@ -3597,26 +3819,6 @@ def test_reused_galaxy_sfzh_and_sfh_follow_new_axes(
     assert second._get_sfh(galaxy).shape == ages.shape
 
 
-def test_mass_grids_are_converted_to_msun(nebular_emission_model):
-    """Grids carrying mass units are converted, not just relabelled."""
-    from unyt import Msun
-
-    pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
-
-    # A grid in units of 1e6 Msun is converted
-    grid = pipeline._mass_grid_in_msun(
-        unyt_array([1.0, 2.0], 1e6 * Msun), "sfh"
-    )
-    assert str(grid.units) == "Msun"
-    np.testing.assert_allclose(grid.value, [1e6, 2e6])
-
-    # Plain arrays are already in Msun
-    np.testing.assert_allclose(
-        pipeline._mass_grid_in_msun(np.array([1.0, 2.0]), "sfh").value,
-        [1.0, 2.0],
-    )
-
-
 def test_parametric_sfzh_and_sfh_out_dtype(
     nebular_emission_model, single_star_parametric, test_grid, tmp_path
 ):
@@ -3789,3 +3991,1540 @@ def test_combine_rejects_sparse_rows(tmp_path):
     io.comm = SimpleNamespace(gather=lambda value, root=0: next(gathered))
     with pytest.raises(ValueError, match="rows for 2 galaxies"):
         io.combine_rank_files_virtual()
+
+
+def _read_hdf5_datasets(path):
+    """Return {path: (data, units)} for every dataset in an HDF5 file."""
+    out = {}
+
+    def _visit(name, obj):
+        if isinstance(obj, h5py.Dataset):
+            out[name] = (obj[...], obj.attrs.get("Units"))
+
+    with h5py.File(path, "r") as hdf:
+        hdf.visititems(_visit)
+    return out
+
+
+class TestPipelineFlushing:
+    """Flushing outputs to file while running should not change them."""
+
+    NGAL = 5
+
+    @pytest.fixture
+    def make_galaxies(self, random_particle_galaxy):
+        """Return a function making a fresh list of distinct galaxies."""
+
+        def _make():
+            # Start each run with fresh galaxies so our reference file and
+            # each flushed file see the same inputs in the same order.
+            galaxies = []
+            for i in range(self.NGAL):
+                gal = copy.deepcopy(random_particle_galaxy)
+                gal.stars.initial_masses = gal.stars.initial_masses * (i + 1)
+                galaxies.append(gal)
+            return galaxies
+
+        return _make
+
+    @pytest.fixture
+    def run_pipeline(
+        self,
+        make_galaxies,
+        nebular_emission_model,
+        nircam_instrument_no_psf,
+        kernel,
+        test_grid,
+        tmp_path,
+    ):
+        """Return a function running the pipeline and returning its file."""
+
+        def _run(
+            name, before_write=None, before_run=None, galaxies=None, **kwargs
+        ):
+            # Exercise a mix of per-galaxy arrays, nested results and a
+            # global cosmic SED: flushes should only empty the former.
+            model = copy.deepcopy(nebular_emission_model)
+            model.set_per_particle(True)
+            outpath = tmp_path / name
+
+            # Each run gets a fresh instrument: imaging converts the units
+            # of its resolution in place, which a resumed run started from
+            # scratch would never see
+            instrument = copy.deepcopy(nircam_instrument_no_psf)
+            pipeline = Pipeline(
+                emission_model=model,
+                nthreads=1,
+                verbose=0,
+                outpath=outpath,
+                **kwargs,
+            )
+            pipeline.add_galaxies(
+                make_galaxies() if galaxies is None else galaxies
+            )
+            pipeline.get_sfzh(
+                log10ages=test_grid.log10ages,
+                metallicities=test_grid.metallicities,
+            )
+            pipeline.get_sfh(log10ages=test_grid.log10ages)
+            pipeline.get_spectra()
+            pipeline.get_photometry_luminosities(instrument)
+            pipeline.get_lines(line_ids=test_grid.available_lines)
+            pipeline.get_observed_lines(
+                line_ids=test_grid.available_lines,
+                cosmo=cosmo,
+            )
+            pipeline.get_images_luminosity(
+                instrument,
+                fov=100 * Mpc,
+                kernel=kernel,
+            )
+            pipeline.get_cosmic_sed(label="avg", average=True)
+            pipeline.add_analysis_func(
+                lambda gal: {"Mass": gal.stars.initial_masses.sum()},
+                "StellarMass",
+            )
+            if before_run is not None:
+                before_run(pipeline)
+            pipeline.run()
+            if before_write is not None:
+                before_write(pipeline)
+            pipeline.write()
+            return outpath
+
+        return _run
+
+    def _assert_files_match(self, expected_path, path):
+        # NOTE: only compare the outputs, the EmissionModel metadata stores
+        # children from a set so their order varies between runs
+        outputs = ("Galaxies/", "CosmicSED/", "Lines/")
+        expected = {
+            key: value
+            for key, value in _read_hdf5_datasets(expected_path).items()
+            if key.startswith(outputs)
+        }
+        found = {
+            key: value
+            for key, value in _read_hdf5_datasets(path).items()
+            if key.startswith(outputs)
+        }
+        assert set(found) == set(expected)
+        for key, (data, units) in expected.items():
+            assert found[key][1] == units, key
+            np.testing.assert_array_equal(found[key][0], data, err_msg=key)
+
+    @pytest.mark.parametrize("flush_ngalaxies", [1, 2, 3])
+    def test_flush_ngalaxies_matches_unflushed(
+        self, run_pipeline, flush_ngalaxies
+    ):
+        """Flushing every N galaxies gives the same file as not flushing."""
+        expected = run_pipeline("expected.hdf5")
+        flushed = run_pipeline("flushed.hdf5", flush_ngalaxies=flush_ngalaxies)
+        self._assert_files_match(expected, flushed)
+
+        # Make sure we actually wrote every galaxy
+        with h5py.File(flushed, "r") as hdf:
+            assert hdf["Galaxies/StellarMass/Mass"].shape == (self.NGAL,)
+
+    def test_late_product_matches_unflushed(
+        self, make_galaxies, nebular_emission_model, tmp_path
+    ):
+        """A product first seen after a flush gives the unflushed file."""
+
+        def _run(name, **kwargs):
+            # Count the galaxies processed so far in this run
+            ngal = [0]
+
+            # An analysis function adding a spectra to the fourth galaxy
+            # onwards (the analysis functions run before the outputs are
+            # collected, so this is written like any other spectra)
+            def add_late_spectra(gal):
+                if ngal[0] >= 3:
+                    spectra = gal.stars.spectra
+                    spectra["late"] = next(iter(spectra.values()))
+                ngal[0] += 1
+                return 0.0
+
+            # Run the pipeline and write the file
+            outpath = tmp_path / name
+            pipeline = Pipeline(
+                emission_model=nebular_emission_model,
+                nthreads=1,
+                verbose=0,
+                outpath=outpath,
+                **kwargs,
+            )
+            pipeline.add_galaxies(make_galaxies())
+            pipeline.get_spectra()
+            pipeline.add_analysis_func(add_late_spectra, "Late")
+            pipeline.run()
+            pipeline.write()
+            return outpath
+
+        # Flushing every 2 galaxies means the new spectra first appears in
+        # the second batch, after the first batch is already on disk
+        expected = _run("expected.hdf5")
+        flushed = _run("flushed.hdf5", flush_ngalaxies=2)
+        self._assert_files_match(expected, flushed)
+
+        # The galaxies without the spectra should have zeroed rows
+        with h5py.File(flushed, "r") as hdf:
+            late = hdf[
+                "Galaxies/Stars/Spectra/SpectralLuminosityDensities/late"
+            ]
+            assert late.shape[0] == self.NGAL
+            assert not np.any(late[:3])
+            assert np.all(np.any(late[3:], axis=1))
+
+    @pytest.mark.parametrize(
+        "changed",
+        [
+            {"outer": {"value": 2, "extra": 3}},
+            {"outer": {}},
+            {"outer": 2},
+        ],
+    )
+    def test_analysis_structure_must_match_across_flushes(
+        self, nebular_emission_model, changed
+    ):
+        """Reject changed nested result keys after the first flush."""
+        pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
+        pipeline.io_buffers.analysis_results = {
+            "result": [{"outer": {"value": 1}}]
+        }
+        pipeline.io_buffers.combine_analysis_results()
+        pipeline.io_buffers.analysis_results = {"result": [changed]}
+
+        with pytest.raises(exceptions.BadResult, match="changed structure"):
+            pipeline.io_buffers.combine_analysis_results()
+
+    def test_analysis_structure_must_match_within_flush(
+        self, nebular_emission_model
+    ):
+        """Reject extra nested keys within one batch before merging."""
+        pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
+        pipeline.io_buffers.analysis_results = {
+            "result": [
+                {"outer": {"value": 1}},
+                {"outer": {"value": 2, "extra": 3}},
+            ]
+        }
+        with pytest.raises(exceptions.BadResult, match="changed structure"):
+            pipeline.io_buffers.combine_analysis_results()
+
+    def test_flush_memory_matches_unflushed(self, run_pipeline, monkeypatch):
+        """Flushing on a memory threshold flushes when it's reached."""
+        # Measure the outputs held per galaxy without flushing
+        nbytes = {}
+
+        def _measure(pipeline):
+            nbytes["per_gal"] = (
+                get_buffered_nbytes(
+                    [
+                        getattr(pipeline.io_buffers, attr)
+                        for attr in pipeline.io_buffers.GALAXY_OUTPUTS
+                    ]
+                    + [pipeline.io_buffers.analysis_results]
+                )
+                / self.NGAL
+            )
+
+        expected = run_pipeline("expected.hdf5", before_write=_measure)
+
+        # Count the flushes made while running
+        nflushes = []
+        flush = Pipeline._flush_outputs
+
+        def _counting_flush(pipeline):
+            nflushes.append(pipeline.io_buffers.ngalaxies)
+            assert pipeline.io_buffers.nbytes == get_buffered_nbytes(
+                [
+                    getattr(pipeline.io_buffers, attr)
+                    for attr in pipeline.io_buffers.GALAXY_OUTPUTS
+                ]
+                + [pipeline.io_buffers.analysis_results]
+            )
+            flush(pipeline)
+            assert pipeline.io_buffers.nbytes == 0
+
+        monkeypatch.setattr(Pipeline, "_flush_outputs", _counting_flush)
+
+        # A threshold of 2.5 galaxies worth of outputs should flush after
+        # the third galaxy
+        flushed = run_pipeline(
+            "flushed.hdf5",
+            flush_memory=2.5 * nbytes["per_gal"] / 1024**3,
+        )
+        assert nflushes == [3]
+        self._assert_files_match(expected, flushed)
+
+    def test_flushing_requires_outpath(self, nebular_emission_model):
+        """Flushing without somewhere to flush to is an error."""
+        with pytest.raises(exceptions.InconsistentArguments):
+            Pipeline(emission_model=nebular_emission_model, flush_ngalaxies=1)
+        with pytest.raises(exceptions.InconsistentArguments):
+            Pipeline(emission_model=nebular_emission_model, flush_memory=1.0)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"flush_ngalaxies": 0},
+            {"flush_ngalaxies": True},
+            {"flush_ngalaxies": 2.0},
+            {"flush_memory": -1.0},
+            {"flush_memory": float("nan")},
+            {"flush_memory": float("inf")},
+        ],
+    )
+    def test_invalid_flush_thresholds(
+        self, nebular_emission_model, tmp_path, kwargs
+    ):
+        """Non-positive or non-integer flush thresholds are rejected."""
+        with pytest.raises(exceptions.InconsistentArguments):
+            Pipeline(
+                emission_model=nebular_emission_model,
+                outpath=tmp_path / "out.hdf5",
+                **kwargs,
+            )
+
+    def test_numpy_integer_flush_ngalaxies(
+        self, nebular_emission_model, tmp_path
+    ):
+        """A numpy integer galaxy threshold is accepted."""
+        pipeline = Pipeline(
+            emission_model=nebular_emission_model,
+            outpath=tmp_path / "out.hdf5",
+            flush_ngalaxies=np.int64(2),
+        )
+        assert pipeline.io_buffers.flush_ngalaxies == 2
+
+    def test_write_to_different_outpath(self, run_pipeline, tmp_path):
+        """Writing somewhere other than the flushed file is an error."""
+        with pytest.raises(exceptions.InconsistentArguments):
+            run_pipeline(
+                "out.hdf5",
+                flush_ngalaxies=2,
+                before_write=lambda p: p.write(tmp_path / "other.hdf5"),
+            )
+
+    def test_change_outpath_without_flushing(self, run_pipeline, tmp_path):
+        """Without flushing, write can change the Pipeline's outpath."""
+        run_pipeline(
+            "out.hdf5",
+            before_write=lambda p: p.write(tmp_path / "other.hdf5"),
+        )
+        assert (tmp_path / "other.hdf5").exists()
+
+    def test_cannot_write_twice_when_flushing(self, run_pipeline):
+        """Flushed outputs can't be written a second time."""
+        with pytest.raises(exceptions.InconsistentArguments):
+            run_pipeline(
+                "out.hdf5",
+                flush_ngalaxies=2,
+                before_write=lambda p: p.write(),
+            )
+
+    def test_cannot_rerun_after_flushing(self, run_pipeline):
+        """Rerunning cannot truncate a previously flushed output file."""
+
+        def check(pipeline):
+            with h5py.File(pipeline.io_helper.outpath) as hdf:
+                expected = hdf["Galaxies/Stars/SFH"][...]
+            with pytest.raises(exceptions.InconsistentArguments):
+                pipeline.run()
+            with h5py.File(pipeline.io_helper.outpath) as hdf:
+                np.testing.assert_array_equal(
+                    hdf["Galaxies/Stars/SFH"][...], expected
+                )
+
+        run_pipeline("out.hdf5", flush_ngalaxies=1, before_write=check)
+
+    def test_retry_after_failed_write_without_flushing(
+        self, run_pipeline, tmp_path
+    ):
+        """A failed write doesn't stop us writing somewhere else."""
+
+        def fail_then_move(pipeline):
+            with pytest.raises(OSError):
+                pipeline.write(tmp_path / "missing" / "out.hdf5")
+            pipeline.write(tmp_path / "other.hdf5")
+
+        run_pipeline("out.hdf5", before_write=fail_then_move)
+        assert (tmp_path / "other.hdf5").exists()
+
+    def test_retry_failed_write_when_flushing(self, run_pipeline):
+        """Retrying a failed final write doesn't duplicate any rows."""
+
+        def fail_once(pipeline):
+            # Fail after the global outputs have been written so the retry
+            # has to cope with both those and the galaxy rows existing
+            write_global = pipeline.io_helper.write_global_outputs
+
+            def fail(requested):
+                write_global(requested)
+                raise OSError("Disk full")
+
+            pipeline.io_helper.write_global_outputs = fail
+            with pytest.raises(OSError):
+                pipeline.write()
+            pipeline.io_helper.write_global_outputs = write_global
+
+        expected = run_pipeline("expected.hdf5")
+        retried = run_pipeline(
+            "retried.hdf5", flush_ngalaxies=2, before_write=fail_once
+        )
+        self._assert_files_match(expected, retried)
+
+    def test_refused_write_keeps_flushed_path(self, run_pipeline, tmp_path):
+        """Refusing a second write leaves the writer on the flushed file."""
+        filepaths = []
+
+        def write_twice(pipeline):
+            pipeline.write()
+            with pytest.raises(exceptions.InconsistentArguments):
+                pipeline.write(tmp_path / "other.hdf5")
+            filepaths.append(pipeline.io_helper.filepath)
+
+        # The fixture's own write is refused too
+        with pytest.raises(exceptions.InconsistentArguments):
+            run_pipeline(
+                "out.hdf5", flush_ngalaxies=2, before_write=write_twice
+            )
+        assert filepaths == [str(tmp_path / "out.hdf5")]
+
+    @staticmethod
+    def _run_files(tmp_path, name):
+        """Return the segment and checkpoint files left by a run.
+
+        Args:
+            tmp_path (Path): The directory the run wrote to.
+            name (str): The name of the run's output file.
+
+        Returns:
+            list: The sorted names of the files.
+        """
+        stem = Path(name).stem
+        return sorted(
+            p.name
+            for p in tmp_path.iterdir()
+            if p.name.startswith(f"{stem}.seg") or ".ckpt" in p.name
+        )
+
+    @pytest.mark.parametrize("interval", [0, 3600])
+    def test_checkpointing_matches_unflushed(
+        self, run_pipeline, tmp_path, interval
+    ):
+        """Checkpointing gives the same file and cleans up after itself.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            tmp_path (Path): The directory the runs write to.
+            interval (float): The time between checkpoints (0 checkpoints
+                after every galaxy, 3600 only at the end of the run).
+        """
+        # Run with and without checkpointing, the files should match
+        expected = run_pipeline("expected.hdf5")
+        checkpointed = run_pipeline("ckpt.hdf5", checkpoint_interval=interval)
+        self._assert_files_match(expected, checkpointed)
+
+        # The segments and checkpoints are removed once the file is written
+        assert self._run_files(tmp_path, "ckpt.hdf5") == []
+
+    def test_checkpoint_contents(self, run_pipeline, tmp_path):
+        """The final checkpoint records the complete run before writing.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            tmp_path (Path): The directory the run writes to.
+        """
+
+        def check(pipeline):
+            """Check the checkpoint left between run and write.
+
+            Args:
+                pipeline (Pipeline): The pipeline that has just run.
+            """
+            with h5py.File(tmp_path / "ckpt.ckpt.hdf5") as hdf:
+                # The run is complete, with every galaxy in a segment that
+                # is still on disk
+                assert hdf.attrs["status"] == "complete"
+                assert hdf.attrs["n_done"] == self.NGAL
+                assert hdf.attrs["rng_seed"] == str(pipeline.rng_seed)
+                assert hdf["Segments/Rows"][...].sum() == self.NGAL
+                for name in hdf["Segments/Files"][...]:
+                    assert (tmp_path / name.decode()).exists()
+
+                # It holds what a resumed run needs to carry on
+                assert set(hdf["Fingerprint"].attrs) == {"config"}
+                assert hdf["Fingerprint/galaxies"].shape == (self.NGAL,)
+                assert "avg" in hdf["CosmicSED/Lnu/Stars"]
+                assert sum(hdf["OpCounts"].attrs.values()) > 0
+
+            # The previous checkpoint is kept as a fallback
+            assert (tmp_path / "ckpt.ckpt.hdf5.prev").exists()
+
+        run_pipeline("ckpt.hdf5", checkpoint_interval=0, before_write=check)
+
+    def test_compaction_bounds_segments(
+        self, run_pipeline, tmp_path, monkeypatch
+    ):
+        """Merging closed segments keeps the number of files bounded.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            tmp_path (Path): The directory the runs write to.
+            monkeypatch (MonkeyPatch): Used to lower the segment limit and
+                count the segments at each checkpoint.
+        """
+        from synthesizer.pipeline import checkpoint
+
+        # Merge the segments far sooner than a real run would
+        monkeypatch.setattr(checkpoint, "_MAX_SEGMENTS", 2)
+
+        # Count the segments on disk after every checkpoint
+        nfiles = []
+        original = Pipeline._checkpoint
+
+        def _counting_checkpoint(pipeline, *args, **kwargs):
+            """Checkpoint, then count the segments on disk.
+
+            Args:
+                pipeline (Pipeline): The pipeline checkpointing.
+                *args: The arguments of Pipeline._checkpoint.
+                **kwargs: The keyword arguments of Pipeline._checkpoint.
+            """
+            original(pipeline, *args, **kwargs)
+            nfiles.append(
+                len(
+                    [
+                        p
+                        for p in self._run_files(tmp_path, "ckpt.hdf5")
+                        if ".seg" in p
+                    ]
+                )
+            )
+
+        monkeypatch.setattr(Pipeline, "_checkpoint", _counting_checkpoint)
+
+        # Merging the segments shouldn't change the output
+        expected = run_pipeline("expected.hdf5")
+        checkpointed = run_pipeline("ckpt.hdf5", checkpoint_interval=0)
+        self._assert_files_match(expected, checkpointed)
+
+        # At most the closed segments, those merged away (kept until the
+        # next checkpoint) and the open segment (created on first write)
+        # (one checkpoint per galaxy, then the final one)
+        assert len(nfiles) == self.NGAL + 1
+        assert max(nfiles) <= 2 * checkpoint._MAX_SEGMENTS
+
+    def test_invalid_checkpoint_interval(
+        self, nebular_emission_model, tmp_path
+    ):
+        """A negative interval or a missing outpath is rejected.
+
+        Args:
+            nebular_emission_model (EmissionModel): The model to run with.
+            tmp_path (Path): The directory to point the outpath at.
+        """
+        # The interval can't be negative
+        with pytest.raises(exceptions.InconsistentArguments):
+            Pipeline(
+                emission_model=nebular_emission_model,
+                outpath=tmp_path / "out.hdf5",
+                checkpoint_interval=-1,
+            )
+
+        # Checkpoints flush the outputs, so they need somewhere to go
+        with pytest.raises(exceptions.InconsistentArguments):
+            Pipeline(
+                emission_model=nebular_emission_model, checkpoint_interval=0
+            )
+
+        # We can't resume a run that isn't checkpointing
+        with pytest.raises(exceptions.InconsistentArguments):
+            Pipeline(
+                emission_model=nebular_emission_model,
+                outpath=tmp_path / "out.hdf5",
+                resume=True,
+            )
+
+    NCRASH = 3
+
+    def _crash(self, run_pipeline, monkeypatch):
+        """Kill a checkpointed run while unpacking a galaxy.
+
+        The run checkpoints after every galaxy, and is killed once NCRASH
+        galaxies are done.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            monkeypatch (MonkeyPatch): Used to make the run fail.
+        """
+        original = Pipeline._unpack_results
+        calls = []
+
+        def _crashing_unpack(pipeline, gal):
+            """Unpack a galaxy, failing once NCRASH have been done.
+
+            Args:
+                pipeline (Pipeline): The pipeline unpacking the galaxy.
+                gal (Galaxy): The galaxy to unpack.
+
+            Raises:
+                RuntimeError: Once NCRASH galaxies have been unpacked.
+            """
+            calls.append(gal)
+            if len(calls) > self.NCRASH:
+                raise RuntimeError("Simulated crash")
+            original(pipeline, gal)
+
+        # Run until the crash, leaving the checkpoint behind
+        with monkeypatch.context() as m:
+            m.setattr(Pipeline, "_unpack_results", _crashing_unpack)
+            with pytest.raises(RuntimeError, match="Simulated crash"):
+                run_pipeline("ckpt.hdf5", checkpoint_interval=0)
+
+    def _resume(self, run_pipeline, monkeypatch, **kwargs):
+        """Resume the run, returning its file and the galaxies redone.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            monkeypatch (MonkeyPatch): Used to count the galaxies done.
+            **kwargs: Any extra arguments for run_pipeline.
+
+        Returns:
+            tuple: The path of the output file and the number of galaxies
+                the resumed run processed.
+        """
+        original = Pipeline._unpack_results
+        calls = []
+
+        def _counting_unpack(pipeline, gal):
+            """Unpack a galaxy, counting it.
+
+            Args:
+                pipeline (Pipeline): The pipeline unpacking the galaxy.
+                gal (Galaxy): The galaxy to unpack.
+            """
+            calls.append(gal)
+            original(pipeline, gal)
+
+        # Run again from the checkpoint
+        with monkeypatch.context() as m:
+            m.setattr(Pipeline, "_unpack_results", _counting_unpack)
+            path = run_pipeline(
+                "ckpt.hdf5", checkpoint_interval=0, resume=True, **kwargs
+            )
+        return path, len(calls)
+
+    def test_resume_after_crash(self, run_pipeline, tmp_path, monkeypatch):
+        """A resumed run only redoes what is left and matches a clean run.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            tmp_path (Path): The directory the runs write to.
+            monkeypatch (MonkeyPatch): Used to crash and count the runs.
+        """
+        # Get the reference file, then crash a checkpointed run
+        expected = run_pipeline("expected.hdf5")
+        self._crash(run_pipeline, monkeypatch)
+        with h5py.File(tmp_path / "ckpt.ckpt.hdf5") as hdf:
+            seed = hdf.attrs["rng_seed"]
+
+        # The segment open at the crash may hold anything
+        (tmp_path / "ckpt.seg99.hdf5").write_bytes(b"garbage")
+
+        # Resuming only does the galaxies left, and gives the same file
+        resumed, nredone = self._resume(run_pipeline, monkeypatch)
+        assert nredone == self.NGAL - self.NCRASH
+        self._assert_files_match(expected, resumed)
+
+        # The resumed run reused the seed and cleaned up after itself
+        with h5py.File(resumed) as hdf:
+            assert hdf.attrs["rng_seed"] == seed
+        assert self._run_files(tmp_path, "ckpt.hdf5") == []
+
+    def test_resume_after_flush_between_checkpoints(
+        self, run_pipeline, tmp_path, monkeypatch
+    ):
+        """Galaxies flushed since the last checkpoint are redone on resume.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            tmp_path (Path): The directory the runs write to.
+            monkeypatch (MonkeyPatch): Used to crash and count the runs.
+        """
+        original = Pipeline._unpack_results
+        calls = []
+
+        def _crashing_unpack(pipeline, gal):
+            """Unpack a galaxy, checkpointing once and then crashing.
+
+            Args:
+                pipeline (Pipeline): The pipeline unpacking the galaxy.
+                gal (Galaxy): The galaxy to unpack.
+
+            Raises:
+                RuntimeError: Once NCRASH galaxies have been unpacked.
+            """
+            calls.append(gal)
+            if len(calls) > self.NCRASH:
+                raise RuntimeError("Simulated crash")
+
+            # Only the first galaxy is followed by a checkpoint
+            pipeline._checkpoint_requested = len(calls) == 1
+            original(pipeline, gal)
+
+        # Get the reference file, then crash a run which flushes every
+        # galaxy but has only checkpointed the first
+        expected = run_pipeline("expected.hdf5")
+        with monkeypatch.context() as m:
+            m.setattr(Pipeline, "_unpack_results", _crashing_unpack)
+            with pytest.raises(RuntimeError, match="Simulated crash"):
+                run_pipeline(
+                    "ckpt.hdf5", checkpoint_interval=3600, flush_ngalaxies=1
+                )
+
+        # The galaxies flushed since the checkpoint are in the open segment
+        assert (tmp_path / "ckpt.seg1.hdf5").exists()
+
+        # Resuming redoes them (the checkpoint doesn't know about them),
+        # and gives the same file
+        resumed, nredone = self._resume(
+            run_pipeline, monkeypatch, flush_ngalaxies=1
+        )
+        assert nredone == self.NGAL - 1
+        self._assert_files_match(expected, resumed)
+        assert self._run_files(tmp_path, "ckpt.hdf5") == []
+
+    def test_resume_without_loading_done_galaxies(
+        self, run_pipeline, make_galaxies, monkeypatch
+    ):
+        """A resumed run can be given only the galaxies still to do.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            make_galaxies (callable): Makes the galaxies to run.
+            monkeypatch (MonkeyPatch): Used to crash and count the runs.
+        """
+        # Get the reference file, then crash a checkpointed run
+        expected = run_pipeline("expected.hdf5")
+        self._crash(run_pipeline, monkeypatch)
+
+        # Resume with only the galaxies the Pipeline says are left
+        n_done = []
+        resumed, nredone = self._resume(
+            run_pipeline,
+            monkeypatch,
+            galaxies=make_galaxies()[self.NCRASH :],
+            before_run=lambda pipeline: n_done.append(
+                pipeline.n_galaxies_done
+            ),
+        )
+        assert n_done == [self.NCRASH]
+        assert nredone == self.NGAL - self.NCRASH
+        self._assert_files_match(expected, resumed)
+
+    def test_resume_remaining_galaxies_from_prev(
+        self, run_pipeline, make_galaxies, tmp_path, monkeypatch
+    ):
+        """The galaxies left are those of the checkpoint we will resume.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            make_galaxies (callable): Makes the galaxies to run.
+            tmp_path (Path): The directory the runs write to.
+            monkeypatch (MonkeyPatch): Used to crash and count the runs.
+        """
+        # Crash a checkpointed run and lose the newest segment, which only
+        # the latest checkpoint references
+        expected = run_pipeline("expected.hdf5")
+        self._crash(run_pipeline, monkeypatch)
+        with h5py.File(tmp_path / "ckpt.ckpt.hdf5") as hdf:
+            newest = hdf["Segments/Files"][-1].decode()
+        (tmp_path / newest).unlink()
+
+        # The previous checkpoint is a galaxy behind, so one more galaxy
+        # is left to do than the latest checkpoint says
+        n_done = []
+        resumed, nredone = self._resume(
+            run_pipeline,
+            monkeypatch,
+            galaxies=make_galaxies()[self.NCRASH - 1 :],
+            before_run=lambda pipeline: n_done.append(
+                pipeline.n_galaxies_done
+            ),
+        )
+        assert n_done == [self.NCRASH - 1]
+        assert nredone == self.NGAL - self.NCRASH + 1
+        self._assert_files_match(expected, resumed)
+
+    @pytest.mark.parametrize("nskip", [1, 4])
+    def test_resume_rejects_wrong_number_of_galaxies(
+        self, run_pipeline, make_galaxies, monkeypatch, nskip
+    ):
+        """Resuming needs every galaxy, or exactly those still to do.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            make_galaxies (callable): Makes the galaxies to run.
+            monkeypatch (MonkeyPatch): Used to crash the first run.
+            nskip (int): The number of galaxies left out, fewer or more
+                than the checkpoint has done.
+        """
+        # Crash a checkpointed run
+        self._crash(run_pipeline, monkeypatch)
+
+        # Leave out the wrong number of galaxies
+        with pytest.raises(
+            exceptions.InconsistentArguments, match="still to do"
+        ):
+            run_pipeline(
+                "ckpt.hdf5",
+                checkpoint_interval=0,
+                resume=True,
+                galaxies=make_galaxies()[nskip:],
+            )
+
+    def test_resume_falls_back_to_prev(
+        self, run_pipeline, tmp_path, monkeypatch
+    ):
+        """A broken checkpoint falls back to the previous one.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            tmp_path (Path): The directory the runs write to.
+            monkeypatch (MonkeyPatch): Used to crash and count the runs.
+        """
+        # Crash a checkpointed run and break its latest checkpoint
+        expected = run_pipeline("expected.hdf5")
+        self._crash(run_pipeline, monkeypatch)
+        (tmp_path / "ckpt.ckpt.hdf5").write_bytes(b"garbage")
+
+        # The previous checkpoint is a galaxy behind, which is redone
+        resumed, nredone = self._resume(run_pipeline, monkeypatch)
+        assert nredone == self.NGAL - self.NCRASH + 1
+        self._assert_files_match(expected, resumed)
+
+    def test_resume_keeps_fallback_segments(
+        self, run_pipeline, tmp_path, monkeypatch
+    ):
+        """Resuming keeps the segments the previous checkpoint needs.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            tmp_path (Path): The directory the runs write to.
+            monkeypatch (MonkeyPatch): Used to crash and count the runs.
+        """
+        from synthesizer.pipeline import checkpoint
+
+        # Crash a checkpointed run just after its segments were merged, so
+        # the previous checkpoint references segments the latest doesn't
+        monkeypatch.setattr(checkpoint, "_MAX_SEGMENTS", self.NCRASH)
+        expected = run_pipeline("expected.hdf5")
+        self._crash(run_pipeline, monkeypatch)
+
+        def _crashing_unpack(pipeline, gal):
+            """Fail to unpack a galaxy.
+
+            Args:
+                pipeline (Pipeline): The pipeline unpacking the galaxy.
+                gal (Galaxy): The galaxy to unpack.
+
+            Raises:
+                RuntimeError: Always.
+            """
+            raise RuntimeError("Simulated crash")
+
+        # Resume, crashing again before the next checkpoint is written
+        with monkeypatch.context() as m:
+            m.setattr(Pipeline, "_unpack_results", _crashing_unpack)
+            with pytest.raises(RuntimeError, match="Simulated crash"):
+                run_pipeline("ckpt.hdf5", checkpoint_interval=0, resume=True)
+
+        # The previous checkpoint must still be there to fall back on if
+        # the latest breaks
+        (tmp_path / "ckpt.ckpt.hdf5").write_bytes(b"garbage")
+        resumed, nredone = self._resume(run_pipeline, monkeypatch)
+        assert nredone == self.NGAL - self.NCRASH + 1
+        self._assert_files_match(expected, resumed)
+
+        # Nothing is left behind once the run is written
+        assert [p.name for p in tmp_path.glob("ckpt.*")] == ["ckpt.hdf5"]
+
+    def test_resume_warns_about_different_version(
+        self, run_pipeline, tmp_path, monkeypatch
+    ):
+        """Resuming a checkpoint from another version warns but carries on.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            tmp_path (Path): The directory the runs write to.
+            monkeypatch (MonkeyPatch): Used to crash and count the runs.
+        """
+        # Crash a checkpointed run and make its checkpoint look like
+        # another version wrote it
+        expected = run_pipeline("expected.hdf5")
+        self._crash(run_pipeline, monkeypatch)
+        with h5py.File(tmp_path / "ckpt.ckpt.hdf5", "a") as hdf:
+            hdf.attrs["synthesizer_version"] = "0.0.0"
+
+        # The run still picks up where it left off, with a warning
+        with pytest.warns(
+            RuntimeWarning, match="written by synthesizer 0.0.0"
+        ):
+            resumed, nredone = self._resume(run_pipeline, monkeypatch)
+        assert nredone == self.NGAL - self.NCRASH
+        self._assert_files_match(expected, resumed)
+
+    def test_resume_without_checkpoint(self, run_pipeline, tmp_path):
+        """Resuming with nothing to resume from starts from scratch.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            tmp_path (Path): The directory the runs write to.
+        """
+        expected = run_pipeline("expected.hdf5")
+        resumed = run_pipeline("ckpt.hdf5", checkpoint_interval=0, resume=True)
+        self._assert_files_match(expected, resumed)
+
+    def test_no_resume_removes_checkpoint(
+        self, run_pipeline, tmp_path, monkeypatch
+    ):
+        """Not resuming starts again, removing the old checkpoint.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            tmp_path (Path): The directory the runs write to.
+            monkeypatch (MonkeyPatch): Used to crash the first run.
+        """
+        # Crash a checkpointed run
+        expected = run_pipeline("expected.hdf5")
+        self._crash(run_pipeline, monkeypatch)
+
+        # Running again without resume warns and starts from scratch
+        with pytest.warns(RuntimeWarning, match="resume=True"):
+            fresh = run_pipeline("ckpt.hdf5", checkpoint_interval=0)
+        self._assert_files_match(expected, fresh)
+        assert self._run_files(tmp_path, "ckpt.hdf5") == []
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            "count",
+            "name",
+            "operations",
+            "flags",
+            "analysis",
+            "igm",
+            "max_npart",
+            "dtype",
+            "model",
+        ],
+    )
+    def test_resume_rejects_different_run(
+        self, run_pipeline, make_galaxies, monkeypatch, change
+    ):
+        """A checkpoint can't be resumed by a run with different inputs.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            make_galaxies (callable): Makes the galaxies to run.
+            monkeypatch (MonkeyPatch): Used to crash the first run.
+            change (str): What differs in the resumed run, the number of
+                galaxies ("count"), what is done to them ("operations"),
+                what an operation writes ("flags"), the arguments of an
+                analysis function ("analysis"), the IGM ("igm"), the
+                size galaxies are split into ("max_npart"), the name of a
+                galaxy ("name"), the precision of an output ("dtype") or a
+                parameter of an emission model ("model").
+        """
+        from synthesizer.emission_models.attenuation import Madau96
+
+        # Crash a checkpointed run
+        self._crash(run_pipeline, monkeypatch)
+
+        # Change the run we resume with
+        kwargs = {}
+        if change == "count":
+            kwargs["galaxies"] = make_galaxies()[:-1]
+        elif change == "flags":
+            kwargs["before_run"] = lambda pipeline: setattr(
+                pipeline, "_write_lnu_spectra", False
+            )
+        elif change == "name":
+            kwargs["galaxies"] = make_galaxies()
+            kwargs["galaxies"][0].name = "another galaxy"
+        elif change == "dtype":
+            kwargs["before_run"] = lambda pipeline: (
+                pipeline._out_dtypes.__setitem__("spectra", np.float32)
+            )
+        elif change == "model":
+            kwargs["before_run"] = lambda pipeline: (
+                pipeline.emission_model.fixed_parameters.__setitem__(
+                    "fesc", 0.5
+                )
+            )
+        elif change == "igm":
+            kwargs["before_run"] = lambda pipeline: setattr(
+                pipeline, "_igm", Madau96()
+            )
+        elif change == "max_npart":
+            kwargs["max_npart"] = 10
+        elif change == "analysis":
+            kwargs["before_run"] = lambda pipeline: (
+                pipeline._analysis_kwargs.__setitem__(0, {"extra": 1})
+            )
+        else:
+            kwargs["before_run"] = lambda pipeline: pipeline.add_analysis_func(
+                lambda gal: 1.0, "Extra"
+            )
+
+        # The checkpoint no longer matches the run
+        with pytest.raises(
+            exceptions.InconsistentArguments, match="Cannot resume"
+        ):
+            run_pipeline(
+                "ckpt.hdf5", checkpoint_interval=0, resume=True, **kwargs
+            )
+
+    def test_fingerprint_includes_instrument_settings(self, nircam_filters):
+        """Instruments sharing a label but not their settings differ.
+
+        Args:
+            nircam_filters (FilterCollection): The instruments' filters.
+        """
+        from synthesizer.pipeline import checkpoint
+
+        coarse = Instrument("JWST", filters=nircam_filters, resolution=2 * Mpc)
+        fine = Instrument("JWST", filters=nircam_filters, resolution=1 * Mpc)
+        same = Instrument("JWST", filters=nircam_filters, resolution=1 * Mpc)
+        assert checkpoint.fingerprint(fine) == checkpoint.fingerprint(same)
+        assert checkpoint.fingerprint(fine) != checkpoint.fingerprint(coarse)
+
+    def test_checkpointing_without_galaxy_outputs(
+        self, make_galaxies, nebular_emission_model, tmp_path
+    ):
+        """A run writing nothing per galaxy can still be checkpointed.
+
+        Args:
+            make_galaxies (callable): Makes the galaxies to run.
+            nebular_emission_model (EmissionModel): The model to run.
+            tmp_path (Path): The directory the runs write to.
+        """
+
+        def _run(name, **kwargs):
+            """Run a pipeline which only writes a cosmic SED.
+
+            Args:
+                name (str): The name of the output file.
+                **kwargs: Any extra arguments for the Pipeline.
+
+            Returns:
+                Path: The path of the output file.
+            """
+            pipeline = Pipeline(
+                emission_model=copy.deepcopy(nebular_emission_model),
+                nthreads=1,
+                verbose=0,
+                outpath=tmp_path / name,
+                **kwargs,
+            )
+            pipeline.add_galaxies(make_galaxies())
+            pipeline.get_spectra(write=False)
+            pipeline.get_cosmic_sed(label="avg", average=True)
+            pipeline.run()
+            pipeline.write()
+            return tmp_path / name
+
+        # The segments hold no datasets, but the files should still match
+        expected = _run("expected.hdf5")
+        checkpointed = _run("ckpt.hdf5", checkpoint_interval=0)
+        self._assert_files_match(expected, checkpointed)
+        assert self._run_files(tmp_path, "ckpt.hdf5") == []
+
+    def test_resume_with_no_galaxies_left(self, run_pipeline, tmp_path):
+        """A run killed while writing is finished off by resuming it.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            tmp_path (Path): The directory the runs write to.
+        """
+
+        def _crash(pipeline):
+            """Fail before anything is written to the output file.
+
+            Args:
+                pipeline (Pipeline): The pipeline about to write.
+
+            Raises:
+                RuntimeError: Always.
+            """
+            raise RuntimeError("Simulated crash")
+
+        # Get the reference file, then crash a run once every galaxy is done
+        expected = run_pipeline("expected.hdf5")
+        with pytest.raises(RuntimeError, match="Simulated crash"):
+            run_pipeline(
+                "ckpt.hdf5", checkpoint_interval=3600, before_write=_crash
+            )
+
+        # Resuming has no galaxies to do, but still writes everything
+        # (including the line wavelengths the galaxies set)
+        resumed = run_pipeline(
+            "ckpt.hdf5", checkpoint_interval=3600, resume=True
+        )
+        self._assert_files_match(expected, resumed)
+        assert self._run_files(tmp_path, "ckpt.hdf5") == []
+
+    def test_resume_shares_seed_between_ranks(
+        self, nebular_emission_model, tmp_path
+    ):
+        """A rank without a checkpoint takes the seed another restored.
+
+        Args:
+            nebular_emission_model (EmissionModel): The model to run.
+            tmp_path (Path): The directory the run writes to.
+        """
+        pipeline = Pipeline(
+            emission_model=nebular_emission_model,
+            verbose=0,
+            outpath=tmp_path / "out.hdf5",
+            checkpoint_interval=0,
+            resume=True,
+            rng_seed=1,
+        )
+
+        # Pretend another rank restored a checkpoint with a different seed
+        # (the allgathers share the galaxy counts, the errors and the seeds)
+        pipeline.using_mpi = True
+        pipeline.comm = MagicMock()
+        pipeline.comm.allgather.side_effect = [
+            [0, 0],
+            [False, False],
+            [None, 42],
+        ]
+
+        # We have no checkpoint, but must carry on with their seed
+        assert pipeline._load_checkpoint() == 0
+        assert pipeline.rng_seed == 42
+
+    def test_signal_requests_checkpoint(self, run_pipeline, tmp_path):
+        """The checkpoint signal checkpoints after the current galaxy.
+
+        Args:
+            run_pipeline (callable): Runs the pipeline, returning its file.
+            tmp_path (Path): The directory the run writes to.
+        """
+        calls = []
+
+        def _signal(gal):
+            """Send the checkpoint signal while on the second galaxy.
+
+            Args:
+                gal (Galaxy): The galaxy being analysed.
+
+            Returns:
+                float: A dummy analysis result.
+            """
+            calls.append(gal)
+            if len(calls) == 2:
+                os.kill(os.getpid(), signal.SIGUSR1)
+            return 1.0
+
+        def check(pipeline):
+            """Check the checkpoint the signal asked for.
+
+            Args:
+                pipeline (Pipeline): The pipeline that has just run.
+            """
+            # The signalled checkpoint is the one before the final one
+            with h5py.File(tmp_path / "ckpt.ckpt.hdf5.prev") as hdf:
+                assert hdf.attrs["n_done"] == 2
+                assert hdf.attrs["status"] == "running"
+
+        # Run with an interval too long to checkpoint without the signal
+        previous = signal.getsignal(signal.SIGUSR1)
+        run_pipeline(
+            "ckpt.hdf5",
+            checkpoint_interval=3600,
+            before_run=lambda p: p.add_analysis_func(_signal, "Signal"),
+            before_write=check,
+        )
+
+        # The handler we found is back in place
+        assert signal.getsignal(signal.SIGUSR1) is previous
+
+
+def test_empty_placeholder_replaced_by_nonempty_batch(tmp_path):
+    """An empty dataset with unknown trailing shape can be replaced."""
+    from synthesizer.pipeline.pipeline_io import PipelineIO
+
+    # Set up a writer as the Pipeline would have it
+    io = PipelineIO.__new__(PipelineIO)
+    io.filepath = str(tmp_path / "placeholder.hdf5")
+    io.segment_filepath = None
+    io.rows_written = 0
+
+    # An earlier empty batch left a placeholder without the trailing shape
+    with h5py.File(io.filepath, "w") as hdf:
+        hdf.create_dataset("Galaxies/Product", shape=(0,))
+
+    # Writing real rows should replace it rather than fail on the shape
+    io.write_dataset(np.ones((2, 3)), "Galaxies/Product")
+    with h5py.File(io.filepath) as hdf:
+        assert hdf["Galaxies/Product"].shape == (2, 3)
+
+
+def test_sparse_product_rows_follow_galaxy_order():
+    """A product first seen on a later galaxy keeps its original row."""
+    from synthesizer.pipeline.pipeline_io import PipelineIOBuffers
+
+    buffers = PipelineIOBuffers()
+
+    # Hold three galaxies where only the second produces the spectra
+    for lnu in (None, np.array([2.0]), None):
+        if lnu is not None:
+            buffers.append_output(lnu, "lnu_spectra", "Galaxy", "nebular")
+        buffers.end_galaxy()
+
+    # The spectra should sit in the second row, with the others zero padded
+    np.testing.assert_array_equal(
+        buffers.lnu_spectra["Galaxy"]["nebular"], [[0.0], [2.0], [0.0]]
+    )
+    assert buffers.ngalaxies == 3
+
+    # After a flush empties the buffers, a galaxy without the spectra still
+    # gets a padded row since we now know the product exists
+    buffers.clear()
+    buffers.end_galaxy()
+    np.testing.assert_array_equal(
+        buffers.lnu_spectra["Galaxy"]["nebular"], [[0.0]]
+    )
+
+
+def test_black_hole_fnu_spectra_written_beneath_spectra():
+    """Black hole flux densities are written with the other spectra."""
+    from synthesizer.pipeline.pipeline_io import PipelineIO, PipelineIOBuffers
+
+    # Hold a galaxy with black hole flux densities
+    buffers = PipelineIOBuffers()
+    buffers.append_output(np.ones(2), "fnu_spectra", "BlackHole", "agn")
+    buffers.end_galaxy()
+
+    # Set up a serial writer which records where each output is written
+    # rather than writing a file
+    paths = []
+    io = PipelineIO(buffers)
+    io.write_data = lambda data, path: paths.append(path)
+    io.write_galaxy_outputs({"fnu_spectra"})
+
+    assert "Galaxies/BlackHoles/Spectra/SpectralFluxDensities" in paths
+    assert not any("Photometry" in path for path in paths)
+
+
+def test_spectroscopy_unpacked_from_matching_frame():
+    """Each spectroscopy output is taken from its own frame's store."""
+    from types import SimpleNamespace
+
+    from synthesizer.pipeline.pipeline_io import PipelineIOBuffers
+
+    # A galaxy holding different spectroscopy in each frame
+    galaxy = SimpleNamespace(
+        stars=None,
+        black_holes=None,
+        spectroscopy_lnu={
+            "spec": {"total": SimpleNamespace(lnu=np.array([1.0]))}
+        },
+        spectroscopy_fnu={
+            "spec": {"total": SimpleNamespace(fnu=np.array([2.0]))}
+        },
+    )
+
+    # Unpack both outputs
+    buffers = PipelineIOBuffers()
+    buffers.unpack(galaxy, {"spectroscopy_lnu", "spectroscopy_fnu"})
+
+    # Each output holds its own frame's spectrum
+    np.testing.assert_array_equal(
+        buffers.spectroscopy_lnu["Galaxy"]["spec"]["total"], [[1.0]]
+    )
+    np.testing.assert_array_equal(
+        buffers.spectroscopy_fnu["Galaxy"]["spec"]["total"], [[2.0]]
+    )
+
+
+def test_late_product_backfills_flushed_rows(tmp_path):
+    """A product first written after a flush includes earlier galaxy rows."""
+    from synthesizer.pipeline.pipeline_io import PipelineIO
+
+    # Set up a serial writer which has already flushed two galaxies
+    io = PipelineIO.__new__(PipelineIO)
+    io.filepath = str(tmp_path / "late.hdf5")
+    io.segment_filepath = None
+    io.is_parallel = io.is_collective = False
+    io.verbose, io._start_time = 0, time.perf_counter()
+    io.rows_written = 2
+
+    # Write a product for the third galaxy only, which should be preceded
+    # by empty rows for the flushed galaxies
+    io.write_data(np.array([[3.0]]), "Galaxies/Product")
+    with h5py.File(io.filepath) as hdf:
+        np.testing.assert_array_equal(hdf["Galaxies/Product"], [[0], [0], [3]])
+
+
+def test_retried_batch_overwrites_appended_rows(tmp_path):
+    """Retrying a batch that failed partway doesn't duplicate its rows."""
+    from synthesizer.pipeline.pipeline_io import PipelineIO
+
+    # Set up a serial writer which has already flushed two galaxies
+    io = PipelineIO.__new__(PipelineIO)
+    io.filepath = str(tmp_path / "retried.hdf5")
+    io.segment_filepath = None
+    io.is_parallel = io.is_collective = False
+    io.verbose, io._start_time = 0, time.perf_counter()
+    io.rows_written = 0
+    io.write_data(np.array([[1.0], [2.0]]), "Galaxies/Product")
+    io.rows_written = 2
+
+    # Write the next batch twice, as if the batch failed on a later dataset
+    # (so the rows written were never counted) and was then retried
+    for _ in range(2):
+        io.write_data(np.array([[3.0]]), "Galaxies/Product")
+    with h5py.File(io.filepath) as hdf:
+        np.testing.assert_array_equal(hdf["Galaxies/Product"], [[1], [2], [3]])
+
+
+def test_sfh_with_units_is_converted_in_place(nebular_emission_model):
+    """An SFH carrying other units is converted in place, not relabelled."""
+    from unyt import Msun, kg
+
+    from synthesizer.units import Units
+
+    # A stand-in parametric galaxy whose stars hold an SFH in kg
+    log10ages = np.linspace(6.0, 10.0, 3)
+    stars = SimpleNamespace(
+        log10ages=log10ages, sfh=(np.ones(3) * Msun).to(kg)
+    )
+    galaxy = SimpleNamespace(stars=stars)
+
+    # Get the SFH on the ages the stars already hold it on
+    pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
+    pipeline.get_sfh(log10ages)
+    sfh = pipeline._get_sfh(galaxy)
+
+    # It should be in the internal mass units, as should the stars' own SFH
+    # since the conversion is done in place rather than on a copy
+    assert sfh.units == stars.sfh.units == Units().mass
+    np.testing.assert_allclose(sfh.to_value(Msun), 1.0)
+    np.testing.assert_allclose(stars.sfh.to_value(Msun), 1.0)
+
+
+def test_flushed_strings_can_grow(tmp_path):
+    """Later flushes may hold longer strings than earlier ones."""
+    from synthesizer.pipeline.pipeline_io import PipelineIO
+
+    # Set up a serial writer as the Pipeline would have it
+    io = PipelineIO.__new__(PipelineIO)
+    io.filepath = str(tmp_path / "strings.hdf5")
+    io.segment_filepath = None
+    io.is_parallel = io.is_collective = False
+    io.verbose, io._start_time = 0, time.perf_counter()
+    io.rows_written = 0
+
+    # Write a first batch, then a second with a longer string
+    io.write_data(np.array(["ab", "cd"]), "Galaxies/Name")
+    io.rows_written = 2
+    io.write_data(np.array(["abcde"]), "Galaxies/Name")
+
+    # Every string should be stored in full
+    with h5py.File(io.filepath) as hdf:
+        assert list(hdf["Galaxies/Name"].asstr()) == ["ab", "cd", "abcde"]
+
+
+def test_buffer_outputs_cover_every_container():
+    """Every output container is counted towards the results memory."""
+    import dataclasses
+
+    from synthesizer.pipeline.pipeline_io import PipelineIOBuffers
+
+    # Everything held on the buffers other than the flushing state and
+    # the cosmic SED counts should be an output
+    bookkeeping = {
+        "flush_ngalaxies",
+        "flush_memory",
+        "checkpointing",
+        "ngalaxies",
+        "nbytes",
+        "cosmic_lnu_counts",
+        "cosmic_fnu_counts",
+    }
+    containers = {
+        f.name
+        for f in dataclasses.fields(PipelineIOBuffers)
+        if not f.name.startswith("_") and f.name not in bookkeeping
+    }
+    assert set(PipelineIOBuffers.OUTPUT_NAMES) == containers
+
+    # Every per-galaxy output should say where it's unpacked from (other
+    # than the observed line wavelengths, which unpack handles itself)
+    assert set(PipelineIOBuffers.GALAXY_SOURCES) == (
+        set(PipelineIOBuffers.GALAXY_OUTPUTS) - {"line_obs_lams"}
+    )
+
+    # The property should return the current containers, even once
+    # they've been replaced
+    buffers = PipelineIOBuffers()
+    buffers.line_ids = ["H 1 4861.32A"]
+    assert buffers.line_ids in buffers.outputs
+
+
+class TestPipelineSeededNoise:
+    """The Pipeline's noise is reproducible from its rng_seed."""
+
+    @pytest.fixture
+    def run_noisy_pipeline(
+        self,
+        random_particle_galaxy,
+        nebular_emission_model,
+        nircam_filters,
+        kernel,
+        tmp_path,
+    ):
+        """Return a function running a pipeline with noisy images.
+
+        Args:
+            random_particle_galaxy (Galaxy): The galaxy to run (copied).
+            nebular_emission_model (EmissionModel): The model to run with.
+            nircam_filters (FilterCollection): The filters to image in.
+            kernel (np.ndarray): The smoothing kernel for the images.
+            tmp_path (Path): The directory to write the outputs to.
+
+        Returns:
+            callable: The function running the pipeline.
+        """
+        # An imaging instrument with noise defined by a depth and SNR
+        instrument = Instrument(
+            "NoisyJWST",
+            filters=nircam_filters,
+            resolution=1 * Mpc,
+            depth={
+                f: 1e27 * erg / s / Hz for f in nircam_filters.filter_codes
+            },
+            snrs={f: 5.0 for f in nircam_filters.filter_codes},
+        )
+
+        def _run(name, **kwargs):
+            """Run a pipeline making noisy images of two galaxies.
+
+            Args:
+                name (str): The name of the output file.
+                **kwargs: Any extra arguments for the Pipeline.
+
+            Returns:
+                tuple: The noise image datasets keyed by their path in the
+                    output file, and the base seed the Pipeline used.
+            """
+            # Set up the pipeline with a per particle model for the images
+            model = copy.deepcopy(nebular_emission_model)
+            model.set_per_particle(True)
+            pipeline = Pipeline(
+                emission_model=model,
+                nthreads=1,
+                verbose=0,
+                outpath=tmp_path / name,
+                **kwargs,
+            )
+
+            # Two copies of the same galaxy, so only the seed sets their
+            # noise apart
+            pipeline.add_galaxies(
+                [copy.deepcopy(random_particle_galaxy) for _ in range(2)]
+            )
+
+            # Ask for noisy images, then run and write them out
+            pipeline.get_spectra()
+            pipeline.get_photometry_luminosities(instrument)
+            pipeline.get_images_luminosity(
+                instrument, fov=100 * Mpc, kernel=kernel
+            )
+            pipeline.run()
+            pipeline.write()
+
+            # Read back only the noise images
+            return {
+                key: data
+                for key, (data, _) in _read_hdf5_datasets(
+                    tmp_path / name
+                ).items()
+                if "NoiseImages" in key
+            }, pipeline.rng_seed
+
+        return _run
+
+    def test_same_seed_same_noise(self, run_noisy_pipeline):
+        """Two runs with the same seed give identical noisy images.
+
+        Args:
+            run_noisy_pipeline (callable): Runs a pipeline with noise.
+        """
+        # Run twice with the same seed
+        first, seed = run_noisy_pipeline("first.hdf5", rng_seed=42)
+        second, _ = run_noisy_pipeline("second.hdf5", rng_seed=42)
+
+        # The seed we gave is the one used and the noise is identical
+        assert seed == 42
+        assert len(first) > 0
+        for key, data in first.items():
+            np.testing.assert_array_equal(second[key], data, err_msg=key)
+
+        # Each galaxy (row) gets its own realisation
+        data = next(iter(first.values()))
+        assert not np.array_equal(data[0], data[1])
+
+    def test_different_seed_different_noise(self, run_noisy_pipeline):
+        """A different seed gives different noise.
+
+        Args:
+            run_noisy_pipeline (callable): Runs a pipeline with noise.
+        """
+        # Run twice with different seeds
+        first, _ = run_noisy_pipeline("first.hdf5", rng_seed=42)
+        second, _ = run_noisy_pipeline("second.hdf5", rng_seed=43)
+
+        # Every noise image should differ
+        for key, data in first.items():
+            assert not np.array_equal(second[key], data), key
+
+    def test_drawn_seed_is_written(self, run_noisy_pipeline, tmp_path):
+        """Without a seed one is drawn and written to the output file.
+
+        Args:
+            run_noisy_pipeline (callable): Runs a pipeline with noise.
+            tmp_path (Path): The directory the outputs were written to.
+        """
+        # Run without a seed, the one drawn should be in the file
+        _, seed = run_noisy_pipeline("out.hdf5")
+        with h5py.File(tmp_path / "out.hdf5") as hdf:
+            assert int(hdf.attrs["rng_seed"]) == seed
+
+    def test_owners_and_labels_get_their_own_seeds(self, nircam_instrument):
+        """Galaxy and component noise, and each label, are independent.
+
+        Args:
+            nircam_instrument (Instrument): The instrument to seed for.
+        """
+        from synthesizer.imaging.postprocess import _derive_noise_seed
+
+        # Derive a seed for each pairing of two owners and two labels
+        stars = SimpleNamespace(component_type="Stars")
+        galaxy = SimpleNamespace()
+        seeds = {
+            _derive_noise_seed(42, owner, nircam_instrument, label)
+            for owner in (stars, galaxy)
+            for label in ("nebular", "transmitted")
+        }
+
+        # Each pairing gets its own seed, and no base seed means no seed
+        assert len(seeds) == 4
+        assert _derive_noise_seed(None, stars, nircam_instrument, "a") is None

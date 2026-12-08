@@ -276,7 +276,7 @@ static void population_spectra_loop(GridProps *grid_props,
   const int nlam = grid_props->nlam;
   const int grid_size = grid_props->size;
 
-  /* Collect the non-zero weights of each grid point (as compressed rows
+  /* Collect the positive weights of each grid point (as compressed rows
    * of population indices and weights) so the loops only visit the grid
    * points and populations that contribute. */
   std::vector<int> row_start(grid_size + 1, 0);
@@ -562,7 +562,10 @@ static void integrated_spectra_loop(GridProps *grid_props,
  *                     grid axis.
  * @param np_masses: The masses with shape (npop, nbins_0, ..., nbins_N).
  * @param log_flags: One boolean per grid axis flagging log10 grid axes.
- * @param bin_axes: The input (masses/mask) axis matching each grid axis.
+ * @param bin_axes: The input (masses/mask) axis matching each grid axis,
+ *                  then any input axes the grid doesn't have (their edges
+ *                  follow the grid axes' and the masses are summed over
+ *                  them).
  * @param unit_scales: The factor converting each grid axis' edges into the
  *                     grid axis' units.
  * @param nthreads: The number of threads to use.
@@ -713,7 +716,10 @@ PyObject *compute_integrated_parametric_sed(PyObject *self, PyObject *args) {
  *                     grid axis.
  * @param np_masses: The masses with shape (npop, nbins_0, ..., nbins_N).
  * @param log_flags: One boolean per grid axis flagging log10 grid axes.
- * @param bin_axes: The input (masses/mask) axis matching each grid axis.
+ * @param bin_axes: The input (masses/mask) axis matching each grid axis,
+ *                  then any input axes the grid doesn't have (their edges
+ *                  follow the grid axes' and the masses are summed over
+ *                  them).
  * @param unit_scales: The factor converting each grid axis' edges into the
  *                     grid axis' units.
  * @param nthreads: The number of threads to use.
@@ -817,12 +823,13 @@ PyObject *compute_population_seds(PyObject *self, PyObject *args) {
     if (PyArray_TYPE(np_pop_weights) != grid_typenum ||
         PyArray_NDIM(np_pop_weights) != grid_props->ndim + 1 ||
         !PyArray_IS_C_CONTIGUOUS(np_pop_weights) ||
-        PyArray_SIZE(np_pop_weights) !=
-            static_cast<npy_intp>(pops->npop) * grid_props->size) {
+        !PyArray_ISBEHAVED_RO(np_pop_weights) ||
+        !PyArray_CompareLists(PyArray_DIMS(np_pop_weights), np_weight_dims,
+                              grid_props->ndim + 1)) {
       Py_DECREF(np_pop_spectra);
       PyErr_SetString(PyExc_ValueError,
-                      "pop_weights must be a contiguous (npop, *grid_shape) "
-                      "array with the grid's dtype.");
+                      "pop_weights must be a contiguous, aligned (npop, "
+                      "*grid_shape) array with the grid's (native) dtype.");
       return NULL;
     }
     Py_INCREF(np_pop_weights);
@@ -882,7 +889,10 @@ PyObject *compute_population_seds(PyObject *self, PyObject *args) {
  *                     grid axis.
  * @param np_masses: The masses with shape (npop, nbins_0, ..., nbins_N).
  * @param log_flags: One boolean per grid axis flagging log10 grid axes.
- * @param bin_axes: The input (masses/mask) axis matching each grid axis.
+ * @param bin_axes: The input (masses/mask) axis matching each grid axis,
+ *                  then any input axes the grid doesn't have (their edges
+ *                  follow the grid axes' and the masses are summed over
+ *                  them).
  * @param unit_scales: The factor converting each grid axis' edges into the
  *                     grid axis' units.
  * @param nthreads: The number of threads to use.

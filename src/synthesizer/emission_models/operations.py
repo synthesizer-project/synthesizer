@@ -34,6 +34,52 @@ from synthesizer.utils.precision import resolve_out_dtype
 from synthesizer.utils.util_funcs import as_contiguous
 
 
+def check_population_params(this_model, emitter, operator):
+    """Check an integrated model isn't given per population parameters.
+
+    An integrated model can't apply a different value to each of a
+    parametric emitter's populations, since their emission is summed when
+    it is extracted.
+
+    NOTE: A parameter with as many values as there are populations is taken
+    to hold one value per population (as it is everywhere else), so a single
+    property made of that many values must be split into individual
+    parameters.
+
+    Args:
+        this_model (EmissionModel):
+            The model applying the operator.
+        emitter (Stars/BlackHoles):
+            The emitter the model is acting on.
+        operator (Generator/Transformer):
+            The generator or transformer, whose required parameters are
+            checked.
+
+    Raises:
+        InconsistentArguments:
+            If an integrated model would apply a parameter with one value
+            per population.
+    """
+    # Only an integrated model on several populations can go wrong
+    if this_model.per_population or getattr(emitter, "npop", 1) <= 1:
+        return
+
+    # Check every parameter the operator needs (templates have none)
+    for name in getattr(operator, "_required_params", ()):
+        try:
+            value = get_param(name, this_model, None, emitter, obj=operator)
+        except exceptions.MissingAttribute:
+            continue  # the operator will report this itself
+        if np.size(value) == emitter.npop:
+            raise exceptions.InconsistentArguments(
+                f"{name} has one value per population on this "
+                f"parametric {emitter.__class__.__name__}, which an "
+                f"integrated model ({this_model.label}) can't apply. "
+                "Use a model with per_population=True to get the "
+                f"emission of each population with its own {name}."
+            )
+
+
 class Extraction:
     """A class to define the extraction of spectra from a grid.
 
@@ -465,6 +511,11 @@ class Generation:
         Returns:
             dict:
                 The dictionary of spectra.
+
+        Raises:
+            InconsistentArguments:
+                If an integrated model is given a parameter with one value
+                per population.
         """
         # Unpack what we need for dust emission
         generator = this_model.generator
@@ -497,6 +548,10 @@ class Generation:
                 out_dtype=out_dtype,
             )
         else:
+            # An integrated model can't apply a different value to each of
+            # a parametric emitter's populations
+            check_population_params(this_model, emitter, generator)
+
             # Generate the spectra
             sed = generator._generate_spectra(
                 lam,
@@ -568,6 +623,11 @@ class Generation:
         Returns:
             dict:
                 The dictionary of lines.
+
+        Raises:
+            InconsistentArguments:
+                If an integrated model is given a parameter with one value
+                per population.
         """
         generator = this_model.generator
         per_particle = this_model.per_particle
@@ -614,6 +674,10 @@ class Generation:
                 cont=spectra.get_lnu_at_lam(lams),
             )
         else:
+            # An integrated model can't apply a different value to each of
+            # a parametric emitter's populations
+            check_population_params(this_model, emitter, generator)
+
             # Generate the spectra
             out_lines = generator._generate_lines(
                 line_ids,
@@ -778,6 +842,11 @@ class Transformation:
         Returns:
             dict:
                 The dictionary of spectra.
+
+        Raises:
+            InconsistentArguments:
+                If an integrated model is given a parameter with one value
+                per population.
         """
         # Get the spectra to apply dust to
         if this_model.per_particle:
@@ -818,28 +887,16 @@ class Transformation:
             lam_mask = this_model.lam_mask
 
         # An integrated model can't apply a different value to each of a
-        # parametric emitter's populations, since their emission was summed
-        # when it was extracted
-        if not this_model.per_population and getattr(emitter, "npop", 1) > 1:
-            for name in self.transformer._required_params:
-                try:
-                    value = get_param(
-                        name, this_model, None, emitter, obj=self.transformer
-                    )
-                except exceptions.MissingAttribute:
-                    continue  # the transformer will report this itself
-                if np.size(value) == emitter.npop:
-                    raise exceptions.InconsistentArguments(
-                        f"{name} has one value per population on this "
-                        f"parametric {emitter.__class__.__name__}, which an "
-                        f"integrated model ({this_model.label}) can't apply. "
-                        "Use a model with per_population=True to get the "
-                        f"emission of each population with its own {name}."
-                    )
+        # parametric emitter's populations
+        check_population_params(this_model, emitter, self.transformer)
 
         # A parametric mask acts on the bins when the emission is extracted,
         # so a transformer only needs to know which populations it applies
-        # to (one row of the emission per population)
+        # to (one row of the emission per population).
+        # NOTE: A transformer can't narrow the bins of emission that has
+        # already been extracted, so any condition on the bin axes (e.g.
+        # ages) is taken to already hold for the emission it is applied to,
+        # as in the premade models where it matches the extraction's mask.
         if this_model.per_population and hasattr(
             emitter, "get_population_mask"
         ):

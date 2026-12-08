@@ -146,11 +146,11 @@ def load_SCSAM(fname, method, grid, verbose=False, dtype=np.float64):
                 masses = np.zeros((nage, 2 * nz - 1))
                 masses[:, ::2] = sfh[:, zorder]
                 stars = ParametricStars.from_binned(
-                    grid.log10ages,
-                    grid.metallicities,
                     age_edges,
                     metal_edges,
                     masses,
+                    log10ages=grid.log10ages,
+                    metallicities=grid.metallicities,
                 )
             galaxy = ParametricGalaxy(stars=stars, redshift=redshift)
 

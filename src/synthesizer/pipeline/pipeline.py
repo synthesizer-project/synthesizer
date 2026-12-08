@@ -28,6 +28,11 @@ Example usage:
 ```
 """
 
+import glob
+import os
+import re
+import signal
+import threading
 import time
 from pathlib import Path
 
@@ -35,10 +40,12 @@ import numpy as np
 from unyt import unyt_array, unyt_quantity
 
 from synthesizer import check_atomic_timing, check_openmp, exceptions
+from synthesizer._version import __version__
 from synthesizer.emissions.utils import alias_to_line_id
 from synthesizer.instruments import InstrumentCollection
 from synthesizer.particle import Galaxy as ParticleGalaxy
-from synthesizer.pipeline.pipeline_io import PipelineIO
+from synthesizer.pipeline import checkpoint
+from synthesizer.pipeline.pipeline_io import PipelineIO, PipelineIOBuffers
 from synthesizer.pipeline.pipeline_utils import (
     NO_MODEL_LABEL,
     OperationKwargsHandler,
@@ -46,7 +53,6 @@ from synthesizer.pipeline.pipeline_utils import (
     cast_products_recursive,
     clear_pipeline_outputs,
     combine_atomic_timing_snapshots,
-    combine_list_of_dicts,
     count_and_check_dict_recursive,
     divide_dicts_recursive,
     get_atomic_timing_snapshot,
@@ -58,7 +64,9 @@ from synthesizer.pipeline.pipeline_utils import (
     write_timing_analysis_summary,
 )
 from synthesizer.synth_warnings import warn
+from synthesizer.units import Units, has_units, unyt_to_ndview
 from synthesizer.utils.art import Art
+from synthesizer.utils.free_threading import resolve_threads
 from synthesizer.utils.operation_timers import (
     build_timing_analysis_rows,
     print_timing_analysis_table,
@@ -142,6 +150,8 @@ class Pipeline:
             2: Outputs with timings on all ranks (when using MPI).
         galaxies (list):
             A list of Galaxy objects that have been loaded.
+        io_buffers (PipelineIOBuffers):
+            The per-galaxy outputs held in memory until they are written.
     """
 
     @timed("Pipeline.__init__")
@@ -153,6 +163,14 @@ class Pipeline:
         verbose=1,
         report_memory=False,
         max_npart=None,
+        outpath=None,
+        flush_ngalaxies=None,
+        flush_memory=None,
+        nr_model_threads=1,
+        rng_seed=None,
+        checkpoint_interval=None,
+        resume=False,
+        checkpoint_signal=getattr(signal, "SIGUSR1", None),
     ):
         """Initialise the Pipeline object.
 
@@ -197,6 +215,70 @@ class Pipeline:
                 TODO: while gas particles don't carry spectra we only need to
                 consider stars and black holes in this threshold. If we have
                 gas spectra in the future we will need to amend this.
+            outpath (str): The path to the HDF5 file to write. This is
+                required if outputs are to be flushed to file while running
+                (see flush_ngalaxies and flush_memory). Otherwise the path
+                can be passed to write instead. Default is None.
+            flush_ngalaxies (int): Flush the outputs held in memory to file
+                after this many galaxies have been processed. Default is None
+                (no flushing based on the number of galaxies).
+            flush_memory (float): Flush the outputs held in memory to file
+                once they exceed this many GB (1024**3 bytes). Note that this
+                only counts the outputs held on the Pipeline, not the
+                galaxies themselves or any other memory in use. Default is
+                None (no flushing based on memory). If both flush_ngalaxies
+                and flush_memory are set, whichever is reached first
+                triggers a flush. Once outputs have been flushed they are
+                only available in the output file, not on the Pipeline.
+            nr_model_threads (int): The number of threads to execute
+                independent emission models with concurrently when generating
+                spectra and lines. Each model still uses nthreads threads.
+                This requires a free-threaded (no-GIL) build of Python; with
+                the GIL enabled a warning is issued and the models are
+                executed serially. Default is 1.
+            rng_seed (int): The base seed for all the noise the
+                Pipeline applies (e.g. to images and line maps).
+                Each galaxy's noise is seeded from this and the
+                galaxy's position in the full set of galaxies, so
+                a run is reproducible regardless of how the
+                galaxies are split across ranks. Default is None,
+                in which case a seed is drawn at random. Either
+                way it is stored as the rng_seed attribute and
+                written to the output file.
+            checkpoint_interval (float): Checkpoint the run every
+                this many seconds of wall time, so it can be
+                resumed if killed. Checkpoints happen between
+                galaxies, so a galaxy taking longer than the
+                interval checkpoints as soon as it finishes. This
+                flushes the outputs at every checkpoint, so an
+                outpath is required. Until write is called the
+                outputs live in segment files next to the output
+                file (e.g. out.seg0.hdf5) and the checkpoint in
+                out.ckpt.hdf5 (with the previous one in
+                out.ckpt.hdf5.prev); write merges the segments
+                into the output file and removes them all.
+                Default is None (no checkpointing).
+            resume (bool): Pick up from the checkpoint left by a
+                previous run with the same outpath, if there is
+                one. The run must have the same number of ranks,
+                galaxies and signalled operations, and reuses the
+                previous run's rng_seed. With no checkpoint the run
+                starts from scratch, so the same script works for
+                the first launch and every restart. If False, any
+                checkpoint left behind is removed (with a warning).
+                Requires checkpoint_interval. Default is False.
+            checkpoint_signal (int): A signal that triggers a
+                checkpoint once the galaxy being processed is done
+                (e.g. sent by Slurm shortly before the walltime with
+                --signal=USR1@300). The run carries on afterwards.
+                Only used when checkpointing, and only installed
+                when run is called from the main thread. Default is
+                SIGUSR1, None disables it.
+
+        Raises:
+            InconsistentArguments:
+                If checkpoint_interval is negative, or resume is set
+                without it.
         """
         # Attributes to track timing
         self._start_time = time.perf_counter()
@@ -241,6 +323,15 @@ class Pipeline:
                 "Can't use multiple threads without OpenMP support. "
                 " Install with: `WITH_OPENMP=1 pip install .`"
             )
+
+        # How many threads are we using to execute emission models
+        # concurrently? This is resolved once here so any warning about the
+        # GIL or oversubscription is only issued once.
+        self.nr_model_threads = resolve_threads(
+            nr_model_threads,
+            "nr_model_threads",
+            nthreads,
+        )
 
         # Define flags for what we will do
         self._do_los_optical_depths = False
@@ -318,62 +409,18 @@ class Pipeline:
         self._analysis_args = []
         self._analysis_kwargs = []
         self._analysis_results_keys = []
-        self._analysis_results = {}
 
-        # Initialise containers for all the data we can generate
-        self.sfzhs = []
-        self.sfhs = []
-        self.lnu_spectra = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.fnu_spectra = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.cosmic_lnus = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.cosmic_fnus = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self._cosmic_lnu_counts = {
-            "Galaxy": {},
-            "Stars": {},
-            "BlackHole": {},
-        }
-        self._cosmic_fnu_counts = {
-            "Galaxy": {},
-            "Stars": {},
-            "BlackHole": {},
-        }
-        self.luminosities = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.fluxes = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.line_lums = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.line_cont_lums = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.line_lams = None
-        self.line_ids = None
-        self.line_fluxes = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.line_cont_fluxes = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.line_obs_lams = []
-        self.images_lum = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.images_lum_psf = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.images_lum_noise = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.images_flux = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.images_flux_psf = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.images_flux_noise = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.line_maps_lum = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.line_maps_lum_psf = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.line_maps_lum_noise = {
-            "Galaxy": {},
-            "Stars": {},
-            "BlackHole": {},
-        }
-        self.line_maps_flux = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.line_maps_flux_psf = {
-            "Galaxy": {},
-            "Stars": {},
-            "BlackHole": {},
-        }
-        self.line_maps_flux_noise = {
-            "Galaxy": {},
-            "Stars": {},
-            "BlackHole": {},
-        }
-        self.lnu_data_cubes = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.fnu_data_cubes = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.spectroscopy_lnu = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
-        self.spectroscopy_fnu = {"Galaxy": {}, "Stars": {}, "BlackHole": {}}
+        # Attach the checkpointing settings and state
+        self._setup_checkpointing(
+            checkpoint_interval, resume, checkpoint_signal
+        )
+
+        # The per-galaxy outputs are held in buffers until they're written
+        # (and flushed to file while running if a threshold is given or
+        # we're checkpointing)
+        self.io_buffers = PipelineIOBuffers(
+            flush_ngalaxies, flush_memory, self._checkpointing
+        )
 
         # We'll need to store the timing information to be reported at the
         # end of the pipeline (this will be stored with the operation
@@ -465,17 +512,120 @@ class Pipeline:
             self._say_hello()
             self._report()
 
-        # Attach the writer, we'll assign this later in the write method
-        self.io_helper = None
+        # Attach the base seed for any noise
+        self._setup_rng(rng_seed)
 
         # If we are using MPI we need to make sure everyone agrees on the
         # start time, take the minimum
         if self.using_mpi:
             self._start_time = min(self.comm.allgather(self._start_time))
 
+        # Attach the writer for the outputs held in the buffers. The file
+        # itself is only created once we know how many galaxies we have (in
+        # run if flushing, otherwise in write)
+        self.io_helper = PipelineIO(
+            self.io_buffers,
+            outpath,
+            self.comm,
+            self._start_time,
+            self.verbose,
+        )
+
         # Hold back everyone in MPI land until we're all ready to go
         if self.using_mpi:
             comm.Barrier()
+
+    def _setup_checkpointing(
+        self, checkpoint_interval, resume, checkpoint_signal
+    ):
+        """Validate and attach the checkpointing settings and state.
+
+        Args:
+            checkpoint_interval (float):
+                The wall time (in seconds) between checkpoints, or None
+                for no checkpointing.
+            resume (bool):
+                Whether to pick up from a previous run's checkpoint.
+            checkpoint_signal (int):
+                The signal that requests a checkpoint, or None.
+
+        Raises:
+            InconsistentArguments:
+                If the interval is negative (or not finite), or resume is
+                set without an interval.
+        """
+        # An interval of zero is fine, it checkpoints after every galaxy
+        if checkpoint_interval is not None and not (
+            0 <= checkpoint_interval < float("inf")
+        ):
+            raise exceptions.InconsistentArguments(
+                "checkpoint_interval must be >= 0"
+            )
+        self._checkpointing = checkpoint_interval is not None
+        self._checkpoint_interval = checkpoint_interval
+
+        # We can only resume a run that is itself checkpointing
+        if resume and not self._checkpointing:
+            raise exceptions.InconsistentArguments(
+                "resume requires checkpoint_interval to be set."
+            )
+        self._resume = resume
+        self._checkpoint_signal = checkpoint_signal
+
+        # The closed segments holding the galaxies done so far (the path
+        # and number of rows of each), those merged away at the last
+        # checkpoint (still referenced by the previous checkpoint until the
+        # next one is written), and the index of the next segment
+        self._segments = []
+        self._stale_segments = []
+        self._segment_index = 0
+
+        # When we last checkpointed, whether the checkpoint signal has
+        # asked for one, and the hashes identifying this run
+        self._last_checkpoint = None
+        self._checkpoint_requested = False
+        self._fingerprints = None
+
+    def _setup_rng(self, rng_seed):
+        """Attach the base seed for the noise the Pipeline applies.
+
+        Args:
+            rng_seed (int):
+                The base seed, or None to draw one at random.
+        """
+        # Every rank must use the same base seed, so rank 0 draws
+        # one if needed and shares it
+        if rng_seed is None:
+            rng_seed = np.random.SeedSequence().entropy
+            if self.using_mpi:
+                rng_seed = self.comm.bcast(rng_seed, root=0)
+        self.rng_seed = int(rng_seed)
+
+        # The seed of the galaxy (chunk) being processed, set in run
+        self._galaxy_rng_seed = None
+
+    def _get_galaxy_rng_seed(self, igal, ichunk):
+        """Return the noise seed for a galaxy (or one of its chunks).
+
+        The seed depends only on the base seed and the galaxy's
+        position in the full set of galaxies (and the chunk's position
+        if the galaxy was split), not on the rank or how far a
+        previous run got.
+
+        Args:
+            igal (int):
+                The index of the galaxy on this rank.
+            ichunk (int):
+                The index of the chunk within the galaxy.
+
+        Returns:
+            int: The seed.
+        """
+        return int(
+            np.random.SeedSequence(
+                [self.rng_seed, self.n_galaxies_offset + igal, ichunk]
+            ).generate_state(1)[0]
+        )
 
     def _say_hello(self):
         """Print a nice welcome."""
@@ -496,6 +646,11 @@ class Pipeline:
             self._print(f"Running with {self.nthreads} threads per rank.")
         elif self.nthreads > 1:
             self._print(f"Running with {self.nthreads} threads.")
+        if self.nr_model_threads > 1:
+            self._print(
+                f"Executing emission models on {self.nr_model_threads} "
+                "threads."
+            )
 
         # Print some information about the emission model
         self._print(f"Root emission model: {self.emission_model.label}")
@@ -747,31 +902,40 @@ class Pipeline:
         Returns:
             float: The memory usage in Megabytes.
         """
-        results = [
-            self.sfzhs,
-            self.sfhs,
-            self.lnu_spectra,
-            self.fnu_spectra,
-            self.luminosities,
-            self.fluxes,
-            self.line_lums,
-            self.line_cont_lums,
-            self.line_lams,
-            self.line_ids,
-            self.line_fluxes,
-            self.line_cont_fluxes,
-            self.line_obs_lams,
-            self.images_lum,
-            self.images_lum_psf,
-            self.images_flux,
-            self.images_flux_psf,
-            self.lnu_data_cubes,
-            self.fnu_data_cubes,
-            self.spectroscopy_lnu,
-            self.spectroscopy_fnu,
-        ]
+        return get_full_memory(self.io_buffers.outputs) / (1024**2)
 
-        return get_full_memory(results) / (1024**2)
+    @property
+    def n_galaxies_done(self):
+        """Return how many of this rank's galaxies a resumed run will skip.
+
+        This reads the checkpoint left by a previous run (falling back to
+        the previous checkpoint if the latest is damaged or has lost a
+        segment), so the galaxies
+        already done need not be loaded again: add_galaxies can be given
+        only the galaxies after them.
+
+        Returns:
+            int: The number of galaxies at the start of this rank's
+                galaxies that are already done (0 if we aren't resuming
+                or there is no checkpoint).
+        """
+        # Without resuming every galaxy is done again
+        if not self._resume:
+            return 0
+
+        # Take the newest checkpoint we can read whose segments are all
+        # still on disk, as resuming will (the rest of what resuming checks
+        # needs the galaxies)
+        ckpt = checkpoint.checkpoint_path(self.io_helper.filepath)
+        for path in (ckpt, f"{ckpt}.prev"):
+            try:
+                state = checkpoint.read_checkpoint(path)
+                if all(os.path.exists(seg) for seg, _ in state["segments"]):
+                    return int(state["attrs"]["n_done"])
+            except Exception:
+                continue
+
+        return 0
 
     @property
     def galaxies_memory_usage(self):
@@ -1248,14 +1412,9 @@ class Pipeline:
         self._analysis_kwargs.append(kwargs)
         self._analysis_results_keys.append(result_key)
 
-        # Warn the user if theres a name clash, we'll take the new one
-        if result_key in self._analysis_results:
-            raise exceptions.InconsistentArguments(
-                f"{result_key} already exists in the analysis results. "
-                "Choose a different result_key"
-            )
-        else:
-            self._analysis_results[result_key] = []
+        # Add an output for the results (this raises an error if the key
+        # is already taken)
+        self.io_buffers.add_analysis_output(result_key)
 
         # Register the timing now so every rank has the same timing keys,
         # even those without galaxies (otherwise the MPI reduction of the
@@ -1581,6 +1740,10 @@ class Pipeline:
             metallicities=metallicities,
         )
 
+        # Hold the axes to write alongside the SFZHs
+        self.io_buffers.sfzh_log10ages = np.asarray(log10ages)
+        self.io_buffers.sfzh_metallicities = np.asarray(metallicities)
+
         # Record the requested output dtype (first call wins)
         self._out_dtypes.setdefault("sfzh", out_dtype)
 
@@ -1629,17 +1792,37 @@ class Pipeline:
                 metallicities=op_kwargs["metallicities"],
                 nthreads=self.nthreads,
             )
-            galaxy.sfzh = galaxy.stars.sfzh
+
+            # Particle stars hold the grid on a parametric Stars object
+            galaxy.sfzh = galaxy.stars.sfzh.sfzh
         else:
             # No stars, no SFZH, store a zeroed grid
-            galaxy.sfzh = np.zeros(
-                (
-                    len(op_kwargs["log10ages"]),
-                    len(op_kwargs["metallicities"]),
+            galaxy.sfzh = unyt_array(
+                np.zeros(
+                    (
+                        len(op_kwargs["log10ages"]),
+                        len(op_kwargs["metallicities"]),
+                    ),
+                    dtype=resolve_out_dtype(self._out_dtypes.get("sfzh")),
                 ),
-                dtype=resolve_out_dtype(self._out_dtypes.get("sfzh")),
+                Units().mass,
             )
             return galaxy.sfzh
+
+        # A grid already carrying units is converted to the internal mass
+        # units in place (so we never copy it)
+        if has_units(galaxy.sfzh):
+            galaxy.sfzh = unyt_to_ndview(galaxy.sfzh, Units().mass)
+
+        # The grid is in the internal mass units but doesn't carry them, so
+        # attach them (and cast to the requested dtype) ready for writing
+        galaxy.sfzh = unyt_array(
+            np.asarray(
+                galaxy.sfzh,
+                dtype=resolve_out_dtype(self._out_dtypes.get("sfzh")),
+            ),
+            Units().mass,
+        )
 
         # Count the number of SFZH grids we have generated
         self._op_counts["SFZH"] += 1
@@ -1671,6 +1854,9 @@ class Pipeline:
             "get_sfh",
             log10ages=log10ages,
         )
+
+        # Hold the axis to write alongside the SFHs
+        self.io_buffers.sfh_log10ages = np.asarray(log10ages)
 
         # Record the requested output dtype (first call wins)
         self._out_dtypes.setdefault("sfh", out_dtype)
@@ -1731,11 +1917,29 @@ class Pipeline:
             galaxy.sfh = galaxy.stars.sfh
         else:
             # No stars, no SFH, store a zeroed grid
-            galaxy.sfh = np.zeros(
-                len(op_kwargs["log10ages"]),
-                dtype=resolve_out_dtype(self._out_dtypes.get("sfh")),
+            galaxy.sfh = unyt_array(
+                np.zeros(
+                    len(op_kwargs["log10ages"]),
+                    dtype=resolve_out_dtype(self._out_dtypes.get("sfh")),
+                ),
+                Units().mass,
             )
             return galaxy.sfh
+
+        # A grid already carrying units is converted to the internal mass
+        # units in place (so we never copy it)
+        if has_units(galaxy.sfh):
+            galaxy.sfh = unyt_to_ndview(galaxy.sfh, Units().mass)
+
+        # The grid is in the internal mass units but doesn't carry them, so
+        # attach them (and cast to the requested dtype) ready for writing
+        galaxy.sfh = unyt_array(
+            np.asarray(
+                galaxy.sfh,
+                dtype=resolve_out_dtype(self._out_dtypes.get("sfh")),
+            ),
+            Units().mass,
+        )
 
         # Count the number of SFH grids we have generated
         self._op_counts["SFH"] += 1
@@ -1794,6 +1998,7 @@ class Pipeline:
             self.emission_model,
             nthreads=self.nthreads,
             out_dtype=self._out_dtypes.get("spectra"),
+            nr_model_threads=self.nr_model_threads,
         )
 
         # Count the number of spectra we have generated
@@ -2118,10 +2323,12 @@ class Pipeline:
             # parallel count dictionary so the final mean can be computed after
             # all ranks have been combined.
             for model_label, sed in galaxy.spectra.items():
-                cosmic_sed = self.cosmic_lnus["Galaxy"].setdefault(label, {})
-                cosmic_counts = self._cosmic_lnu_counts["Galaxy"].setdefault(
+                cosmic_sed = self.io_buffers.cosmic_lnus["Galaxy"].setdefault(
                     label, {}
                 )
+                cosmic_counts = self.io_buffers.cosmic_lnu_counts[
+                    "Galaxy"
+                ].setdefault(label, {})
                 contribution = sed.lnu if volume is None else sed.lnu / volume
                 cosmic_sed.setdefault(model_label, 0 * contribution)
                 cosmic_counts.setdefault(model_label, 0)
@@ -2129,10 +2336,10 @@ class Pipeline:
                 cosmic_counts[model_label] += 1
             if galaxy.stars is not None:
                 for model_label, sed in galaxy.stars.spectra.items():
-                    cosmic_sed = self.cosmic_lnus["Stars"].setdefault(
-                        label, {}
-                    )
-                    cosmic_counts = self._cosmic_lnu_counts[
+                    cosmic_sed = self.io_buffers.cosmic_lnus[
+                        "Stars"
+                    ].setdefault(label, {})
+                    cosmic_counts = self.io_buffers.cosmic_lnu_counts[
                         "Stars"
                     ].setdefault(label, {})
                     contribution = (
@@ -2144,10 +2351,10 @@ class Pipeline:
                     cosmic_counts[model_label] += 1
             if galaxy.black_holes is not None:
                 for model_label, sed in galaxy.black_holes.spectra.items():
-                    cosmic_sed = self.cosmic_lnus["BlackHole"].setdefault(
-                        label, {}
-                    )
-                    cosmic_counts = self._cosmic_lnu_counts[
+                    cosmic_sed = self.io_buffers.cosmic_lnus[
+                        "BlackHole"
+                    ].setdefault(label, {})
+                    cosmic_counts = self.io_buffers.cosmic_lnu_counts[
                         "BlackHole"
                     ].setdefault(label, {})
                     contribution = (
@@ -2333,10 +2540,12 @@ class Pipeline:
             # contribution and, when needed, the number of contributors per
             # leaf so averages can be formed after MPI reduction.
             for model_label, sed in galaxy.spectra.items():
-                cosmic_sed = self.cosmic_fnus["Galaxy"].setdefault(label, {})
-                cosmic_counts = self._cosmic_fnu_counts["Galaxy"].setdefault(
+                cosmic_sed = self.io_buffers.cosmic_fnus["Galaxy"].setdefault(
                     label, {}
                 )
+                cosmic_counts = self.io_buffers.cosmic_fnu_counts[
+                    "Galaxy"
+                ].setdefault(label, {})
                 contribution = sed.fnu if volume is None else sed.fnu / volume
                 cosmic_sed.setdefault(model_label, 0 * contribution)
                 cosmic_counts.setdefault(model_label, 0)
@@ -2344,10 +2553,10 @@ class Pipeline:
                 cosmic_counts[model_label] += 1
             if galaxy.stars is not None:
                 for model_label, sed in galaxy.stars.spectra.items():
-                    cosmic_sed = self.cosmic_fnus["Stars"].setdefault(
-                        label, {}
-                    )
-                    cosmic_counts = self._cosmic_fnu_counts[
+                    cosmic_sed = self.io_buffers.cosmic_fnus[
+                        "Stars"
+                    ].setdefault(label, {})
+                    cosmic_counts = self.io_buffers.cosmic_fnu_counts[
                         "Stars"
                     ].setdefault(label, {})
                     contribution = (
@@ -2359,10 +2568,10 @@ class Pipeline:
                     cosmic_counts[model_label] += 1
             if galaxy.black_holes is not None:
                 for model_label, sed in galaxy.black_holes.spectra.items():
-                    cosmic_sed = self.cosmic_fnus["BlackHole"].setdefault(
-                        label, {}
-                    )
-                    cosmic_counts = self._cosmic_fnu_counts[
+                    cosmic_sed = self.io_buffers.cosmic_fnus[
+                        "BlackHole"
+                    ].setdefault(label, {})
+                    cosmic_counts = self.io_buffers.cosmic_fnu_counts[
                         "BlackHole"
                     ].setdefault(label, {})
                     contribution = (
@@ -2685,7 +2894,7 @@ class Pipeline:
         self._write_lines = write or self._write_lines
 
         # Store the line IDs actually computed, we'll write these once later
-        self.line_ids = op_kwargs["line_ids"]
+        self.io_buffers.line_ids = op_kwargs["line_ids"]
 
     @timed("Pipeline._get_lines")
     def _get_lines(self, galaxy):
@@ -2709,23 +2918,27 @@ class Pipeline:
             emission_model=self.emission_model,
             nthreads=self.nthreads,
             out_dtype=self._out_dtypes.get("lines"),
+            nr_model_threads=self.nr_model_threads,
         )
 
         # Store the line wavelengths for writing, we only do this once since
         # they are the same for all galaxies but we need to find them first
         # (either on the galaxy, stars, or black holes)
-        if self.line_lams is None:
+        if self.io_buffers.line_lams is None:
             # Get the line lams from the first line collection we can find
             for lines in galaxy.lines.values():
-                self.line_lams = lines.lam
+                self.io_buffers.line_lams = lines.lam
                 break
-            if self.line_lams is None and galaxy.stars is not None:
+            if self.io_buffers.line_lams is None and galaxy.stars is not None:
                 for lines in galaxy.stars.lines.values():
-                    self.line_lams = lines.lam
+                    self.io_buffers.line_lams = lines.lam
                     break
-            if self.line_lams is None and galaxy.black_holes is not None:
+            if (
+                self.io_buffers.line_lams is None
+                and galaxy.black_holes is not None
+            ):
                 for lines in galaxy.black_holes.lines.values():
-                    self.line_lams = lines.lam
+                    self.io_buffers.line_lams = lines.lam
                     break
 
         # Count the number of emission lines we have generated
@@ -3017,6 +3230,7 @@ class Pipeline:
                     nthreads=self.nthreads,
                     instrument=inst,
                     cosmo=op_kwargs["cosmo"],
+                    rng_seed=self._galaxy_rng_seed,
                 )
 
         # Honour any requested output dtype for the stored images
@@ -3246,6 +3460,7 @@ class Pipeline:
                     cosmo=op_kwargs.get("cosmo", None),
                     nthreads=self.nthreads,
                     instrument=inst,
+                    rng_seed=self._galaxy_rng_seed,
                 )
 
         # Honour any requested output dtype for the stored images
@@ -3447,6 +3662,7 @@ class Pipeline:
                     nthreads=self.nthreads,
                     instrument=inst,
                     cosmo=op_kwargs["cosmo"],
+                    rng_seed=self._galaxy_rng_seed,
                 )
 
         img_dtype = self._out_dtypes.get("line_maps_luminosity")
@@ -3665,6 +3881,7 @@ class Pipeline:
                     cosmo=op_kwargs.get("cosmo", None),
                     nthreads=self.nthreads,
                     instrument=inst,
+                    rng_seed=self._galaxy_rng_seed,
                 )
 
         img_dtype = self._out_dtypes.get("line_maps_flux")
@@ -4420,32 +4637,6 @@ class Pipeline:
         # Record the time taken
         self._op_timing["Extra Analyses"] += time.perf_counter() - start
 
-    def _mass_grid_in_msun(self, grid, op):
-        """Return an SFZH or SFH grid in Msun with the requested dtype.
-
-        Args:
-            grid (np.ndarray/unyt_array):
-                The grid. Arrays without units (or dimensionless) are
-                already in Msun.
-            op (str):
-                The operation the grid is for ("sfzh" or "sfh"), used to
-                look up the requested output dtype.
-
-        Returns:
-            unyt_array:
-                The grid in Msun.
-        """
-        # Convert any grid carrying mass units, rather than relabelling it
-        if isinstance(grid, unyt_array) and not grid.units.is_dimensionless:
-            grid = grid.to("Msun")
-
-        return unyt_array(
-            np.asarray(
-                grid, dtype=resolve_out_dtype(self._out_dtypes.get(op))
-            ),
-            "Msun",
-        )
-
     @timed("Pipeline._unpack_results")
     def _unpack_results(self, galaxy):
         """Unpack the results from the galaxy into the pipeline.
@@ -4460,456 +4651,8 @@ class Pipeline:
         """
         start = time.perf_counter()
 
-        # Do we need to unpack the SFZH? We take it from the stars where
-        # possible since that's where split galaxies accumulate it. Particle
-        # stars hold it as a parametric Stars object so we extract the grid.
-        if self._write_sfzh:
-            sfzh = getattr(galaxy, "sfzh", None)
-            if (
-                isinstance(galaxy, ParticleGalaxy)
-                and galaxy.stars is not None
-                and galaxy.stars.sfzh is not None
-            ):
-                sfzh = galaxy.stars.sfzh
-            self.sfzhs.append(
-                self._mass_grid_in_msun(getattr(sfzh, "sfzh", sfzh), "sfzh")
-            )
-
-        # Do we need to unpack the SFH? As above, particle stars hold it
-        if self._write_sfh:
-            sfh = getattr(galaxy, "sfh", None)
-            if (
-                isinstance(galaxy, ParticleGalaxy)
-                and galaxy.stars is not None
-                and galaxy.stars.sfh is not None
-            ):
-                sfh = galaxy.stars.sfh
-            self.sfhs.append(self._mass_grid_in_msun(sfh, "sfh"))
-
-        # Do we need to unpack the lnu spectra?
-        if self._write_lnu_spectra:
-            for spec_type, spec in galaxy.spectra.items():
-                self.lnu_spectra["Galaxy"].setdefault(spec_type, []).append(
-                    spec.lnu
-                )
-            if galaxy.stars is not None:
-                for spec_type, spec in galaxy.stars.spectra.items():
-                    self.lnu_spectra["Stars"].setdefault(spec_type, []).append(
-                        spec.lnu
-                    )
-            if galaxy.black_holes is not None:
-                for spec_type, spec in galaxy.black_holes.spectra.items():
-                    self.lnu_spectra["BlackHole"].setdefault(
-                        spec_type, []
-                    ).append(spec.lnu)
-
-        # Do we need to unpack the fnu spectra?
-        if self._write_fnu_spectra:
-            for spec_type, spec in galaxy.spectra.items():
-                self.fnu_spectra["Galaxy"].setdefault(spec_type, []).append(
-                    spec.fnu
-                )
-            if galaxy.stars is not None:
-                for spec_type, spec in galaxy.stars.spectra.items():
-                    self.fnu_spectra["Stars"].setdefault(spec_type, []).append(
-                        spec.fnu
-                    )
-            if galaxy.black_holes is not None:
-                for spec_type, spec in galaxy.black_holes.spectra.items():
-                    self.fnu_spectra["BlackHole"].setdefault(
-                        spec_type, []
-                    ).append(spec.fnu)
-
-        # Do we need to unpack the rest frame spectroscopy? (keyed by
-        # instrument then spectra type, like the images)
-        if self._write_spectroscopy_lnu:
-            for key, owner in (
-                ("Galaxy", galaxy),
-                ("Stars", galaxy.stars),
-                ("BlackHole", galaxy.black_holes),
-            ):
-                if owner is None:
-                    continue
-                for inst_label, d in owner.spectroscopy_lnu.items():
-                    for spec_type, spec in d.items():
-                        self.spectroscopy_lnu[key].setdefault(
-                            inst_label, {}
-                        ).setdefault(spec_type, []).append(spec.lnu)
-
-        # Do we need to unpack the observer frame spectroscopy?
-        if self._write_spectroscopy_fnu:
-            for key, owner in (
-                ("Galaxy", galaxy),
-                ("Stars", galaxy.stars),
-                ("BlackHole", galaxy.black_holes),
-            ):
-                if owner is None:
-                    continue
-                for inst_label, d in owner.spectroscopy_fnu.items():
-                    for spec_type, spec in d.items():
-                        self.spectroscopy_fnu[key].setdefault(
-                            inst_label, {}
-                        ).setdefault(spec_type, []).append(spec.fnu)
-
-        # Do we need to unpack the data cubes? (keyed by instrument then
-        # spectra type, wrapping each cube's array without copying it)
-        for write, cubes, attr in (
-            (
-                self._write_lnu_data_cubes,
-                self.lnu_data_cubes,
-                "data_cubes_lnu",
-            ),
-            (
-                self._write_fnu_data_cubes,
-                self.fnu_data_cubes,
-                "data_cubes_fnu",
-            ),
-        ):
-            if not write:
-                continue
-            for key, owner in (
-                ("Galaxy", galaxy),
-                ("Stars", galaxy.stars),
-                ("BlackHole", galaxy.black_holes),
-            ):
-                if owner is None:
-                    continue
-                for inst_label, d in getattr(owner, attr).items():
-                    for spec_type, cube in d.items():
-                        cubes[key].setdefault(inst_label, {}).setdefault(
-                            spec_type, []
-                        ).append(unyt_array(cube.arr, cube.units))
-
-        # Do we need to unpack the photometric luminosities?
-        if self._write_luminosities:
-            for spec_type, phot in galaxy.photo_lnu.items():
-                for filt, lnu in phot.items():
-                    self.luminosities["Galaxy"].setdefault(
-                        spec_type, {}
-                    ).setdefault(filt, []).append(lnu)
-            if galaxy.stars is not None:
-                for spec_type, phot in galaxy.stars.photo_lnu.items():
-                    for filt, lnu in phot.items():
-                        self.luminosities["Stars"].setdefault(
-                            spec_type, {}
-                        ).setdefault(filt, []).append(lnu)
-            if galaxy.black_holes is not None:
-                for spec_type, phot in galaxy.black_holes.photo_lnu.items():
-                    for filt, lnu in phot.items():
-                        self.luminosities["BlackHole"].setdefault(
-                            spec_type, {}
-                        ).setdefault(filt, []).append(lnu)
-
-        # Do we need to unpack the photometric fluxes?
-        if self._write_fluxes:
-            for spec_type, phot in galaxy.photo_fnu.items():
-                for filt, fnu in phot.items():
-                    self.fluxes["Galaxy"].setdefault(spec_type, {}).setdefault(
-                        filt, []
-                    ).append(fnu)
-            if galaxy.stars is not None:
-                for spec_type, phot in galaxy.stars.photo_fnu.items():
-                    for filt, fnu in phot.items():
-                        self.fluxes["Stars"].setdefault(
-                            spec_type, {}
-                        ).setdefault(filt, []).append(fnu)
-            if galaxy.black_holes is not None:
-                for spec_type, phot in galaxy.black_holes.photo_fnu.items():
-                    for filt, fnu in phot.items():
-                        self.fluxes["BlackHole"].setdefault(
-                            spec_type, {}
-                        ).setdefault(filt, []).append(fnu)
-
-        # Do we need to unpack the emission lines?
-        if self._write_lines:
-            for spec_type, lines in galaxy.lines.items():
-                self.line_lums["Galaxy"].setdefault(spec_type, []).append(
-                    lines.luminosity
-                )
-                self.line_cont_lums["Galaxy"].setdefault(spec_type, []).append(
-                    lines.continuum
-                )
-            if galaxy.stars is not None:
-                for spec_type, lines in galaxy.stars.lines.items():
-                    self.line_lums["Stars"].setdefault(spec_type, []).append(
-                        lines.luminosity
-                    )
-                    self.line_cont_lums["Stars"].setdefault(
-                        spec_type, []
-                    ).append(lines.continuum)
-            if galaxy.black_holes is not None:
-                for spec_type, lines in galaxy.black_holes.lines.items():
-                    self.line_lums["BlackHole"].setdefault(
-                        spec_type, []
-                    ).append(lines.luminosity)
-                    self.line_cont_lums["BlackHole"].setdefault(
-                        spec_type, []
-                    ).append(lines.continuum)
-
-        # Do we need to unpack the observed emission lines?
-        if self._write_flux_lines:
-            for spec_type, lines in galaxy.lines.items():
-                self.line_fluxes["Galaxy"].setdefault(spec_type, []).append(
-                    lines.flux
-                )
-                self.line_cont_fluxes["Galaxy"].setdefault(
-                    spec_type, []
-                ).append(lines.continuum_flux)
-            if galaxy.stars is not None:
-                for spec_type, lines in galaxy.stars.lines.items():
-                    self.line_fluxes["Stars"].setdefault(spec_type, []).append(
-                        lines.flux
-                    )
-                    self.line_cont_fluxes["Stars"].setdefault(
-                        spec_type, []
-                    ).append(lines.continuum_flux)
-            if galaxy.black_holes is not None:
-                for spec_type, lines in galaxy.black_holes.lines.items():
-                    self.line_fluxes["BlackHole"].setdefault(
-                        spec_type, []
-                    ).append(lines.flux)
-                    self.line_cont_fluxes["BlackHole"].setdefault(
-                        spec_type, []
-                    ).append(lines.continuum_flux)
-
-            # The observed wavelengths depend on the galaxy's redshift so we
-            # store them for every galaxy, taking them from the first line
-            # collection we can find (on the galaxy, stars, or black holes)
-            collections = [*galaxy.lines.values()]
-            if galaxy.stars is not None:
-                collections.extend(galaxy.stars.lines.values())
-            if galaxy.black_holes is not None:
-                collections.extend(galaxy.black_holes.lines.values())
-            if len(collections) > 0:
-                self.line_obs_lams.append(collections[0].obslam)
-
-        # Do we need to unpack the luminosity images?
-        if self._write_images_lum:
-            for inst_label, d in galaxy.images_lnu.items():
-                for spec_type, imgs in d.items():
-                    for f, img in imgs.items():
-                        self.images_lum["Galaxy"].setdefault(
-                            inst_label, {}
-                        ).setdefault(spec_type, {}).setdefault(f, []).append(
-                            img.arr * img.units
-                        )
-            if galaxy.stars is not None:
-                for inst_label, d in galaxy.stars.images_lnu.items():
-                    for spec_type, imgs in d.items():
-                        for f, img in imgs.items():
-                            self.images_lum["Stars"].setdefault(
-                                inst_label, {}
-                            ).setdefault(spec_type, {}).setdefault(
-                                f, []
-                            ).append(img.arr * img.units)
-            if galaxy.black_holes is not None:
-                for inst_label, d in galaxy.black_holes.images_lnu.items():
-                    for spec_type, imgs in d.items():
-                        for f, img in imgs.items():
-                            self.images_lum["BlackHole"].setdefault(
-                                inst_label, {}
-                            ).setdefault(spec_type, {}).setdefault(
-                                f, []
-                            ).append(img.arr * img.units)
-
-        # Do we need to unpack the flux images?
-        if self._write_images_flux:
-            for inst_label, d in galaxy.images_fnu.items():
-                for spec_type, imgs in d.items():
-                    for f, img in imgs.items():
-                        self.images_flux["Galaxy"].setdefault(
-                            inst_label, {}
-                        ).setdefault(spec_type, {}).setdefault(f, []).append(
-                            img.arr * img.units
-                        )
-            if galaxy.stars is not None:
-                for inst_label, d in galaxy.stars.images_fnu.items():
-                    for spec_type, imgs in d.items():
-                        for f, img in imgs.items():
-                            self.images_flux["Stars"].setdefault(
-                                inst_label, {}
-                            ).setdefault(spec_type, {}).setdefault(
-                                f, []
-                            ).append(img.arr * img.units)
-            if galaxy.black_holes is not None:
-                for inst_label, d in galaxy.black_holes.images_fnu.items():
-                    for spec_type, imgs in d.items():
-                        for f, img in imgs.items():
-                            self.images_flux["BlackHole"].setdefault(
-                                inst_label, {}
-                            ).setdefault(spec_type, {}).setdefault(
-                                f, []
-                            ).append(img.arr * img.units)
-
-        # Do we need to unpack the luminosity images With PSFs?
-        if self._write_images_lum_psf:
-            for inst_label, d in galaxy.images_psf_lnu.items():
-                for spec_type, imgs in d.items():
-                    for f, img in imgs.items():
-                        self.images_lum_psf["Galaxy"].setdefault(
-                            inst_label, {}
-                        ).setdefault(spec_type, {}).setdefault(f, []).append(
-                            img.arr * img.units
-                        )
-            if galaxy.stars is not None:
-                for inst_label, d in galaxy.stars.images_psf_lnu.items():
-                    for spec_type, imgs in d.items():
-                        for f, img in imgs.items():
-                            self.images_lum_psf["Stars"].setdefault(
-                                inst_label, {}
-                            ).setdefault(spec_type, {}).setdefault(
-                                f, []
-                            ).append(img.arr * img.units)
-            if galaxy.black_holes is not None:
-                for inst_label, d in galaxy.black_holes.images_psf_lnu.items():
-                    for spec_type, imgs in d.items():
-                        for f, img in imgs.items():
-                            self.images_lum_psf["BlackHole"].setdefault(
-                                inst_label, {}
-                            ).setdefault(spec_type, {}).setdefault(
-                                f, []
-                            ).append(img.arr * img.units)
-
-        # Do we need to unpack the flux images With PSFs?
-        if self._write_images_flux_psf:
-            for inst_label, d in galaxy.images_psf_fnu.items():
-                for spec_type, imgs in d.items():
-                    for f, img in imgs.items():
-                        self.images_flux_psf["Galaxy"].setdefault(
-                            inst_label, {}
-                        ).setdefault(spec_type, {}).setdefault(f, []).append(
-                            img.arr * img.units
-                        )
-            if galaxy.stars is not None:
-                for inst_label, d in galaxy.stars.images_psf_fnu.items():
-                    for spec_type, imgs in d.items():
-                        for f, img in imgs.items():
-                            self.images_flux_psf["Stars"].setdefault(
-                                inst_label, {}
-                            ).setdefault(spec_type, {}).setdefault(
-                                f, []
-                            ).append(img.arr * img.units)
-            if galaxy.black_holes is not None:
-                for inst_label, d in galaxy.black_holes.images_psf_fnu.items():
-                    for spec_type, imgs in d.items():
-                        for f, img in imgs.items():
-                            self.images_flux_psf["BlackHole"].setdefault(
-                                inst_label, {}
-                            ).setdefault(spec_type, {}).setdefault(
-                                f, []
-                            ).append(img.arr * img.units)
-
-        # Do we need to unpack the luminosity images With Noise?
-        if self._write_images_lum_noise:
-            for inst_label, d in galaxy.images_noise_lnu.items():
-                for spec_type, imgs in d.items():
-                    for f, img in imgs.items():
-                        self.images_lum_noise["Galaxy"].setdefault(
-                            inst_label, {}
-                        ).setdefault(spec_type, {}).setdefault(f, []).append(
-                            img.arr * img.units
-                        )
-            if galaxy.stars is not None:
-                for inst_label, d in galaxy.stars.images_noise_lnu.items():
-                    for spec_type, imgs in d.items():
-                        for f, img in imgs.items():
-                            self.images_lum_noise["Stars"].setdefault(
-                                inst_label, {}
-                            ).setdefault(spec_type, {}).setdefault(
-                                f, []
-                            ).append(img.arr * img.units)
-            if galaxy.black_holes is not None:
-                bhs = galaxy.black_holes
-                for inst_label, d in bhs.images_noise_lnu.items():
-                    for spec_type, imgs in d.items():
-                        for f, img in imgs.items():
-                            self.images_lum_noise["BlackHole"].setdefault(
-                                inst_label, {}
-                            ).setdefault(spec_type, {}).setdefault(
-                                f, []
-                            ).append(img.arr * img.units)
-
-        # Do we need to unpack the flux images With Noise?
-        if self._write_images_flux_noise:
-            for inst_label, d in galaxy.images_noise_fnu.items():
-                for spec_type, imgs in d.items():
-                    for f, img in imgs.items():
-                        self.images_flux_noise["Galaxy"].setdefault(
-                            inst_label, {}
-                        ).setdefault(spec_type, {}).setdefault(f, []).append(
-                            img.arr * img.units
-                        )
-            if galaxy.stars is not None:
-                for inst_label, d in galaxy.stars.images_noise_fnu.items():
-                    for spec_type, imgs in d.items():
-                        for f, img in imgs.items():
-                            self.images_flux_noise["Stars"].setdefault(
-                                inst_label, {}
-                            ).setdefault(spec_type, {}).setdefault(
-                                f, []
-                            ).append(img.arr * img.units)
-            if galaxy.black_holes is not None:
-                bhs = galaxy.black_holes
-                for inst_label, d in bhs.images_noise_fnu.items():
-                    for spec_type, imgs in d.items():
-                        for f, img in imgs.items():
-                            self.images_flux_noise["BlackHole"].setdefault(
-                                inst_label, {}
-                            ).setdefault(spec_type, {}).setdefault(
-                                f, []
-                            ).append(img.arr * img.units)
-
-        # Unpack each requested line-map family using the same nested schema.
-        line_map_stores = (
-            ("_write_line_maps_lum", "line_maps_lnu", "line_maps_lum"),
-            ("_write_line_maps_flux", "line_maps_fnu", "line_maps_flux"),
-            (
-                "_write_line_maps_lum_psf",
-                "line_maps_psf_lnu",
-                "line_maps_lum_psf",
-            ),
-            (
-                "_write_line_maps_flux_psf",
-                "line_maps_psf_fnu",
-                "line_maps_flux_psf",
-            ),
-            (
-                "_write_line_maps_lum_noise",
-                "line_maps_noise_lnu",
-                "line_maps_lum_noise",
-            ),
-            (
-                "_write_line_maps_flux_noise",
-                "line_maps_noise_fnu",
-                "line_maps_flux_noise",
-            ),
-        )
-        components = (
-            ("Galaxy", galaxy),
-            ("Stars", galaxy.stars),
-            ("BlackHole", galaxy.black_holes),
-        )
-        for write_attr, source_attr, target_attr in line_map_stores:
-            if not getattr(self, write_attr):
-                continue
-            target_store = getattr(self, target_attr)
-            for component_name, component in components:
-                if component is None:
-                    continue
-                source_store = getattr(component, source_attr)
-                for inst_label, maps in source_store.items():
-                    for spec_type, images in maps.items():
-                        for line_id, image in images.items():
-                            target_store[component_name].setdefault(
-                                inst_label, {}
-                            ).setdefault(spec_type, {}).setdefault(
-                                line_id, []
-                            ).append(image.arr * image.units)
-
-        # Do we need to unpack the extra analysis results?
-        if hasattr(galaxy, "_extra_analysis_results"):
-            for key, res in galaxy._extra_analysis_results.items():
-                self._analysis_results[key].append(res)
+        # Hold the outputs we were asked to write in the IO buffers
+        self.io_buffers.unpack(galaxy, self._requested_galaxy_outputs)
 
         # Done!
         self._op_timing["Unpacking results"] += time.perf_counter() - start
@@ -4934,6 +4677,53 @@ class Pipeline:
         Raises:
             PipelineNotReady:
                 If the pipeline is not ready to a specific operation.
+        """
+        # While checkpointing, the checkpoint signal requests a checkpoint
+        # at the next galaxy boundary. Signal handlers can only be installed
+        # from the main thread.
+        sig = self._checkpoint_signal
+        install = (
+            self._checkpointing
+            and sig is not None
+            and threading.current_thread() is threading.main_thread()
+        )
+        if install:
+            previous = signal.getsignal(sig)
+            signal.signal(sig, self._request_checkpoint)
+
+        # Run, putting back whatever handled the signal before us however
+        # the run ends
+        try:
+            self._run()
+        finally:
+            if install:
+                signal.signal(
+                    sig, previous if previous is not None else signal.SIG_DFL
+                )
+
+    def _request_checkpoint(self, signum, frame):
+        """Handle the checkpoint signal by requesting a checkpoint.
+
+        The checkpoint itself is written by the run loop once the galaxy
+        being processed is done.
+
+        Args:
+            signum (int):
+                The signal received.
+            frame (frame):
+                The stack frame the signal interrupted.
+        """
+        self._checkpoint_requested = True
+
+    def _run(self):
+        """Run the pipeline (see run).
+
+        Raises:
+            PipelineNotReady:
+                If the pipeline is not ready to a specific operation.
+            InconsistentArguments:
+                If a Pipeline flushing its outputs is run twice, or the
+                run can't be resumed from the checkpoint it was left.
         """
         # Ensure we are ready
         if not self._loaded_galaxies:
@@ -4978,13 +4768,38 @@ class Pipeline:
         # Prewarm instruments before processing galaxies.
         self._prepare_instruments()
 
+        # How many galaxies have already been done? (None unless we resume
+        # from a checkpoint below.)
+        n_done = 0
+
+        # If we are flushing outputs while running we need the output file
+        # up front. This must happen here, rather than at the first flush,
+        # since creating the file is collective and ranks flush at
+        # different times.
+        if self.io_buffers.flushing:
+            # A second run would write over the galaxies we flushed during
+            # the first
+            if self._analysis_complete:
+                raise exceptions.InconsistentArguments(
+                    "A Pipeline with flushing enabled cannot run twice."
+                )
+
+            # If we are checkpointing, pick up from the last checkpoint (if
+            # resuming) and send the outputs to segments. This comes before
+            # the file is created since a resumed run reuses the seed
+            # written to it, and before we start consuming galaxies.
+            if self._checkpointing:
+                n_done = self._start_checkpointing()
+
+            self._create_output_file()
+
         # Print the header for the pipeline run to the console
         with timer("Pipeline.run.print_progress_header"):
             self._print_progress_header()
 
         # Loop over galaxies and compute what has been requested using get_*
         # signalling methods
-        igal = 0
+        igal = n_done
         _gal = None
         while len(self.galaxies) > 0:
             start_gal = time.perf_counter()
@@ -5021,10 +4836,15 @@ class Pipeline:
 
             # Loop over the split galaxies list (which may just be a list
             # containing the original gal above)
+            ichunk = 0
             while len(gals) > 0:
                 # Get the next galaxy
                 with timer("Pipeline.run.pop_chunk"):
                     _gal = gals.pop(0)
+
+                # Seed any noise for this chunk
+                self._galaxy_rng_seed = self._get_galaxy_rng_seed(igal, ichunk)
+                ichunk += 1
 
                 # Are we generating SFZHs?
                 if self._do_sfzh:
@@ -5114,6 +4934,18 @@ class Pipeline:
             # Ok, we're done with this galaxy so we can unpack the results
             self._unpack_results(gal)
 
+            # Flush the outputs to file if we're holding too many
+            if self.io_buffers.should_flush():
+                self._flush_outputs()
+
+            # Checkpoint if it's time (or we've been asked to)
+            if self._checkpointing and (
+                self._checkpoint_requested
+                or time.perf_counter() - self._last_checkpoint
+                >= self._checkpoint_interval
+            ):
+                self._checkpoint(igal + 1)
+
             # Output into the progress table
             self._add_progress_row(gal, igal, start_gal)
             igal += 1
@@ -5121,6 +4953,12 @@ class Pipeline:
             # Now we can remove the galaxy to free up memory
             with timer("Pipeline.run.cleanup_galaxy"):
                 del gal
+
+        # Mark the run complete in a final checkpoint. This must come before
+        # the cosmic SEDs and operation counts are combined across ranks,
+        # since the checkpoint holds this rank's alone.
+        if self._checkpointing:
+            self._checkpoint(igal, status="complete")
 
         # print the footer for the pipeline run to the console
         with timer("Pipeline.run.print_progress_footer"):
@@ -5142,6 +4980,533 @@ class Pipeline:
         # Flag that we have run the pipeline
         self._analysis_complete = True
 
+    def _start_checkpointing(self):
+        """Get ready to checkpoint the run, resuming it if asked to.
+
+        This is a collective operation.
+
+        Returns:
+            int: The number of this rank's galaxies already done.
+
+        Raises:
+            InconsistentArguments:
+                If the run can't be resumed from the checkpoint it was left.
+        """
+        # Fingerprint the run before we start consuming galaxies
+        self._fingerprints = self._get_fingerprints()
+
+        # Pick up from the last checkpoint if there is one to resume
+        n_done = self._load_checkpoint()
+
+        # Send the outputs to the first segment and start the clock
+        self._open_segment()
+        self._last_checkpoint = time.perf_counter()
+
+        return n_done
+
+    def _get_fingerprints(self):
+        """Return hashes identifying the run's configuration and inputs.
+
+        A resumed run must match both, otherwise the galaxies already
+        done would not line up with those still to do.
+
+        Returns:
+            dict: The configuration and galaxies fingerprints.
+        """
+        # The configuration is the operations signalled (their arguments
+        # and what they flagged to compute and write, since some store no
+        # arguments), the emission models, the instruments and the extra
+        # analysis functions (with their arguments, in the order they
+        # run), the IGM (described by what it is compared by) and the
+        # size galaxies are split into (which sets each chunk's noise
+        # seed) and the precision of each operation's outputs. Each emission
+        # model is described by its label, its summary (what it does and
+        # with which grid, models, transformer or generator, less any
+        # memory addresses), its fixed parameters, masks and scalings.
+        ops = self._operation_kwargs
+        igm = self._igm
+        config = (
+            sorted(
+                (name, str(resolve_out_dtype(dtype)))
+                for name, dtype in self._out_dtypes.items()
+            ),
+            sorted(
+                (name, flag)
+                for name, flag in vars(self).items()
+                if name.startswith(("_do_", "_write_"))
+            ),
+            sorted(
+                (
+                    name,
+                    sorted(map(str, labels)),
+                    checkpoint.describe(kw.kwargs),
+                )
+                for name, entries in ops._func_map.items()
+                for kw, labels in entries.items()
+            ),
+            sorted(
+                (name, checkpoint.describe(kw.kwargs))
+                for name, kw in ops._unique_func_map.items()
+            ),
+            sorted(
+                (
+                    str(label),
+                    re.sub(
+                        r" at 0x[0-9a-f]+",
+                        "",
+                        "\n".join(
+                            [
+                                *model._summary(),
+                                repr(model.transformer),
+                                repr(model.generator),
+                            ]
+                        ),
+                    ),
+                    checkpoint.describe(
+                        (model.fixed_parameters, model.masks, model.scale_by)
+                    ),
+                )
+                for label, model in self.emission_model.items()
+            ),
+            sorted(
+                (checkpoint.describe(i) for i in self.instruments), key=str
+            ),
+            list(
+                zip(
+                    self._analysis_results_keys,
+                    self._analysis_funcs,
+                    self._analysis_args,
+                    self._analysis_kwargs,
+                )
+            ),
+            None
+            if igm is None
+            else (
+                type(igm).__name__,
+                [
+                    getattr(igm, key)
+                    for key in getattr(
+                        igm, "_equality_params", igm._required_params
+                    )
+                ],
+            ),
+            self._max_npart,
+        )
+
+        # The galaxies are each identified by what we already know of them
+        # without computing anything, in order (one hash each, since a
+        # resumed run may only be given those still to do, see
+        # n_galaxies_done)
+        # ponytail: names, redshifts and counts only, hash the particle
+        # data if swapped lookalike galaxies ever need catching (costs a
+        # pass over every array at each launch)
+        galaxies = np.array(
+            [
+                int(
+                    checkpoint.fingerprint(
+                        (
+                            getattr(gal, "name", None),
+                            gal.redshift,
+                            getattr(gal.stars, "nstars", None),
+                            getattr(gal.black_holes, "nbh", None),
+                        )
+                    )[:16],
+                    16,
+                )
+                for gal in self.galaxies
+            ],
+            dtype=np.uint64,
+        )
+
+        return {
+            "config": checkpoint.fingerprint(config),
+            "galaxies": galaxies,
+        }
+
+    def _open_segment(self):
+        """Send the galaxy outputs to the next segment file."""
+        self.io_helper.open_segment(
+            checkpoint.segment_path(
+                self.io_helper.filepath, self._segment_index
+            )
+        )
+        self._segment_index += 1
+
+    def _load_checkpoint(self):
+        """Pick up from the last checkpoint, if resuming.
+
+        Without a usable checkpoint (or when not resuming) this clears out
+        anything a previous run left behind instead.
+
+        This is a collective operation.
+
+        Returns:
+            int: The number of this rank's galaxies already done.
+
+        Raises:
+            InconsistentArguments:
+                If the checkpoint can't be resumed by this run.
+            RuntimeError:
+                If resuming failed on another rank.
+        """
+        # A failure on one rank must stop them all, rather than leave the
+        # others waiting on it at the next collective
+        error = None
+        seed = self.rng_seed
+        try:
+            n_done = self._restore_checkpoint()
+        except Exception as e:
+            error = e
+
+        # A resumed run may only have been given the galaxies still to do,
+        # so recount the galaxies from what each rank started with (which
+        # restoring a checkpoint has set). Each galaxy's position in the
+        # full set seeds its noise, so the offsets must be as they were.
+        counts = [self.n_galaxies_local]
+        if self.using_mpi:
+            counts = self.comm.allgather(self.n_galaxies_local)
+        offset = sum(counts[: self.rank])
+        if error is None and n_done > 0 and offset != self.n_galaxies_offset:
+            error = exceptions.InconsistentArguments(
+                f"The checkpoint has n_galaxies_offset="
+                f"{self.n_galaxies_offset} but this run has {offset} (the "
+                "galaxies must be split over the ranks as they were)."
+            )
+        self.n_galaxies_per_rank = counts
+        self.n_galaxies = sum(counts)
+        self.n_galaxies_offset = offset
+        if self.using_mpi and any(self.comm.allgather(error is not None)):
+            raise error or RuntimeError(
+                "Resuming from a checkpoint failed on another rank."
+            )
+        if error is not None:
+            raise error
+
+        # Every rank must carry on with the seed the run started with,
+        # including any that had no checkpoint to restore it from (a rank
+        # whose seed didn't change already agrees with those)
+        if self.using_mpi:
+            restored = self.comm.allgather(
+                self.rng_seed if self.rng_seed != seed else None
+            )
+            self.rng_seed = next(
+                (s for s in restored if s is not None), self.rng_seed
+            )
+
+        return n_done
+
+    def _restore_checkpoint(self):
+        """Load, validate and restore this rank's checkpoint.
+
+        Returns:
+            int: The number of this rank's galaxies already done.
+
+        Raises:
+            InconsistentArguments:
+                If neither the checkpoint nor the previous one is intact
+                and written by this run.
+        """
+        # Which checkpoints did a previous run leave behind?
+        filepath = self.io_helper.filepath
+        ckpt = checkpoint.checkpoint_path(filepath)
+        candidates = [p for p in (ckpt, f"{ckpt}.prev") if os.path.exists(p)]
+
+        # If we aren't resuming we start again without them
+        state = None
+        if candidates and not self._resume:
+            warn(
+                f"Removing the checkpoint left by a previous run in "
+                f"{ckpt}. Pass resume=True to pick up from it instead."
+            )
+            for path in candidates:
+                os.remove(path)
+
+        # Otherwise, load the newest checkpoint that is intact and matches
+        # this run, falling back to the previous one
+        elif candidates:
+            errors = []
+            for path in candidates:
+                try:
+                    state = checkpoint.read_checkpoint(path)
+                    self._validate_checkpoint(state)
+                    break
+                except Exception as e:
+                    errors.append(f"{path}: {e}")
+                    state = None
+            if state is None:
+                raise exceptions.InconsistentArguments(
+                    "Cannot resume from a checkpoint:\n" + "\n".join(errors)
+                )
+
+            # Make sure a broken checkpoint never becomes our fallback
+            if path != ckpt and os.path.exists(ckpt):
+                os.remove(ckpt)
+
+        # Nothing to resume from, so this is the first launch
+        elif self._resume:
+            self._print("No checkpoint found, starting from scratch.")
+
+        # Anything the checkpoint doesn't reference (the segment open when
+        # the run was killed, those merged away) is not needed
+        keep = (
+            {os.path.basename(p) for p, _ in state["segments"]}
+            if state is not None
+            else set()
+        )
+
+        # ... except the segments only the previous checkpoint references
+        # (those merged away by the latest), which it needs while it is
+        # our fallback. Like any merged away, they go once the next
+        # checkpoint is written.
+        if state is not None and path == ckpt:
+            try:
+                prev = checkpoint.read_checkpoint(f"{ckpt}.prev")
+                self._stale_segments = [
+                    p
+                    for p, _ in prev["segments"]
+                    if os.path.basename(p) not in keep
+                ]
+            except Exception:
+                pass
+            keep.update(os.path.basename(p) for p in self._stale_segments)
+
+        # Remove the rest (only ever our numbered segments, or what is
+        # left of one being merged)
+        stem, ext = os.path.splitext(filepath)
+        for seg in glob.glob(f"{glob.escape(stem)}.seg[0-9]*{ext}*"):
+            if os.path.basename(seg) not in keep:
+                os.remove(seg)
+
+        # Without a checkpoint we have nothing to restore
+        if state is None:
+            return 0
+
+        # Reuse the seed so the galaxies still to do get the noise they
+        # would have had
+        attrs = state["attrs"]
+        n_done = int(attrs["n_done"])
+        self.rng_seed = int(attrs["rng_seed"])
+
+        # The galaxies already done came from the version that wrote the
+        # checkpoint, which may not do what this one does
+        version = attrs.get("synthesizer_version")
+        if version != __version__:
+            warn(
+                f"Resuming a checkpoint written by synthesizer {version} "
+                f"with synthesizer {__version__}. The galaxies already "
+                "done may not be consistent with those still to do."
+            )
+
+        # Restore the running state: the cosmic SEDs summed so far and the
+        # number of each operation done
+        cosmic = state["nested"]["CosmicSED"]
+        self.io_buffers.cosmic_lnus = cosmic["Lnu"]
+        self.io_buffers.cosmic_fnus = cosmic["Fnu"]
+        self.io_buffers.cosmic_lnu_counts = cosmic["LnuCounts"]
+        self.io_buffers.cosmic_fnu_counts = cosmic["FnuCounts"]
+
+        # Restore the line wavelengths (set by the first galaxy with
+        # lines), we may have no galaxies left to get them from
+        lines = state["nested"].get("Lines")
+        if lines is not None:
+            self.io_buffers.line_lams = lines["Wavelengths"]
+        self._op_counts.update(
+            {key: int(value) for key, value in state["op_counts"].items()}
+        )
+
+        # Carry on numbering segments after those we keep
+        self._segments = state["segments"]
+        self._segment_index = 1 + max(
+            (checkpoint.segment_index(p) for p, _ in self._segments),
+            default=-1,
+        )
+
+        # Drop the galaxies already done if we were given them again (we
+        # may only have been given those still to do), and count the
+        # galaxies as the original run did. We keep the checkpoint's hashes
+        # since any galaxies we weren't given can't be hashed again.
+        self._fingerprints["galaxies"] = state["fingerprints"]["galaxies"]
+        if len(self.galaxies) == int(attrs["n_galaxies_local"]):
+            self.galaxies = self.galaxies[n_done:]
+        self.n_galaxies_local = int(attrs["n_galaxies_local"])
+        self.n_galaxies_offset = int(attrs["n_galaxies_offset"])
+        self._print(
+            f"Resuming from {path} after {n_done} galaxies "
+            f"({attrs['status']})."
+        )
+
+        return n_done
+
+    def _validate_checkpoint(self, state):
+        """Make sure a checkpoint belongs to this run.
+
+        Args:
+            state (dict): The checkpoint (see checkpoint.read_checkpoint).
+
+        Raises:
+            InconsistentArguments:
+                If the checkpoint was written by a different run.
+        """
+        # The galaxies must be split over the same number of ranks
+        attrs = state["attrs"]
+        if attrs["nranks"] != self.size:
+            raise exceptions.InconsistentArguments(
+                f"The checkpoint has nranks={attrs['nranks']} but this run "
+                f"has {self.size}."
+            )
+
+        # We must have been given every galaxy again, or only those still
+        # to do
+        n_local = int(attrs["n_galaxies_local"])
+        n_left = n_local - int(attrs["n_done"])
+        n_given = len(self.galaxies)
+        if n_given not in (n_local, n_left):
+            raise exceptions.InconsistentArguments(
+                f"The checkpoint needs all {n_local} of this rank's "
+                f"galaxies, or only the {n_left} still to do, but this run "
+                f"has {n_given}."
+            )
+
+        # The run must be doing the same things...
+        if state["fingerprints"]["config"] != self._fingerprints["config"]:
+            raise exceptions.InconsistentArguments(
+                "The checkpoint was written for a different configuration "
+                "(the signalled operations, emission model and instruments "
+                "must match)."
+            )
+
+        # ... to the same galaxies (any we weren't given again are at the
+        # start and can't be checked)
+        if (
+            state["fingerprints"]["galaxies"][n_local - n_given :]
+            != self._fingerprints["galaxies"]
+        ).any():
+            raise exceptions.InconsistentArguments(
+                "The checkpoint was written for different galaxies (the "
+                "galaxies and their order must match)."
+            )
+
+        # The galaxies already done must still be on disk
+        for path, _ in state["segments"]:
+            if not os.path.exists(path):
+                raise exceptions.InconsistentArguments(
+                    f"The checkpoint's segment {path} is missing."
+                )
+
+    @timed("Pipeline._checkpoint")
+    def _checkpoint(self, n_done, status="running"):
+        """Checkpoint the run so it can be resumed from here.
+
+        This flushes the outputs, closes the open segment (merging the
+        closed segments into one if there are too many), writes the
+        checkpoint and opens the next segment. Checkpoints are local to
+        each rank.
+
+        Args:
+            n_done (int):
+                The number of this rank's galaxies done so far.
+            status (str):
+                "running", or "complete" once every galaxy is done.
+        """
+        start = time.perf_counter()
+
+        # Flush and close the open segment
+        if self.io_buffers.ngalaxies > 0:
+            self._flush_outputs()
+        if self.io_helper.rows_written > 0:
+            # Without any per-galaxy outputs (e.g. only a cosmic SED)
+            # nothing has created the segment, but it must exist to be
+            # resumed and merged (merging nothing into it creates it empty)
+            checkpoint.merge_segments([], self.io_helper.segment_filepath)
+            self._segments.append(
+                (self.io_helper.segment_filepath, self.io_helper.rows_written)
+            )
+
+        # Merge the closed segments if there are too many. The merged away
+        # files are still referenced by the previous checkpoint (our
+        # fallback) so they can only go once the next one is written.
+        # ponytail: full-merge compaction, tiered merging if long runs with
+        # frequent checkpoints make the rewrite cost bite
+        merged_away = []
+        if len(self._segments) >= checkpoint._MAX_SEGMENTS:
+            merged = checkpoint.segment_path(
+                self.io_helper.filepath, self._segment_index
+            )
+            self._segment_index += 1
+            checkpoint.merge_segments(self._segments, f"{merged}.tmp")
+            os.replace(f"{merged}.tmp", merged)
+            merged_away = [path for path, _ in self._segments]
+            self._segments = [
+                (merged, sum(nrows for _, nrows in self._segments))
+            ]
+
+        # The running state: the cosmic SEDs summed so far and the line
+        # wavelengths (if a galaxy has set them yet)
+        nested = {
+            "CosmicSED/Lnu": self.io_buffers.cosmic_lnus,
+            "CosmicSED/Fnu": self.io_buffers.cosmic_fnus,
+            "CosmicSED/LnuCounts": self.io_buffers.cosmic_lnu_counts,
+            "CosmicSED/FnuCounts": self.io_buffers.cosmic_fnu_counts,
+        }
+        if self.io_buffers.line_lams is not None:
+            nested["Lines"] = {"Wavelengths": self.io_buffers.line_lams}
+
+        # Write the checkpoint
+        checkpoint.write_checkpoint(
+            checkpoint.checkpoint_path(self.io_helper.filepath),
+            attrs={
+                "synthesizer_version": __version__,
+                "nranks": self.size,
+                "rank": self.rank,
+                "n_galaxies_local": self.n_galaxies_local,
+                "n_galaxies_offset": self.n_galaxies_offset,
+                "n_done": n_done,
+                "rng_seed": str(self.rng_seed),
+                "timestamp": time.time(),
+                "outpath": str(self.io_helper.outpath),
+                "status": status,
+            },
+            fingerprints=self._fingerprints,
+            segments=self._segments,
+            nested=nested,
+            op_counts=self._op_counts,
+        )
+
+        # Nothing references the segments merged away last time now
+        for path in self._stale_segments:
+            if os.path.exists(path):
+                os.remove(path)
+        self._stale_segments = merged_away
+
+        # Carry on into a new segment, unless we're done
+        if status == "running":
+            self._open_segment()
+        self._last_checkpoint = time.perf_counter()
+        self._checkpoint_requested = False
+
+        self._took(start, f"Checkpointing after {n_done} galaxies")
+
+    @timed("Pipeline._flush_outputs")
+    def _flush_outputs(self):
+        """Append the outputs held in memory to file and clear them."""
+        start = time.perf_counter()
+
+        # Combine the analysis results ready for writing
+        self.io_buffers.combine_analysis_results()
+
+        # Write the data, silencing the per dataset reporting since a line
+        # per dataset would swamp the progress table (we report the flush
+        # as a whole below instead)
+        with self.io_helper.silenced():
+            self._write_galaxy_outputs()
+
+        self._took(
+            start, f"Flushing {self.io_buffers.ngalaxies} galaxies to file"
+        )
+
+        # Empty the buffers we just wrote, ready for the next batch
+        self.io_buffers.clear()
+
     @timed("Pipeline._clean_outputs")
     def _clean_outputs(self):
         """Clean up the lists attached to the pipeline.
@@ -5150,58 +5515,29 @@ class Pipeline:
         """
         start = time.perf_counter()
 
-        # Convert the lists of SFZHs to unyt arrays
-        self.sfzhs = unyt_array(self.sfzhs)
-
-        # Convert the lists of SFHs to unyt arrays
-        self.sfhs = unyt_array(self.sfhs)
-
-        # Convert the lists of spectra to unyt arrays
-        for spec_type, spec in self.lnu_spectra["Galaxy"].items():
-            self.lnu_spectra["Galaxy"][spec_type] = unyt_array(spec)
-        for spec_type, spec in self.lnu_spectra["Stars"].items():
-            self.lnu_spectra["Stars"][spec_type] = unyt_array(spec)
-        for spec_type, spec in self.lnu_spectra["BlackHole"].items():
-            self.lnu_spectra["BlackHole"][spec_type] = unyt_array(spec)
-        for spec_type, spec in self.fnu_spectra["Galaxy"].items():
-            self.fnu_spectra["Galaxy"][spec_type] = unyt_array(spec)
-        for spec_type, spec in self.fnu_spectra["Stars"].items():
-            self.fnu_spectra["Stars"][spec_type] = unyt_array(spec)
-        for spec_type, spec in self.fnu_spectra["BlackHole"].items():
-            self.fnu_spectra["BlackHole"][spec_type] = unyt_array(spec)
-
-        # Convert the lists of spectroscopy and data cubes to unyt arrays
-        for products in (
-            self.spectroscopy_lnu,
-            self.spectroscopy_fnu,
-            self.lnu_data_cubes,
-            self.fnu_data_cubes,
-        ):
-            for inst_data in products.values():
-                for specs in inst_data.values():
-                    for spec_type, spec in specs.items():
-                        specs[spec_type] = unyt_array(spec)
+        # Convert each list of per-galaxy rows into a single array
+        self.io_buffers.to_arrays()
 
         # Cosmic SEDs are global products rather than per-galaxy arrays, so in
         # MPI mode we first gather and sum them onto rank 0. If averaging was
         # requested we do the same for the parallel contributor counts so the
         # final division is performed on the globally summed result.
         if self.using_mpi:
-            cosmic_lnus = self.comm.gather(self.cosmic_lnus, root=0)
-            cosmic_fnus = self.comm.gather(self.cosmic_fnus, root=0)
+            cosmic_lnus = self.comm.gather(self.io_buffers.cosmic_lnus, root=0)
+            cosmic_fnus = self.comm.gather(self.io_buffers.cosmic_fnus, root=0)
             cosmic_lnu_counts = self.comm.gather(
-                self._cosmic_lnu_counts, root=0
+                self.io_buffers.cosmic_lnu_counts, root=0
             )
             cosmic_fnu_counts = self.comm.gather(
-                self._cosmic_fnu_counts, root=0
+                self.io_buffers.cosmic_fnu_counts, root=0
             )
             if self.rank == 0:
-                self.cosmic_lnus = sum_dicts_recursive(cosmic_lnus)
-                self.cosmic_fnus = sum_dicts_recursive(cosmic_fnus)
-                self._cosmic_lnu_counts = sum_dicts_recursive(
+                self.io_buffers.cosmic_lnus = sum_dicts_recursive(cosmic_lnus)
+                self.io_buffers.cosmic_fnus = sum_dicts_recursive(cosmic_fnus)
+                self.io_buffers.cosmic_lnu_counts = sum_dicts_recursive(
                     cosmic_lnu_counts
                 )
-                self._cosmic_fnu_counts = sum_dicts_recursive(
+                self.io_buffers.cosmic_fnu_counts = sum_dicts_recursive(
                     cosmic_fnu_counts
                 )
 
@@ -5231,15 +5567,17 @@ class Pipeline:
                 else:
                     label = sanitise_hdf5_key_part(label)
 
-                for component in self.cosmic_lnus:
+                for component in self.io_buffers.cosmic_lnus:
                     if (
-                        label in self.cosmic_lnus[component]
+                        label in self.io_buffers.cosmic_lnus[component]
                         and (component, label) not in averaged
                     ):
-                        self.cosmic_lnus[component][label] = (
+                        self.io_buffers.cosmic_lnus[component][label] = (
                             divide_dicts_recursive(
-                                self.cosmic_lnus[component][label],
-                                self._cosmic_lnu_counts[component][label],
+                                self.io_buffers.cosmic_lnus[component][label],
+                                self.io_buffers.cosmic_lnu_counts[component][
+                                    label
+                                ],
                             )
                         )
                         averaged.add((component, label))
@@ -5270,15 +5608,17 @@ class Pipeline:
                 else:
                     label = sanitise_hdf5_key_part(label)
 
-                for component in self.cosmic_fnus:
+                for component in self.io_buffers.cosmic_fnus:
                     if (
-                        label in self.cosmic_fnus[component]
+                        label in self.io_buffers.cosmic_fnus[component]
                         and (component, label) not in averaged
                     ):
-                        self.cosmic_fnus[component][label] = (
+                        self.io_buffers.cosmic_fnus[component][label] = (
                             divide_dicts_recursive(
-                                self.cosmic_fnus[component][label],
-                                self._cosmic_fnu_counts[component][label],
+                                self.io_buffers.cosmic_fnus[component][label],
+                                self.io_buffers.cosmic_fnu_counts[component][
+                                    label
+                                ],
                             )
                         )
                         averaged.add((component, label))
@@ -5288,391 +5628,38 @@ class Pipeline:
         # contribution dtype for accuracy).
         cosmic_lnu_dtype = self._out_dtypes.get("cosmic_sed")
         cosmic_fnu_dtype = self._out_dtypes.get("observed_cosmic_sed")
-        for component in self.cosmic_lnus:
-            for label, spectra in self.cosmic_lnus[component].items():
+        for component in self.io_buffers.cosmic_lnus:
+            for label, spectra in self.io_buffers.cosmic_lnus[
+                component
+            ].items():
                 for spec_type, spec in spectra.items():
                     spec = unyt_array(spec)
                     if cosmic_lnu_dtype is not None:
                         spec = spec.astype(cosmic_lnu_dtype, copy=False)
-                    self.cosmic_lnus[component][label][spec_type] = spec
-        for component in self.cosmic_fnus:
-            for label, spectra in self.cosmic_fnus[component].items():
+                    self.io_buffers.cosmic_lnus[component][label][
+                        spec_type
+                    ] = spec
+        for component in self.io_buffers.cosmic_fnus:
+            for label, spectra in self.io_buffers.cosmic_fnus[
+                component
+            ].items():
                 for spec_type, spec in spectra.items():
                     spec = unyt_array(spec)
                     if cosmic_fnu_dtype is not None:
                         spec = spec.astype(cosmic_fnu_dtype, copy=False)
-                    self.cosmic_fnus[component][label][spec_type] = spec
-
-        # Convert the lists of luminosities to unyt arrays
-        for spec_type, phot in self.luminosities["Galaxy"].items():
-            for filt, lnu in phot.items():
-                self.luminosities["Galaxy"][spec_type][filt] = unyt_array(lnu)
-        for spec_type, phot in self.luminosities["Stars"].items():
-            for filt, lnu in phot.items():
-                self.luminosities["Stars"][spec_type][filt] = unyt_array(lnu)
-        for spec_type, phot in self.luminosities["BlackHole"].items():
-            for filt, lnu in phot.items():
-                self.luminosities["BlackHole"][spec_type][filt] = unyt_array(
-                    lnu
-                )
-
-        # Convert the lists of fluxes to unyt arrays
-        for spec_type, phot in self.fluxes["Galaxy"].items():
-            for filt, fnu in phot.items():
-                self.fluxes["Galaxy"][spec_type][filt] = unyt_array(fnu)
-        for spec_type, phot in self.fluxes["Stars"].items():
-            for filt, fnu in phot.items():
-                self.fluxes["Stars"][spec_type][filt] = unyt_array(fnu)
-        for spec_type, phot in self.fluxes["BlackHole"].items():
-            for filt, fnu in phot.items():
-                self.fluxes["BlackHole"][spec_type][filt] = unyt_array(fnu)
-
-        # Convert the lists of line luminosities and continua to unyt arrays
-        for spec_type, lines in self.line_lums["Galaxy"].items():
-            self.line_lums["Galaxy"][spec_type] = unyt_array(lines)
-        for spec_type, conts in self.line_cont_lums["Galaxy"].items():
-            self.line_cont_lums["Galaxy"][spec_type] = unyt_array(conts)
-        for spec_type, lines in self.line_lums["Stars"].items():
-            self.line_lums["Stars"][spec_type] = unyt_array(lines)
-        for spec_type, conts in self.line_cont_lums["Stars"].items():
-            self.line_cont_lums["Stars"][spec_type] = unyt_array(conts)
-        for spec_type, lines in self.line_lums["BlackHole"].items():
-            self.line_lums["BlackHole"][spec_type] = unyt_array(lines)
-        for spec_type, conts in self.line_cont_lums["BlackHole"].items():
-            self.line_cont_lums["BlackHole"][spec_type] = unyt_array(conts)
-
-        # Convert the lists of line fluxes and continua to unyt arrays
-        for spec_type, fluxes in self.line_fluxes["Galaxy"].items():
-            self.line_fluxes["Galaxy"][spec_type] = unyt_array(fluxes)
-        for spec_type, conts in self.line_cont_fluxes["Galaxy"].items():
-            self.line_cont_fluxes["Galaxy"][spec_type] = unyt_array(conts)
-        for spec_type, fluxes in self.line_fluxes["Stars"].items():
-            self.line_fluxes["Stars"][spec_type] = unyt_array(fluxes)
-        for spec_type, conts in self.line_cont_fluxes["Stars"].items():
-            self.line_cont_fluxes["Stars"][spec_type] = unyt_array(conts)
-        for spec_type, fluxes in self.line_fluxes["BlackHole"].items():
-            self.line_fluxes["BlackHole"][spec_type] = unyt_array(fluxes)
-        for spec_type, conts in self.line_cont_fluxes["BlackHole"].items():
-            self.line_cont_fluxes["BlackHole"][spec_type] = unyt_array(conts)
-
-        # Convert the list of observed line wavelengths to a unyt array
-        self.line_obs_lams = unyt_array(self.line_obs_lams)
-
-        # Convert the lists of luminosity images to unyt arrays
-        for inst_label, inst_data in self.images_lum["Galaxy"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_lum["Galaxy"][inst_label][spec_type][f] = (
-                        unyt_array(img)
-                    )
-        for inst_label, inst_data in self.images_lum["Stars"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_lum["Stars"][inst_label][spec_type][f] = (
-                        unyt_array(img)
-                    )
-        for inst_label, inst_data in self.images_lum["BlackHole"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_lum["BlackHole"][inst_label][spec_type][f] = (
-                        unyt_array(img)
-                    )
-
-        # Convert the lists of flux images to unyt arrays
-        for inst_label, inst_data in self.images_flux["Galaxy"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_flux["Galaxy"][inst_label][spec_type][f] = (
-                        unyt_array(img)
-                    )
-        for inst_label, inst_data in self.images_flux["Stars"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_flux["Stars"][inst_label][spec_type][f] = (
-                        unyt_array(img)
-                    )
-        for inst_label, inst_data in self.images_flux["BlackHole"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_flux["BlackHole"][inst_label][spec_type][f] = (
-                        unyt_array(img)
-                    )
-
-        # Convert the lists of psf luminosity images to unyt arrays
-        for inst_label, inst_data in self.images_lum_psf["Galaxy"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_lum_psf["Galaxy"][inst_label][spec_type][f] = (
-                        unyt_array(img)
-                    )
-        for inst_label, inst_data in self.images_lum_psf["Stars"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_lum_psf["Stars"][inst_label][spec_type][f] = (
-                        unyt_array(img)
-                    )
-        for inst_label, inst_data in self.images_lum_psf["BlackHole"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_lum_psf["BlackHole"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-
-        # Convert the lists of psf flux images to unyt arrays
-        for inst_label, inst_data in self.images_flux_psf["Galaxy"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_flux_psf["Galaxy"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-        for inst_label, inst_data in self.images_flux_psf["Stars"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_flux_psf["Stars"][inst_label][spec_type][f] = (
-                        unyt_array(img)
-                    )
-        for inst_label, inst_data in self.images_flux_psf["BlackHole"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_flux_psf["BlackHole"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-
-        # Convert the lists of noise luminosity images to unyt arrays
-        for inst_label, inst_data in self.images_lum_noise["Galaxy"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_lum_noise["Galaxy"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-        for inst_label, inst_data in self.images_lum_noise["Stars"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_lum_noise["Stars"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-        for inst_label, inst_data in self.images_lum_noise[
-            "BlackHole"
-        ].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_lum_noise["BlackHole"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-
-        # Convert the lists of noise flux images to unyt arrays
-        for inst_label, inst_data in self.images_flux_noise["Galaxy"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_flux_noise["Galaxy"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-        for inst_label, inst_data in self.images_flux_noise["Stars"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_flux_noise["Stars"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-        for inst_label, inst_data in self.images_flux_noise[
-            "BlackHole"
-        ].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.images_flux_noise["BlackHole"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-
-        # Convert the lists of luminosity line maps to unyt arrays
-        for inst_label, inst_data in self.line_maps_lum["Galaxy"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_lum["Galaxy"][inst_label][spec_type][f] = (
-                        unyt_array(img)
-                    )
-        for inst_label, inst_data in self.line_maps_lum["Stars"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_lum["Stars"][inst_label][spec_type][f] = (
-                        unyt_array(img)
-                    )
-        for inst_label, inst_data in self.line_maps_lum["BlackHole"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_lum["BlackHole"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-
-        # Convert the lists of flux line maps to unyt arrays
-        for inst_label, inst_data in self.line_maps_flux["Galaxy"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_flux["Galaxy"][inst_label][spec_type][f] = (
-                        unyt_array(img)
-                    )
-        for inst_label, inst_data in self.line_maps_flux["Stars"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_flux["Stars"][inst_label][spec_type][f] = (
-                        unyt_array(img)
-                    )
-        for inst_label, inst_data in self.line_maps_flux["BlackHole"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_flux["BlackHole"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-
-        # Convert the lists of psf luminosity line maps to unyt arrays
-        for inst_label, inst_data in self.line_maps_lum_psf["Galaxy"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_lum_psf["Galaxy"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-        for inst_label, inst_data in self.line_maps_lum_psf["Stars"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_lum_psf["Stars"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-        for inst_label, inst_data in self.line_maps_lum_psf[
-            "BlackHole"
-        ].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_lum_psf["BlackHole"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-
-        # Convert the lists of psf flux line maps to unyt arrays
-        for inst_label, inst_data in self.line_maps_flux_psf["Galaxy"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_flux_psf["Galaxy"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-        for inst_label, inst_data in self.line_maps_flux_psf["Stars"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_flux_psf["Stars"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-        for inst_label, inst_data in self.line_maps_flux_psf[
-            "BlackHole"
-        ].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_flux_psf["BlackHole"][inst_label][
+                    self.io_buffers.cosmic_fnus[component][label][
                         spec_type
-                    ][f] = unyt_array(img)
+                    ] = spec
 
-        # Convert the lists of noise luminosity line maps to unyt arrays
-        for inst_label, inst_data in self.line_maps_lum_noise[
-            "Galaxy"
-        ].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_lum_noise["Galaxy"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-        for inst_label, inst_data in self.line_maps_lum_noise["Stars"].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_lum_noise["Stars"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-        for inst_label, inst_data in self.line_maps_lum_noise[
-            "BlackHole"
-        ].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_lum_noise["BlackHole"][inst_label][
-                        spec_type
-                    ][f] = unyt_array(img)
-
-        # Convert the lists of noise flux line maps to unyt arrays
-        for inst_label, inst_data in self.line_maps_flux_noise[
-            "Galaxy"
-        ].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_flux_noise["Galaxy"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-        for inst_label, inst_data in self.line_maps_flux_noise[
-            "Stars"
-        ].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_flux_noise["Stars"][inst_label][spec_type][
-                        f
-                    ] = unyt_array(img)
-        for inst_label, inst_data in self.line_maps_flux_noise[
-            "BlackHole"
-        ].items():
-            for spec_type, imgs in inst_data.items():
-                for f, img in imgs.items():
-                    self.line_maps_flux_noise["BlackHole"][inst_label][
-                        spec_type
-                    ][f] = unyt_array(img)
-
-        # Convert the lists of extra analysis results to unyt arrays
-        # Unlike the previous data we need to do some checks here to ensure
-        # that the data is in a consistent format. This is because the user
-        # can return any type of data from their analysis functions.
-        for key, res in self._analysis_results.items():
-            # Ensure the data of all results is in the same format.
-            types = set([type(r) for r in res])
-            if len(types) > 1:
-                raise exceptions.BadResult(
-                    "All results from extra analysis functions must be "
-                    f"of the same type. Got: {set(types)}"
-                )
-
-            # Combine the list of results into a dict of unyt arrays or a
-            # single unyt array. This will simply return a unyt array if we
-            # hand a list of values
-            combined_data = combine_list_of_dicts(res)
-
-            # Store the data
-            self._analysis_results[key] = combined_data
+        # Convert the lists of extra analysis results to unyt arrays. The
+        # same step also happens before each flush; here it handles any
+        # galaxies left in memory at the end of the run.
+        self.io_buffers.combine_analysis_results()
 
         self._took(start, "Cleaning outputs")
 
-    def _first_from_any_rank(self, value, all_ranks=False):
-        """Return the first value which isn't None on any rank.
-
-        This is used for values only known on ranks with galaxies (e.g. the
-        line wavelengths), which may not include rank 0.
-
-        Args:
-            value (object):
-                This rank's value (None if this rank doesn't have it).
-            all_ranks (bool):
-                If True, every rank gets the value, otherwise only rank 0
-                does (the other ranks get None).
-
-        Returns:
-            object:
-                The first value which isn't None, in rank order, or None if
-                no rank has one.
-        """
-        # Without MPI this rank's value is the only one
-        if not self.using_mpi:
-            return value
-
-        # Collect every rank's value where it's needed
-        if all_ranks:
-            values = self.comm.allgather(value)
-        else:
-            values = self.comm.gather(value, root=0)
-            if self.rank != 0:
-                return None
-
-        return next((val for val in values if val is not None), None)
-
     @timed("Pipeline.write")
-    def write(self, outpath, verbose=None):
+    def write(self, outpath=None, verbose=None):
         """Write what we have produced to a HDF5 file.
 
         Any get_* methods that have been called will have their results written
@@ -5683,12 +5670,46 @@ class Pipeline:
         get_observed_spectra, which will have run get_spectra, but the results
         from get_spectra and get_observed_spectra will have been discarded.
 
+        If outputs were flushed to file while running, the remaining galaxies
+        are appended to that file and the data that isn't per galaxy is
+        written, completing it.
+
         Args:
-            outpath (str):
-                The path to the HDF5 file to write.
+            outpath (str, optional):
+                The path to the HDF5 file to write. Defaults to the outpath
+                given to the Pipeline (or an earlier call to write). This
+                can't differ from the path outputs were flushed to.
             verbose (bool, optional):
                 If set, override the Pipeline verbose setting.
+
+        Raises:
+            InconsistentArguments:
+                If no path was given here or to the Pipeline, if the path
+                differs from the one outputs were flushed to, or if flushed
+                outputs have already been written.
         """
+        # The flushed galaxies are no longer held on the Pipeline, so we
+        # can't write them a second time (checked before touching the path
+        # so a refused write leaves the writer pointing at the real file)
+        if self.io_buffers.flushing and self.io_helper.finalised:
+            raise exceptions.InconsistentArguments(
+                "The outputs were flushed to file while running and have "
+                "already been written, they cannot be written again."
+            )
+
+        # Point the writer at the path if we were given one (this is an
+        # error if we've already flushed outputs to a different path)
+        if outpath is not None:
+            self.io_helper.outpath = outpath
+
+        # We have to have a path from somewhere (checked before running so
+        # we don't run only to fail)
+        if self.io_helper.outpath is None:
+            raise exceptions.InconsistentArguments(
+                "No outpath given to write to. Pass one to write or the "
+                "Pipeline."
+            )
+
         # Ensure we have run the pipeline (this is mostly useful to help with
         # running old pipelines that don't call run before write)
         if not self._analysis_complete:
@@ -5699,588 +5720,107 @@ class Pipeline:
 
         write_start = time.perf_counter()
 
-        # Get an instance of the HDF5 file writer
-        self.io_helper = PipelineIO(
-            outpath,
-            self.comm,
-            self.n_galaxies_local,
-            self._start_time,
-            verbose if verbose is not None else self.verbose,
-        )
+        # Apply any verbosity override to the writer
+        self.io_helper.verbose = self.verbose if verbose is None else verbose
 
-        # Write out the metadata
-        self.io_helper.create_file_with_metadata(
-            self.instruments,
-            self.emission_model,
-            include_lines=self._write_lines or self._write_flux_lines,
-        )
+        # If we flushed outputs while running the file already exists and
+        # holds the flushed galaxies, so we append the rest. Otherwise, we
+        # start a new file.
+        if not self.io_buffers.flushing:
+            self._create_output_file()
 
-        # In MPI land we need to collect together the galaxy counts on each
-        # rank to make the indices for each rank consistent
-        if self.using_mpi:
-            galaxy_counts = self.comm.allgather(self.n_galaxies_local)
-            galaxy_stars = np.cumsum(galaxy_counts) - galaxy_counts
-            galaxy_ends = np.cumsum(galaxy_counts) - 1
-            galaxy_indices = np.arange(
-                galaxy_stars[self.rank],
-                galaxy_ends[self.rank] + 1,
-            )
-        else:
-            galaxy_indices = None
-
-        # Write the SFZHs and SFHs
-        if self._write_sfzh:
-            self.io_helper.write_data(
-                self.sfzhs,
-                "Galaxies/Stars/SFZH",
-                galaxy_indices,
-            )
-        if self._write_sfh:
-            self.io_helper.write_data(
-                self.sfhs,
-                "Galaxies/Stars/SFH",
-                galaxy_indices,
-            )
-
-        # Write spectral luminosity densities
-        if self._write_lnu_spectra:
-            self.io_helper.write_data(
-                self.lnu_spectra["Galaxy"],
-                "Galaxies/Spectra/SpectralLuminosityDensities",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.lnu_spectra["Stars"],
-                "Galaxies/Stars/Spectra/SpectralLuminosityDensities",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.lnu_spectra["BlackHole"],
-                "Galaxies/BlackHoles/Spectra/SpectralLuminosityDensities",
-                galaxy_indices,
-            )
-
-        # Write spectral flux densities
-        if self._write_fnu_spectra:
-            self.io_helper.write_data(
-                self.fnu_spectra["Galaxy"],
-                "Galaxies/Spectra/SpectralFluxDensities",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.fnu_spectra["Stars"],
-                "Galaxies/Stars/Spectra/SpectralFluxDensities",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.fnu_spectra["BlackHole"],
-                "Galaxies/BlackHoles/Photometry/SpectralFluxDensities",
-                galaxy_indices,
-            )
-
-        # Write rest frame spectroscopy
-        if self._write_spectroscopy_lnu:
-            self.io_helper.write_data(
-                self.spectroscopy_lnu["Galaxy"],
-                "Galaxies/Spectroscopy/SpectralLuminosityDensities",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.spectroscopy_lnu["Stars"],
-                "Galaxies/Stars/Spectroscopy/SpectralLuminosityDensities",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.spectroscopy_lnu["BlackHole"],
-                "Galaxies/BlackHoles/Spectroscopy/SpectralLuminosityDensities",
-                galaxy_indices,
-            )
-
-        # Write observer frame spectroscopy
-        if self._write_spectroscopy_fnu:
-            self.io_helper.write_data(
-                self.spectroscopy_fnu["Galaxy"],
-                "Galaxies/Spectroscopy/SpectralFluxDensities",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.spectroscopy_fnu["Stars"],
-                "Galaxies/Stars/Spectroscopy/SpectralFluxDensities",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.spectroscopy_fnu["BlackHole"],
-                "Galaxies/BlackHoles/Spectroscopy/SpectralFluxDensities",
-                galaxy_indices,
-            )
-
-        # Write rest frame data cubes
-        if self._write_lnu_data_cubes:
-            self.io_helper.write_data(
-                self.lnu_data_cubes["Galaxy"],
-                "Galaxies/DataCubes/SpectralLuminosityDensities",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.lnu_data_cubes["Stars"],
-                "Galaxies/Stars/DataCubes/SpectralLuminosityDensities",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.lnu_data_cubes["BlackHole"],
-                "Galaxies/BlackHoles/DataCubes/SpectralLuminosityDensities",
-                galaxy_indices,
-            )
-
-        # Write observer frame data cubes
-        if self._write_fnu_data_cubes:
-            self.io_helper.write_data(
-                self.fnu_data_cubes["Galaxy"],
-                "Galaxies/DataCubes/SpectralFluxDensities",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.fnu_data_cubes["Stars"],
-                "Galaxies/Stars/DataCubes/SpectralFluxDensities",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.fnu_data_cubes["BlackHole"],
-                "Galaxies/BlackHoles/DataCubes/SpectralFluxDensities",
-                galaxy_indices,
-            )
-
-        # Write cosmic spectral luminosity densities
-        if self._write_cosmic_lnu:
-            self.io_helper.write_data(
-                self.cosmic_lnus["Galaxy"],
-                "CosmicSED/Galaxy/SpectralLuminosityDensities",
-            )
-            self.io_helper.write_data(
-                self.cosmic_lnus["Stars"],
-                "CosmicSED/Stars/SpectralLuminosityDensities",
-            )
-            self.io_helper.write_data(
-                self.cosmic_lnus["BlackHole"],
-                "CosmicSED/BlackHoles/SpectralLuminosityDensities",
-            )
-
-        # Write cosmic spectral flux densities
-        if self._write_cosmic_fnu:
-            self.io_helper.write_data(
-                self.cosmic_fnus["Galaxy"],
-                "CosmicSED/Galaxy/SpectralFluxDensities",
-            )
-            self.io_helper.write_data(
-                self.cosmic_fnus["Stars"],
-                "CosmicSED/Stars/SpectralFluxDensities",
-            )
-            self.io_helper.write_data(
-                self.cosmic_fnus["BlackHole"],
-                "CosmicSED/BlackHoles/SpectralFluxDensities",
-            )
-
-        # Write photometric luminosities
-        if self._write_luminosities:
-            self.io_helper.write_data(
-                self.luminosities["Galaxy"],
-                "Galaxies/Photometry/Luminosities",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.luminosities["Stars"],
-                "Galaxies/Stars/Photometry/Luminosities",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.luminosities["BlackHole"],
-                "Galaxies/BlackHoles/Photometry/Luminosities",
-                galaxy_indices,
-            )
-
-        # Write photometric fluxes
-        if self._write_fluxes:
-            self.io_helper.write_data(
-                self.fluxes["Galaxy"],
-                "Galaxies/Photometry/Fluxes",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.fluxes["Stars"],
-                "Galaxies/Stars/Photometry/Fluxes",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.fluxes["BlackHole"],
-                "Galaxies/BlackHoles/Photometry/Fluxes",
-                galaxy_indices,
-            )
-
-        # Write emission line luminosities
-        if self._write_lines:
-            self.io_helper.write_data(
-                self.line_lums["Galaxy"],
-                "Galaxies/Lines/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_lums["Stars"],
-                "Galaxies/Stars/Lines/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_lums["BlackHole"],
-                "Galaxies/BlackHoles/Lines/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_cont_lums["Galaxy"],
-                "Galaxies/Lines/Continuum",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_cont_lums["Stars"],
-                "Galaxies/Stars/Lines/Continuum",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_cont_lums["BlackHole"],
-                "Galaxies/BlackHoles/Lines/Continuum",
-                galaxy_indices,
-            )
-
-        # Write the line IDs and rest frame wavelengths shared by the line
-        # luminosities and fluxes
-        if self._write_lines or self._write_flux_lines:
-            self.io_helper.write_data(
-                self.line_ids if self.rank == 0 else None,
-                "Lines/IDs",
-                root=0,
-            )
-
-            # Rank 0 may have no galaxies (and so no wavelengths), so take
-            # them from any rank which has them
-            self.io_helper.write_data(
-                self._first_from_any_rank(self.line_lams),
-                "Lines/Wavelengths",
-                root=0,
-            )
-
-        # Write observed emission line fluxes
-        if self._write_flux_lines:
-            self.io_helper.write_data(
-                self.line_fluxes["Galaxy"],
-                "Galaxies/Lines/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_fluxes["Stars"],
-                "Galaxies/Stars/Lines/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_fluxes["BlackHole"],
-                "Galaxies/BlackHoles/Lines/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_cont_fluxes["Galaxy"],
-                "Galaxies/Lines/ContinuumFlux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_cont_fluxes["Stars"],
-                "Galaxies/Stars/Lines/ContinuumFlux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_cont_fluxes["BlackHole"],
-                "Galaxies/BlackHoles/Lines/ContinuumFlux",
-                galaxy_indices,
-            )
-
-            # Ranks without galaxies have no wavelengths to infer the shape
-            # from, so take the trailing shape, dtype and units from a rank
-            # with galaxies and write an empty dataset to match
-            if self.using_mpi:
-                # Share the properties of the wavelengths on each rank with
-                # galaxies
-                obs_props = None
-                if len(self.line_obs_lams) > 0:
-                    obs_props = (
-                        self.line_obs_lams.shape[1:],
-                        self.line_obs_lams.dtype,
-                        str(self.line_obs_lams.units),
-                    )
-                obs_props = self._first_from_any_rank(
-                    obs_props, all_ranks=True
+        # Write the per-galaxy data, unless an earlier attempt that failed
+        # later on already appended it to the flushed file
+        if not self.io_helper.galaxy_outputs_written:
+            # A checkpointed run has already flushed every galaxy to its
+            # segments, so merge those into the file instead
+            if self._checkpointing:
+                checkpoint.merge_segments(
+                    self._segments, self.io_helper.filepath
                 )
+            else:
+                self._write_galaxy_outputs()
+            self.io_helper.galaxy_outputs_written = True
 
-                # Replace our empty wavelengths with an empty array of the
-                # right shape
-                if len(self.line_obs_lams) == 0 and obs_props is not None:
-                    trailing, dtype, units = obs_props
-                    self.line_obs_lams = unyt_array(
-                        np.zeros((0, *trailing), dtype=dtype), units
-                    )
+        # Write the data that isn't per galaxy
+        self._write_global_outputs()
 
-            self.io_helper.write_data(
-                self.line_obs_lams,
-                "Galaxies/Lines/ObservedWavelengths",
-                galaxy_indices,
-            )
+        # We have now written both the galaxy outputs and the global data.
+        # A flushed file cannot be written again: its earlier galaxies no
+        # longer live on the Pipeline for a second pass.
+        self.io_helper.finalised = True
 
-        # Write luminosity images
-        if self._write_images_lum:
-            self.io_helper.write_data(
-                self.images_lum["Galaxy"],
-                "Galaxies/Images/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.images_lum["Stars"],
-                "Galaxies/Stars/Images/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.images_lum["BlackHole"],
-                "Galaxies/BlackHoles/Images/Luminosity",
-                galaxy_indices,
-            )
-
-        # Write PSF luminosity images
-        if self._write_images_lum_psf:
-            self.io_helper.write_data(
-                self.images_lum_psf["Galaxy"],
-                "Galaxies/PSFImages/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.images_lum_psf["Stars"],
-                "Galaxies/Stars/PSFImages/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.images_lum_psf["BlackHole"],
-                "Galaxies/BlackHoles/PSFImages/Luminosity",
-                galaxy_indices,
-            )
-
-        # Write noise luminosity images
-        if self._write_images_lum_noise:
-            self.io_helper.write_data(
-                self.images_lum_noise["Galaxy"],
-                "Galaxies/NoiseImages/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.images_lum_noise["Stars"],
-                "Galaxies/Stars/NoiseImages/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.images_lum_noise["BlackHole"],
-                "Galaxies/BlackHoles/NoiseImages/Luminosity",
-                galaxy_indices,
-            )
-
-        # Write flux images
-        if self._write_images_flux:
-            self.io_helper.write_data(
-                self.images_flux["Galaxy"],
-                "Galaxies/Images/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.images_flux["Stars"],
-                "Galaxies/Stars/Images/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.images_flux["BlackHole"],
-                "Galaxies/BlackHoles/Images/Flux",
-                galaxy_indices,
-            )
-
-        # Write PSF flux images
-        if self._write_images_flux_psf:
-            self.io_helper.write_data(
-                self.images_flux_psf["Galaxy"],
-                "Galaxies/PSFImages/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.images_flux_psf["Stars"],
-                "Galaxies/Stars/PSFImages/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.images_flux_psf["BlackHole"],
-                "Galaxies/BlackHoles/PSFImages/Flux",
-                galaxy_indices,
-            )
-
-        # Write noise flux images
-        if self._write_images_flux_noise:
-            self.io_helper.write_data(
-                self.images_flux_noise["Galaxy"],
-                "Galaxies/NoiseImages/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.images_flux_noise["Stars"],
-                "Galaxies/Stars/NoiseImages/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.images_flux_noise["BlackHole"],
-                "Galaxies/BlackHoles/NoiseImages/Flux",
-                galaxy_indices,
-            )
-
-        # Write luminosity line maps
-        if self._write_line_maps_lum:
-            self.io_helper.write_data(
-                self.line_maps_lum["Galaxy"],
-                "Galaxies/LineMaps/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_maps_lum["Stars"],
-                "Galaxies/Stars/LineMaps/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_maps_lum["BlackHole"],
-                "Galaxies/BlackHoles/LineMaps/Luminosity",
-                galaxy_indices,
-            )
-
-        # Write PSF luminosity line maps
-        if self._write_line_maps_lum_psf:
-            self.io_helper.write_data(
-                self.line_maps_lum_psf["Galaxy"],
-                "Galaxies/PSFLineMaps/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_maps_lum_psf["Stars"],
-                "Galaxies/Stars/PSFLineMaps/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_maps_lum_psf["BlackHole"],
-                "Galaxies/BlackHoles/PSFLineMaps/Luminosity",
-                galaxy_indices,
-            )
-
-        # Write noise luminosity line maps
-        if self._write_line_maps_lum_noise:
-            self.io_helper.write_data(
-                self.line_maps_lum_noise["Galaxy"],
-                "Galaxies/NoiseLineMaps/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_maps_lum_noise["Stars"],
-                "Galaxies/Stars/NoiseLineMaps/Luminosity",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_maps_lum_noise["BlackHole"],
-                "Galaxies/BlackHoles/NoiseLineMaps/Luminosity",
-                galaxy_indices,
-            )
-
-        # Write flux line maps
-        if self._write_line_maps_flux:
-            self.io_helper.write_data(
-                self.line_maps_flux["Galaxy"],
-                "Galaxies/LineMaps/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_maps_flux["Stars"],
-                "Galaxies/Stars/LineMaps/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_maps_flux["BlackHole"],
-                "Galaxies/BlackHoles/LineMaps/Flux",
-                galaxy_indices,
-            )
-
-        # Write PSF flux line maps
-        if self._write_line_maps_flux_psf:
-            self.io_helper.write_data(
-                self.line_maps_flux_psf["Galaxy"],
-                "Galaxies/PSFLineMaps/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_maps_flux_psf["Stars"],
-                "Galaxies/Stars/PSFLineMaps/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_maps_flux_psf["BlackHole"],
-                "Galaxies/BlackHoles/PSFLineMaps/Flux",
-                galaxy_indices,
-            )
-
-        # Write noise flux line maps
-        if self._write_line_maps_flux_noise:
-            self.io_helper.write_data(
-                self.line_maps_flux_noise["Galaxy"],
-                "Galaxies/NoiseLineMaps/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_maps_flux_noise["Stars"],
-                "Galaxies/Stars/NoiseLineMaps/Flux",
-                galaxy_indices,
-            )
-            self.io_helper.write_data(
-                self.line_maps_flux_noise["BlackHole"],
-                "Galaxies/BlackHoles/NoiseLineMaps/Flux",
-                galaxy_indices,
-            )
-
-        # Write out the extra analysis results
-        for key, res in self._analysis_results.items():
-            self.io_helper.write_data(
-                res,
-                f"Galaxies/{key}",
-                galaxy_indices,
-            )
-
-        # Write the axes the SFZHs and SFHs are binned on
-        if self._write_sfzh:
-            op_kwargs = self._operation_kwargs.get_unique_kwargs("get_sfzh")
-            self.io_helper.write_data(
-                np.asarray(op_kwargs["log10ages"]) if self.rank == 0 else None,
-                "Galaxies/Stars/SFZHAxes/Log10Ages",
-                root=0,
-            )
-            self.io_helper.write_data(
-                np.asarray(op_kwargs["metallicities"])
-                if self.rank == 0
-                else None,
-                "Galaxies/Stars/SFZHAxes/Metallicities",
-                root=0,
-            )
-        if self._write_sfh:
-            op_kwargs = self._operation_kwargs.get_unique_kwargs("get_sfh")
-            self.io_helper.write_data(
-                np.asarray(op_kwargs["log10ages"]) if self.rank == 0 else None,
-                "Galaxies/Stars/SFHAxes/Log10Ages",
-                root=0,
-            )
+        # The output file is complete, so the run no longer needs its
+        # segments or checkpoints
+        if self._checkpointing:
+            ckpt = checkpoint.checkpoint_path(self.io_helper.filepath)
+            for path in [
+                *(path for path, _ in self._segments),
+                *self._stale_segments,
+                ckpt,
+                f"{ckpt}.prev",
+            ]:
+                if os.path.exists(path):
+                    os.remove(path)
 
         self._took(write_start, "Writing data")
 
         # Totally done!
         self._say_goodbye()
+
+    def _write_global_outputs(self):
+        """Write the data that isn't per galaxy to file.
+
+        This is only written once, at the end of the run. These writes are
+        collective when using MPI.
+        """
+        # Only the outputs we were asked for are written (the flags
+        # requesting each output are stored on the Pipeline)
+        requested = {
+            name
+            for name, (flags, _) in self.io_buffers.GLOBAL_OUTPUTS.items()
+            if any(getattr(self, flag) for flag in flags)
+        }
+        self.io_helper.write_global_outputs(requested)
+
+    def _create_output_file(self):
+        """Create the output file (one per rank when using MPI).
+
+        This is a collective operation.
+        """
+        # Create the file and write out the metadata
+        self.io_helper.create_file_with_metadata(
+            self.n_galaxies_local,
+            self.instruments,
+            self.emission_model,
+            include_lines=self._write_lines or self._write_flux_lines,
+            rng_seed=self.rng_seed,
+        )
+
+    @property
+    def _requested_galaxy_outputs(self):
+        """Return the names of the per-galaxy outputs we were asked for.
+
+        Returns:
+            set:
+                The names of the requested outputs (keys of
+                PipelineIOBuffers.GALAXY_OUTPUTS).
+        """
+        # The flag requesting each output is stored on the Pipeline
+        return {
+            name
+            for name, (flag, _) in self.io_buffers.GALAXY_OUTPUTS.items()
+            if getattr(self, flag)
+        }
+
+    def _write_galaxy_outputs(self):
+        """Write the per-galaxy data held in memory to file.
+
+        On each call the data is appended to anything written by earlier
+        calls (i.e. earlier flushes).
+        """
+        # Only the outputs we were asked for are written
+        self.io_helper.write_galaxy_outputs(self._requested_galaxy_outputs)
 
     def combine_files(self):
         """Combine individual rank files into a single file.
@@ -6301,7 +5841,7 @@ class Pipeline:
             return
 
         # Ensure we have written the data
-        if self.io_helper is None:
+        if not self.io_helper.finalised:
             raise exceptions.PipelineNotReady(
                 "Cannot combine files before writing data! Call write first."
             )
@@ -6333,7 +5873,7 @@ class Pipeline:
             return
 
         # Ensure we have written the data
-        if self.io_helper is None:
+        if not self.io_helper.finalised:
             raise exceptions.PipelineNotReady(
                 "Cannot combine files before writing data! Call write first."
             )

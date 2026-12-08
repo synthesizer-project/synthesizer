@@ -41,7 +41,7 @@ import numpy as np
 from unyt import Msun, yr
 
 from synthesizer import exceptions
-from synthesizer.load_data.utils import split_age_bins
+from synthesizer.load_data.utils import cic_matrix, split_age_bins
 from synthesizer.parametric.galaxy import Galaxy as ParametricGalaxy
 from synthesizer.parametric.stars import Stars as ParametricStars
 from synthesizer.particle.galaxy import Galaxy as ParticleGalaxy
@@ -159,6 +159,10 @@ def load_SHARK(
         # Ages of the bin edges, oldest first, ending at the output
         age_edges = np.append(hi[: delta_t.size], 0.0)
 
+        # Each grid metallicity is a single value (a zero width bin)
+        log10zs = np.log10(grid.metallicities)
+        metal_edges = np.repeat(grid.metallicities, 2)
+
     if verbose:
         print(
             f"Loading {gal_ids.size} galaxies "
@@ -183,19 +187,21 @@ def load_SHARK(
                 star_component=tags[keep],
             )
         else:
-            # Each bin's metallicity is a single value (a zero width bin)
-            # shared by every component; Z = 0 clamps to the lowest grid
-            # metallicity
-            zs, iz = np.unique(z[keep], return_inverse=True)
-            masses = np.zeros((ncomp * delta_t.size, 2 * zs.size - 1))
-            masses[np.flatnonzero(keep), 2 * iz] = m[keep]
+            # Spread each bin's metallicity onto the grid metallicities
+            # (exactly as the bin in cell weights spread a single value), so
+            # the bins only need the grid's metallicities; Z = 0 clamps to
+            # the lowest grid metallicity
+            with np.errstate(divide="ignore"):
+                zw = cic_matrix(np.log10(z[keep]), log10zs)
+            masses = np.zeros((ncomp * delta_t.size, 2 * log10zs.size - 1))
+            masses[np.flatnonzero(keep), ::2] = m[keep, None] * zw
             stars = ParametricStars.from_binned(
-                grid.log10ages,
-                grid.metallicities,
                 age_edges,
-                np.repeat(zs, 2),
+                metal_edges,
                 masses.reshape(ncomp, delta_t.size, -1),
                 names=list(components),
+                log10ages=grid.log10ages,
+                metallicities=grid.metallicities,
             )
 
         galaxy_cls = (

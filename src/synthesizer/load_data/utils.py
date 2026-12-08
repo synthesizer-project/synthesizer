@@ -19,6 +19,8 @@ import math
 
 import numpy as np
 
+from synthesizer.utils.operation_timers import timed
+
 
 def cast_component_dtype(component, dtype):
     """Cast floating-point arrays in component input data to one dtype.
@@ -132,6 +134,84 @@ def split_age_bins(lo, hi, grid_ages):
         mid.append(0.5 * (cuts[1:] + cuts[:-1]))
         frac.append(np.diff(cuts) / (c - a) if c > a else [1.0])
     return np.concatenate(bin_index), np.concatenate(mid), np.concatenate(frac)
+
+
+@timed("bin_overlap_matrix")
+def bin_overlap_matrix(lo, hi, log10_grid_ages):
+    """Fraction of each top-hat age bin given to each grid age.
+
+    The bins are spread onto the grid ages with the bin in cell (BIC)
+    approach, exactly as ``parametric.Stars`` spreads its bins: mass is
+    uniform within a bin and each grid age gets the mean of its (log10 age)
+    linear hat function over the bin. Mass beyond the grid is kept on the
+    end points. A bin without a positive width is an instantaneous burst at
+    its lower edge, split between the two grid ages bounding it as in cloud
+    in cell.
+
+    Args:
+        lo (np.ndarray of float):
+            Lower (younger) edge of each bin, in years.
+        hi (np.ndarray of float):
+            Upper (older) edge of each bin, in years.
+        log10_grid_ages (np.ndarray of float):
+            Ascending log10 of the grid ages (in years).
+
+    Returns:
+        np.ndarray of float: (nbin, ngrid) overlap fractions.
+
+    Raises:
+        ValueError:
+            If lo and hi have different lengths.
+    """
+    # Imported here to avoid importing the extension at module load
+    from synthesizer.extensions.parametric_spectra import (
+        compute_parametric_weights,
+    )
+
+    # The grid ages are a log10 axis and each bin holds a unit mass
+    log10ages = (np.ascontiguousarray(log10_grid_ages, dtype=np.float64),)
+    mass = np.ones((1, 1))
+
+    # The bins needn't share edges, so spread them onto the grid one by one
+    # (a bin without a positive width is a burst at its lower edge)
+    overlap = np.empty((len(lo), len(log10_grid_ages)))
+    for ibin, (lower, upper) in enumerate(zip(lo, hi, strict=True)):
+        overlap[ibin] = compute_parametric_weights(
+            log10ages,
+            (np.array((lower, max(lower, upper)), dtype=np.float64),),
+            mass,
+            (True,),
+            (0,),
+            (1.0,),
+            1,
+            None,
+            ("log10ages",),
+        )
+    return overlap
+
+
+def cic_matrix(values, grid):
+    """Cloud-in-cell weights placing values on an ascending grid.
+
+    Values beyond the grid are clamped to the end points.
+
+    Args:
+        values (np.ndarray of float):
+            The values to place (e.g. log10 metallicities).
+        grid (np.ndarray of float):
+            Ascending grid coordinates.
+
+    Returns:
+        np.ndarray of float: (nvalues, ngrid) weights, each row summing to 1.
+    """
+    x = np.clip(values, grid[0], grid[-1])
+    j = np.clip(np.searchsorted(grid, x, side="right") - 1, 0, grid.size - 2)
+    frac = (x - grid[j]) / (grid[j + 1] - grid[j])
+    weights = np.zeros((x.size, grid.size))
+    rows = np.arange(x.size)
+    weights[rows, j] = 1.0 - frac
+    weights[rows, j + 1] += frac
+    return weights
 
 
 def lookup_age(scale_factor, scale_factors, ages):

@@ -432,6 +432,8 @@ class Particles:
                         "photo_fnu",
                         "spectroscopy_lnu",
                         "spectroscopy_fnu",
+                        "spectroscopy_lsf_lnu",
+                        "spectroscopy_lsf_fnu",
                         "images_lnu",
                         "images_fnu",
                         "images_psf_lnu",
@@ -444,6 +446,8 @@ class Particles:
                         "particle_photo_fnu",
                         "particle_spectroscopy_lnu",
                         "particle_spectroscopy_fnu",
+                        "particle_spectroscopy_lsf_lnu",
+                        "particle_spectroscopy_lsf_fnu",
                         "data_cubes_lnu",
                         "data_cubes_fnu",
                         "model_param_cache",
@@ -551,7 +555,8 @@ class Particles:
             photo_lnu (dict): A dictionary of rest frame broadband
                 luminosities.
         """
-        # Get the labels
+        # Get the labels (a single label is a list of one)
+        limit_to = [limit_to] if isinstance(limit_to, str) else limit_to
         labels = self.particle_spectra.keys() if limit_to is None else limit_to
 
         # Loop over spectra in the component
@@ -593,7 +598,8 @@ class Particles:
         Returns:
             dict: A dictionary of fluxes in each filter in filters.
         """
-        # Get the labels
+        # Get the labels (a single label is a list of one)
+        limit_to = [limit_to] if isinstance(limit_to, str) else limit_to
         labels = self.particle_spectra.keys() if limit_to is None else limit_to
 
         # Loop over spectra in the component
