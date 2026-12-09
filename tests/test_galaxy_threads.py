@@ -333,10 +333,10 @@ def test_threaded_checkpoint_resume_matches_serial(
         np.testing.assert_array_equal(expected[key], found[key], err_msg=key)
 
 
-def test_cosmic_sed_ignores_analysis_changes(
+def test_cosmic_sed_includes_analysis_changes(
     no_gil, test_grid, nebular_emission_model
 ):
-    """Test the cosmic SED uses the galaxy as it was before the analysis.
+    """Test the cosmic SED uses the galaxy as the analysis left it.
 
     Args:
         no_gil (None): Pretends the GIL is disabled.
@@ -371,9 +371,9 @@ def test_cosmic_sed_ignores_analysis_changes(
         pipeline.run()
         cosmic_lnus.append(pipeline.io_buffers.cosmic_lnus)
 
-    # The analysis function must not have changed which galaxies contribute
+    # The analysis function should have moved every galaxy out of range
     assert len(cosmic_lnus[0]["Stars"]) > 0
-    _assert_same(*cosmic_lnus, "cosmic_lnus")
+    assert len(cosmic_lnus[1]["Stars"]) == 0
 
 
 def test_repeated_galaxy_matches_serial(

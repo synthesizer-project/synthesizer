@@ -176,4 +176,6 @@ A few things to be aware of:
 - On a build with the GIL enabled, ``nr_galaxy_threads > 1`` issues a warning and the galaxies are processed serially, since the threads could not run in parallel.
 - Some third party modules re-enable the GIL when imported on a free-threaded build (at the time of writing ``astropy.table``, imported via ``astropy.cosmology``, does this). Run with ``PYTHON_GIL=0`` (or ``python -Xgil=0``) to keep it disabled.
 - Analysis functions added with ``add_analysis_func`` run on the galaxy threads, so they must only modify the galaxy they are passed.
+- Up to ``2 * nr_galaxy_threads`` galaxies are held in memory at once (those being processed and those waiting to be finished), so the memory used by galaxies scales with the number of galaxy threads.
+- Galaxies are finished (their outputs collected) in the order they were added, so a slow galaxy holds up the galaxies behind it until it is done.
 - The per-operation timings reported at the end of a run are summed over the threads, so they are thread time rather than wall clock time.
