@@ -2780,10 +2780,10 @@ class Stars(StarsComponent):
                 otherwise a PerPopulation morphology (None if any population
                 has no morphology).
         """
-        # Keep the morphology only if every population shares it
+        # A morphology every population shares is kept, unless it describes
+        # the populations of each Stars separately (and so must be repeated
+        # for each)
         morphologies = [stars.morphology for stars in populations]
-        # A shared morphology is kept, unless it describes the populations
-        # of each Stars separately (and so must be repeated for each)
         if all(morph is morphologies[0] for morph in morphologies) and (
             len(populations) == 1
             or not isinstance(morphologies[0], PopulationMorphology)

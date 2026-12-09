@@ -447,7 +447,14 @@ class MorphologyBase(ABC):
         if total is None:
             # Nothing in the field of view leaves the grid empty
             total_in_fov = np.sum(density_grid)
-            return density_grid / (total_in_fov if total_in_fov > 0 else 1.0)
+            if total_in_fov <= 0:
+                warn(
+                    f"The {self.__class__.__name__} morphology has no light "
+                    "in the image at this resolution, its emission will be "
+                    "missing from it."
+                )
+                return density_grid
+            return density_grid / total_in_fov
         return density_grid * resolution.value**2 / total
 
     def __str__(self):
@@ -999,10 +1006,6 @@ class Gaussian2DAnnuli(Gaussian2D):
         # holds the mass within that annulus
         norm = np.sum(density_grid)
         if norm == 0:
-            warn(
-                f"Annulus {annulus} contains no pixel centres at this "
-                "resolution, its emission will be missing from the image."
-            )
             norm = 1.0
 
         return density_grid, norm
@@ -1481,10 +1484,6 @@ class Sersic2DAnnuli(Sersic2D):
         # holds the mass within that annulus
         norm = np.sum(density_grid)
         if norm == 0:
-            warn(
-                f"Annulus {annulus} contains no pixel centres at this "
-                "resolution, its emission will be missing from the image."
-            )
             norm = 1.0
 
         return density_grid, norm

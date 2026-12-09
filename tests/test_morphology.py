@@ -1224,9 +1224,22 @@ class TestPixelIntegration:
 
     @staticmethod
     def _exact_gaussian(sx, sy, x0, y0, res, npix):
-        """Return the exact pixel integrals of an axis aligned Gaussian."""
+        """Return the exact pixel integrals of an axis aligned Gaussian.
+
+        Args:
+            sx (float): The standard deviation along x.
+            sy (float): The standard deviation along y.
+            x0 (float): The x coordinate of the centre.
+            y0 (float): The y coordinate of the centre.
+            res (float): The pixel size.
+            npix (int): The number of pixels along each axis.
+
+        Returns:
+            np.ndarray: The fraction of the Gaussian in each pixel.
+        """
         from scipy.special import erf
 
+        # The integral separates into an error function along each axis
         edges = res * (np.arange(npix + 1) - npix / 2)
         px = np.diff(0.5 * (1 + erf((edges - x0) / (np.sqrt(2) * sx))))
         py = np.diff(0.5 * (1 + erf((edges - y0) / (np.sqrt(2) * sy))))
@@ -1242,7 +1255,14 @@ class TestPixelIntegration:
         ],
     )
     def test_gaussian_pixel_integrals(self, sx, sy, x0, y0):
-        """Each pixel holds the Gaussian's integral over it."""
+        """Each pixel holds the Gaussian's integral over it.
+
+        Args:
+            sx (float): The standard deviation along x (in kpc).
+            sy (float): The standard deviation along y (in kpc).
+            x0 (float): The x coordinate of the centre (in kpc).
+            y0 (float): The y coordinate of the centre (in kpc).
+        """
         gauss = Gaussian2D(x0 * kpc, y0 * kpc, sx * kpc, sy * kpc)
         grid = gauss.get_density_grid(RESOLUTION, (51, 51))
         exact = self._exact_gaussian(sx, sy, x0, y0, RESOLUTION.value, 51)
@@ -1298,7 +1318,18 @@ class TestImagingExtension:
 
     @staticmethod
     def _brute_force(profile, resolution, npix, nsample=201):
-        """Integrate a profile over each pixel by dense sampling."""
+        """Integrate a profile over each pixel by dense sampling.
+
+        Args:
+            profile (MorphologyBase): The profile, which must have a total.
+            resolution (unyt_quantity): The pixel size.
+            npix (tuple of int): The number of pixels in each dimension.
+            nsample (int): The number of samples per pixel along each axis.
+
+        Returns:
+            np.ndarray: The fraction of the profile's light in each pixel.
+        """
+        # Average the profile over a dense grid of samples in each pixel
         steps = (np.arange(nsample) + 0.5) / nsample - 0.5
         total = 0.0
         for dy in steps:
@@ -1312,6 +1343,8 @@ class TestImagingExtension:
                 )
                 row = row + np.asarray(values)
             total = total + row
+
+        # Normalise by the profile's total over the whole plane
         area = resolution.value**2
         return total / nsample**2 * area / profile.get_total(resolution.units)
 
@@ -1396,14 +1429,15 @@ class TestImagingExtension:
         np.testing.assert_allclose(grid.sum(), 1.0)
 
     def test_nothing_in_the_field_of_view(self):
-        """A sampled profile with no light in the image gives zeros."""
+        """A sampled profile with no light in the image warns and is empty."""
         with pytest.warns(FutureWarning):
             annulus = Sersic2DAnnuli(
                 r_eff=1 * kpc,
                 radii=unyt_array([0.0, 1.0, 2.0, 500.0], kpc),
                 annulus=3,
             )
-        grid = annulus.get_density_grid(RESOLUTION, NPIX)
+        with pytest.warns(RuntimeWarning, match="no light in the image"):
+            grid = annulus.get_density_grid(RESOLUTION, NPIX)
         assert np.all(grid == 0)
 
     def test_signal_count_must_match_populations(self):

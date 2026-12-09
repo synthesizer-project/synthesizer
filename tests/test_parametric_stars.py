@@ -2226,7 +2226,16 @@ class TestPopulationAccessAndImaging:
 
     @staticmethod
     def _filters(test_grid):
-        """Return two top hat filters on the grid's wavelengths."""
+        """Return two top hat filters on the grid's wavelengths.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+
+        Returns:
+            FilterCollection:
+                A UV and a red top hat filter.
+        """
         return FilterCollection(
             tophat_dict={
                 "f1": {"lam_eff": 2000 * angstrom, "lam_fwhm": 400 * angstrom},
@@ -2237,7 +2246,22 @@ class TestPopulationAccessAndImaging:
 
     @staticmethod
     def _population(test_grid, sfh, tau_v, morphology=None):
-        """Return a single population with its own tau_v and morphology."""
+        """Return a single population with its own tau_v and morphology.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            sfh (SFH.*):
+                The star formation history of the population.
+            tau_v (float):
+                The V band optical depth of the population.
+            morphology (MorphologyBase):
+                The morphology of the population, if any.
+
+        Returns:
+            Stars:
+                The population.
+        """
         return Stars(
             test_grid.log10ages,
             test_grid.metallicities,
@@ -2251,7 +2275,16 @@ class TestPopulationAccessAndImaging:
         )
 
     def _bulge_and_disk(self, test_grid):
-        """Return a bulge and a disk with different SFHs and morphologies."""
+        """Return a bulge and a disk with different SFHs and morphologies.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+
+        Returns:
+            list of Stars:
+                The bulge and the disk.
+        """
         return [
             self._population(
                 test_grid,
@@ -2270,7 +2303,12 @@ class TestPopulationAccessAndImaging:
         ]
 
     def test_shared_population_morphology_is_repeated(self, test_grid):
-        """Stars sharing one Annuli combine to an Annuli for each."""
+        """Stars sharing one Annuli combine to an Annuli for each.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         annuli = Annuli(
             Sersic2D(r_eff=1 * kpc), np.array([0.0, 1.0, np.inf]) * kpc
         )
@@ -2289,7 +2327,12 @@ class TestPopulationAccessAndImaging:
         assert combined.morphology.npop == 4
 
     def test_named_access(self, test_grid):
-        """Populations can be looked up by name with their own parameters."""
+        """Populations can be looked up by name with their own parameters.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         bulge, disk = self._bulge_and_disk(test_grid)
         stars = Stars.from_populations(bulge=bulge, disk=disk)
         np.testing.assert_allclose(stars.tau_v, [0.2, 0.8])
@@ -2302,7 +2345,12 @@ class TestPopulationAccessAndImaging:
         np.testing.assert_allclose(stars[0].tau_v, 0.2)
 
     def test_bulge_and_disk_images(self, test_grid):
-        """Images, cubes and line maps are the sum over the populations."""
+        """Images, cubes and line maps are the sum over the populations.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         filters = self._filters(test_grid)
         imager = Instrument("img", filters=filters, resolution=0.2 * kpc)
         ifu = Instrument(
@@ -2361,7 +2409,12 @@ class TestPopulationAccessAndImaging:
             )
 
     def test_annuli_images(self, test_grid):
-        """An Annuli image is the sum of each annulus imaged on its own."""
+        """An Annuli image is the sum of each annulus imaged on its own.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         filters = self._filters(test_grid)
         imager = Instrument("img", filters=filters, resolution=0.2 * kpc)
         model = PacmanEmission(
@@ -2411,7 +2464,12 @@ class TestPopulationAccessAndImaging:
         assert image.sum() >= lums[:-1].sum() + kept * lums[-1]
 
     def test_pipeline(self, test_grid):
-        """Multi population parametric galaxies run through a Pipeline."""
+        """Multi population parametric galaxies run through a Pipeline.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         filters = self._filters(test_grid)
         imager = Instrument("img", filters=filters, resolution=0.5 * kpc)
         model = PacmanEmission(
