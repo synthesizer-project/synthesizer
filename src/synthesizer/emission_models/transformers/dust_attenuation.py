@@ -27,6 +27,7 @@ from scipy import interpolate
 from unyt import (
     Gyr,
     Msun,
+    Unit,
     angstrom,
     cm,
     degree,
@@ -2197,9 +2198,7 @@ class DraineLiGrainCurves(AttenuationLaw):
             if log_axis:
                 with np.errstate(divide="ignore", invalid="ignore"):
                     vals = np.log10(vals)
-            axis_values.append(
-                np.ascontiguousarray(grid._extract_axes_values[extract], dtype)
-            )
+            axis_values.append(grid._extract_axes_values[extract])
             part_values.append(np.ascontiguousarray(vals, dtype=dtype))
 
         # Power-law cutoffs must be ordered. This is checked before the
@@ -2211,7 +2210,8 @@ class DraineLiGrainCurves(AttenuationLaw):
             a_max = (
                 unyt_array(
                     np.asarray(values["grain_size_max"], dtype=float),
-                    units["grain_size_max"],
+                    Unit(units["grain_size_max"]),
+                    bypass_validation=True,
                 )
                 .to(units["grain_size_min"])
                 .ndview
