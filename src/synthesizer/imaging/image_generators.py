@@ -944,7 +944,7 @@ def _generate_images_population_smoothed(
     grids = morphology.get_weighted_density_grid(
         imgs.resolution,
         imgs.npix,
-        np.stack([np.asarray(signals[key].value) for key in keys], axis=-1),
+        np.stack([signals[key].ndview for key in keys], axis=-1),
         nthreads=nthreads,
     )
     for index, key in enumerate(keys):

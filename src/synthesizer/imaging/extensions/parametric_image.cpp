@@ -8,7 +8,9 @@
  * in each pixel, normalised by the profile's (analytic) light within its
  * annulus, times its signal. Light falling outside the image is lost.
  *
- * Each pixel is integrated to a requested relative tolerance:
+ * Each pixel is integrated to a requested relative tolerance (other than
+ * the pixels integrated in shells, which use a fixed number of shells good
+ * to a few parts in 10^4):
  *   - where the profile is smooth on the scale of a pixel the pixel centre
  *     sample is used (its error, the midpoint rule's res^2 / 24 times the
  *     Laplacian, is estimated from the neighbouring centre samples);

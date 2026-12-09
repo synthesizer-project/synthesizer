@@ -1483,6 +1483,42 @@ class TestImagingExtension:
             )
         assert np.all(grids[..., 1] == 0)
 
+    def test_sampled_populations_need_a_signal_each(self):
+        """Sampled population morphologies reject the wrong signal count.
+
+        A profile the extension doesn't know is sampled in Python, which
+        must check the signals just as the extension does.
+        """
+
+        class Custom(Sersic2D):
+            """A Sersic profile the extension won't image."""
+
+            def compute_density_grid(self, x, y):
+                """Compute the density grid.
+
+                Args:
+                    x (unyt_array): x values on a 2D grid.
+                    y (unyt_array): y values on a 2D grid.
+
+                Returns:
+                    tuple: The density grid and its normalisation.
+                """
+                return super().compute_density_grid(x, y)
+
+        # Too many and too few signals for two populations
+        custom = Custom(r_eff=1 * kpc)
+        morph = PerPopulation([custom, Sersic2D(r_eff=1 * kpc)])
+        for nsignal in (1, 3):
+            with pytest.raises(exceptions.InconsistentArguments):
+                morph.get_weighted_density_grid(
+                    RESOLUTION, NPIX, np.ones(nsignal)
+                )
+
+        # And the same for annuli of the profile
+        annuli = Annuli(custom, unyt_array([0.0, 1.0, np.inf], kpc))
+        with pytest.raises(exceptions.InconsistentArguments):
+            annuli.get_weighted_density_grid(RESOLUTION, NPIX, np.ones(3))
+
     def test_incompatible_resolution_units(self):
         """A resolution the profile can't convert to is rejected."""
         sersic = Sersic2D(

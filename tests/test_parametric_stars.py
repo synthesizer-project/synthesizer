@@ -2302,6 +2302,34 @@ class TestPopulationAccessAndImaging:
             ),
         ]
 
+    def test_morphology_must_describe_every_population(self, test_grid):
+        """A population morphology for the wrong number of populations raises.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Three populations but only two annuli
+        stars = Stars.from_populations(
+            [
+                self._population(test_grid, SFH.Constant(max_age=1e9 * yr), 0)
+                for _ in range(3)
+            ]
+        )
+        stars.morphology = Annuli(
+            Sersic2D(r_eff=1 * kpc), unyt_array([0.0, 1.0, np.inf], kpc)
+        )
+
+        # Neither picking out a population nor combining makes sense
+        with pytest.raises(
+            exceptions.InconsistentArguments, match="describes 2 populations"
+        ):
+            stars[2]
+        with pytest.raises(
+            exceptions.InconsistentArguments, match="describes 2 populations"
+        ):
+            stars + stars
+
     def test_shared_population_morphology_is_repeated(self, test_grid):
         """Stars sharing one Annuli combine to an Annuli for each.
 

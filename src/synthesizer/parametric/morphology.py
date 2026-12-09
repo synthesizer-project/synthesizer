@@ -37,6 +37,8 @@ from synthesizer.utils.util_funcs import get_attr_unit_conversion
 DEFAULT_SUPERSAMPLE = 5
 
 # The relative tolerance each pixel of a parametric image is integrated to
+# (pixels at a cusp or straddling an annulus edge are instead integrated in
+# a fixed number of shells, good to a few times this)
 # (see synthesizer.imaging.extensions.parametric_image)
 IMAGE_TOLERANCE = 1e-4
 
@@ -389,8 +391,10 @@ class MorphologyBase(ABC):
         over the whole plane, so light outside the field of view is lost
         rather than pushed back into it. The profiles the parametric imaging
         extension knows (Sersic2D, Gaussian2D and PointSource) are
-        integrated there to a relative tolerance of IMAGE_TOLERANCE (see
-        synthesizer.imaging.extensions.parametric_image). Any other profile
+        integrated there to a relative tolerance of IMAGE_TOLERANCE, or a
+        few times that for pixels at a cusp or straddling an annulus edge
+        (see synthesizer.imaging.extensions.parametric_image). Any other
+        profile
         is sampled on a supersample x supersample grid within each pixel,
         and normalised by its total if it has one, otherwise to the light
         inside the field of view.
@@ -1518,6 +1522,30 @@ class PopulationMorphology(MorphologyBase):
             "get_weighted_density_grid instead."
         )
 
+    def _check_signals(self, signals):
+        """Check there is a signal for each population.
+
+        Args:
+            signals (np.ndarray):
+                The signal of each population, with shape (npop, ...).
+
+        Returns:
+            np.ndarray:
+                The signals as an array.
+
+        Raises:
+            InconsistentArguments:
+                If there isn't a signal for each population.
+        """
+        # We need a signal for each population the morphology describes
+        signals = np.asarray(signals)
+        if len(signals) != self.npop:
+            raise exceptions.InconsistentArguments(
+                f"{self.__class__.__name__} describes {self.npop} "
+                f"populations but got signals for {len(signals)}."
+            )
+        return signals
+
     @abstractmethod
     def get_weighted_density_grid(self, resolution, npix, signals, nthreads=1):
         """Get the sum of each population's density grid times its signal.
@@ -1626,7 +1654,7 @@ class PerPopulation(PopulationMorphology):
                 The weighted density grid with shape (npix[1], npix[0], ...).
         """
         # Image every population at once if the extension knows them all
-        signals = np.asarray(signals)
+        signals = self._check_signals(signals)
         rows = _get_image_rows(self, resolution)
         if rows is not None:
             images = _make_images(rows, signals, resolution, npix, nthreads)
@@ -1751,7 +1779,7 @@ class Annuli(PopulationMorphology):
         # Fall back on the default sampling
         if supersample is None:
             supersample = DEFAULT_SUPERSAMPLE
-        signals = np.asarray(signals)
+        signals = self._check_signals(signals)
         npixels = npix[0] * npix[1]
 
         # Image every annulus at once if the extension knows the profile

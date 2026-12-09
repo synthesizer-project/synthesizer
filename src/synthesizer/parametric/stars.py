@@ -2766,6 +2766,27 @@ class Stars(StarsComponent):
             edges, np.concatenate(all_masses, axis=0), names=names, **params
         )
 
+    def _check_morphology(self):
+        """Check a population morphology describes every population.
+
+        Raises:
+            InconsistentArguments:
+                If the morphology describes a different number of
+                populations to the number this Stars holds.
+        """
+        # A single profile is shared by however many populations there are
+        morphology = self.morphology
+        if not isinstance(morphology, PopulationMorphology):
+            return
+
+        # Otherwise each population needs its own entry
+        if morphology.npop != self.npop:
+            raise exceptions.InconsistentArguments(
+                f"The {morphology.__class__.__name__} morphology describes "
+                f"{morphology.npop} populations but the Stars holds "
+                f"{self.npop}."
+            )
+
     @staticmethod
     def _combine_morphologies(populations):
         """Combine the morphologies of a set of populations.
@@ -2779,7 +2800,16 @@ class Stars(StarsComponent):
                 The shared morphology if every population has the same one,
                 otherwise a PerPopulation morphology (None if any population
                 has no morphology).
+
+        Raises:
+            InconsistentArguments:
+                If a morphology doesn't describe every population of its
+                Stars.
         """
+        # Each morphology must describe the populations of its Stars
+        for stars in populations:
+            stars._check_morphology()
+
         # A morphology every population shares is kept, unless it describes
         # the populations of each Stars separately (and so must be repeated
         # for each)
@@ -2821,7 +2851,8 @@ class Stars(StarsComponent):
 
         Raises:
             InconsistentArguments:
-                If there is no population with that name or index.
+                If there is no population with that name or index, or the
+                morphology doesn't describe every population.
         """
         # Get the population's index from its name or (possibly negative)
         # index
@@ -2855,6 +2886,7 @@ class Stars(StarsComponent):
                 params[name] = value[index]
 
         # And its morphology
+        self._check_morphology()
         morphology = self.morphology
         if isinstance(morphology, PopulationMorphology):
             morphology = morphology.get_population_morphology(index)
