@@ -1280,7 +1280,7 @@ class TestPixelIntegration:
         sigma_major = np.sqrt(
             np.max(np.linalg.eigvalsh(gauss._get_covariance()))
         )
-        radius = gauss.get_radius(xx, yy).to(kpc).value
+        radius = gauss.get_radius(xx, yy).ndview
         peak = 1 / (
             2 * np.pi * np.sqrt(np.linalg.det(gauss._get_covariance()))
         )
@@ -1308,9 +1308,7 @@ class TestPixelIntegration:
         shares = np.diff(profile.get_enclosed_fraction(radii))
         grid = annuli.get_weighted_density_grid(RESOLUTION, NPIX, shares)
         whole = profile.get_density_grid(RESOLUTION, NPIX)
-        np.testing.assert_allclose(
-            grid, whole, rtol=0, atol=1e-3 * whole.max()
-        )
+        np.testing.assert_allclose(grid, whole, rtol=1e-3)
 
 
 class TestImagingExtension:
@@ -1371,10 +1369,8 @@ class TestImagingExtension:
         grid = sersic.get_density_grid(res, npix)
         expected = self._brute_force(sersic, res, npix, nsample=51)
         xx, yy = sersic._get_coordinate_grids(res, npix)
-        far = sersic.get_radius(xx, yy).to(kpc).value > 1.0
-        np.testing.assert_allclose(
-            grid[far], expected[far], rtol=0, atol=2e-4 * grid.max()
-        )
+        far = sersic.get_radius(xx, yy).ndview > 1.0
+        np.testing.assert_allclose(grid[far], expected[far], rtol=1e-3)
 
     def test_threads_agree(self):
         """The images don't depend on the number of threads."""

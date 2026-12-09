@@ -2436,6 +2436,11 @@ class TestPopulationAccessAndImaging:
                 atol=1e-12 * expected[name].max(),
             )
 
+        # The image holds the populations' light, less the little of it
+        # falling outside the field of view
+        total = stars.population_photo_lnu["emergent"]["f1"].ndview.sum()
+        assert 0.95 * total < image.sum() < total
+
     def test_annuli_images(self, test_grid):
         """An Annuli image is the sum of each annulus imaged on its own.
 
@@ -2530,6 +2535,17 @@ class TestPopulationAccessAndImaging:
             direct.spectra["emergent"].lnu.value,
             rtol=1e-10,
         )
+
+        # And the images are those of the populations imaged directly
+        direct.get_population_photo_lnu(filters)
+        image = direct.get_images_luminosity(
+            "emergent", fov=20 * kpc, instrument=imager
+        )["f1"].arr
+        images = pipeline.io_buffers.images_lum["Stars"]["img"]["emergent"]
+        for galaxy_image in np.asarray(images["f1"]):
+            np.testing.assert_allclose(
+                galaxy_image, image, rtol=0, atol=1e-10 * image.max()
+            )
 
 
 class TestFromBinned:
