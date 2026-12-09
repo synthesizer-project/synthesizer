@@ -848,6 +848,8 @@ class Stars(StarsComponent):
             # Any photometry of the unscaled spectra is now stale
             self.spectra[key].photo_lnu = None
             self.spectra[key].photo_fnu = None
+
+        # The same goes for the photometry held on the component itself
         self.photo_lnu = {}
         self.photo_fnu = {}
 
@@ -916,6 +918,8 @@ class Stars(StarsComponent):
             # Any photometry of the unscaled spectra is now stale
             self.spectra[key].photo_lnu = None
             self.spectra[key].photo_fnu = None
+
+        # The same goes for the photometry held on the component itself
         self.photo_lnu = {}
         self.photo_fnu = {}
 
