@@ -2287,13 +2287,14 @@ class DraineLiGrainCurves(AttenuationLaw):
                 )
         return kappa
 
-    @timed("DraineLiGrainCurves._gather_params")
-    def _gather_params(self, params: Dict):
+    @timed("DraineLiGrainCurves._resolve_params")
+    def _resolve_params(self, params: Dict):
         """Combine call parameters with values set on the curve.
 
-        Parameters passed to a call take precedence; any other required
-        parameter falls back to a value set on the curve (as done when the
-        curve is applied by an emission model).
+        The call's parameters are applied to a copy of the curve with
+        _with_params, as get_transmission does for parameters found on an
+        emission model or emitter, so they take precedence over values
+        already set on the curve.
 
         Args:
             params (dict):
@@ -2301,22 +2302,23 @@ class DraineLiGrainCurves(AttenuationLaw):
 
         Returns:
             dict:
-                A dict mapping every required parameter name to its value,
-                either from the call or from the curve.
+                A dict mapping each required parameter name with a value,
+                from the call or the curve, to that value.
         """
+        # Check the names first, so a misspelt parameter raises rather than
+        # being set on the copy and ignored
         unknown = set(params) - set(self._param_names)
         if unknown:
             raise exceptions.InconsistentArguments(
                 f"Unknown parameters {sorted(unknown)}; expected some of "
                 f"{list(self._param_names)}."
             )
-        gathered = {}
-        for name in self._param_names:
-            if name in params:
-                gathered[name] = params[name]
-            elif getattr(self, name, None) is not None:
-                gathered[name] = getattr(self, name)
-        return gathered
+        curve = self._with_params(**params)
+        return {
+            name: getattr(curve, name)
+            for name in self._param_names
+            if getattr(curve, name, None) is not None
+        }
 
     @accepts(lam=angstrom)
     @timed("DraineLiGrainCurves.get_tau_at_lam")
@@ -2344,7 +2346,7 @@ class DraineLiGrainCurves(AttenuationLaw):
                 shape (N_particles, N_lambda) if any parameter is array-like,
                 otherwise (N_lambda,).
         """
-        params = self._gather_params(params)
+        params = self._resolve_params(params)
         # Only all-scalar parameters give a single curve; any array, even of
         # length one, keeps the particle dimension
         squeeze = all(np.ndim(value) == 0 for value in params.values())
