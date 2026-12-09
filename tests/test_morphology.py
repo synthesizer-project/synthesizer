@@ -1466,6 +1466,15 @@ class TestImagingExtension:
         )
         np.testing.assert_allclose(grids.sum(axis=(0, 1)), 1.0, rtol=1e-3)
 
+        # An annulus holding a tiny fraction of a resolved profile, whose
+        # pixels away from its edge must still be integrated accurately
+        wide = Gaussian2D(0 * kpc, 0 * kpc, 2 * kpc, 2 * kpc)
+        annuli = Annuli(wide, unyt_array([0.0, 12.0, np.inf], kpc))
+        grids = annuli.get_weighted_density_grid(
+            1 * kpc, (200, 200), np.eye(2)
+        )
+        np.testing.assert_allclose(grids.sum(axis=(0, 1)), 1.0, rtol=1e-3)
+
         # An annulus the profile has no light in at all
         annuli = Annuli(gauss, unyt_array([0.0, 45.0, 60.0], kpc))
         with pytest.warns(RuntimeWarning, match="no light within"):

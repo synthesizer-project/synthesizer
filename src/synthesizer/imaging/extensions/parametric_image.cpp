@@ -92,6 +92,11 @@ static const int CENTRAL_SHELLS = 64;
 static const int TANGENT_GRADING = 8;
 static const double SHELLS_PER_PIXEL = 16.0;
 
+/* The most linearly spaced shells across a pixel's radial span. The span
+ * grows as one over the axis ratio, so this bounds the work a very
+ * elongated profile takes (at the cost of its accuracy). */
+static const int MAX_LINEAR_SHELLS = 4096;
+
 /* The largest change in the log of the surface brightness across a shell,
  * and the most pieces a shell is split into to achieve it. */
 static const double MAX_LOG_STEP = 0.05;
@@ -351,8 +356,10 @@ static double integrate_pixel_shells(const Profile &prof, double xl, double xh,
   /* The shells are at most 1 / SHELLS_PER_PIXEL of a pixel apart, since
    * the part of a shell in the pixel changes on the scale of the pixel
    * (an elongated profile's pixels span many pixels in radius). */
-  const int nlinear = std::max(
-      LINEAR_SHELLS, (int)std::ceil((rmax - rmin) / res * SHELLS_PER_PIXEL));
+  const int nlinear =
+      std::max(LINEAR_SHELLS,
+               (int)std::min(std::ceil((rmax - rmin) / res * SHELLS_PER_PIXEL),
+                             (double)MAX_LINEAR_SHELLS));
   const double step = (rmax - rmin) / nlinear;
   for (int i = 0; i <= nlinear; i++) edges.push_back(rmin + i * step);
   if (rmin == 0.0 || rmin <= prof.rlo) {
@@ -412,8 +419,9 @@ static double integrate_pixel_shells(const Profile &prof, double xl, double xh,
     if (hi > rmax) break;
     const double log_step =
         std::fabs(prof.log_intensity(lo) - prof.log_intensity(hi));
-    const int nsub = std::min(
-        std::max((int)std::ceil(log_step / MAX_LOG_STEP), 1), MAX_SPLITS);
+    const int nsub = std::max(
+        (int)std::min(std::ceil(log_step / MAX_LOG_STEP), (double)MAX_SPLITS),
+        1);
     double sub_lo = lo, sub_f_lo = f_lo;
     for (int k = 1; k <= nsub; k++) {
       const double sub_hi = k == nsub ? hi : lo + (hi - lo) * k / nsub;
@@ -534,7 +542,12 @@ static bool population_weights(const Profile &prof, double res, int npix_x,
   const double y_first = -res * (npix_y - 1) / 2.0;
   const double core = CORE_PIXELS * res;
   const double reach = 0.5 * M_SQRT2 * res / prof.q;
-  const double floor_value = tol * 1e-6 * prof.total / area;
+
+  /* Samples this far below the population's mean light per unit area are
+   * negligible whatever their error. This is relative to the light within
+   * the annulus (not the whole profile) since that is what the population's
+   * signal is spread over. */
+  const double floor_value = tol * 1e-6 * norm / area;
 
   /* Sample the profile at every pixel centre, with a margin of two pixels
    * for the stencils below. */
