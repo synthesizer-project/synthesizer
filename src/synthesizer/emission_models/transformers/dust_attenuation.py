@@ -17,6 +17,7 @@ Example usage::
 
 import copy
 import os
+import threading
 from collections import OrderedDict
 from typing import Dict, Union
 
@@ -1756,6 +1757,12 @@ class DraineLiGrainCurves(AttenuationLaw):
     # whose resampled opacities are kept
     _LAM_CACHE_SIZE = 8
 
+    # Guards the wavelength caches, which can be shared between threads (e.g.
+    # the Pipeline's galaxy threads share an emission model). This lives on
+    # the class, rather than each instance, so instances can still be copied
+    # and pickled.
+    _lam_cache_lock = threading.Lock()
+
     @timed("DraineLiGrainCurves.__init__")
     def __init__(
         self,
@@ -2086,9 +2093,10 @@ class DraineLiGrainCurves(AttenuationLaw):
         """
         lam_arr = np.atleast_1d(np.asarray(lam.ndview, dtype=float))
         key = self._lam_key(lam)
-        if key in self._lam_cache:
-            self._lam_cache.move_to_end(key)
-            return self._lam_cache[key]
+        with self._lam_cache_lock:
+            if key in self._lam_cache:
+                self._lam_cache.move_to_end(key)
+                return self._lam_cache[key]
 
         grid_lam = np.asarray(self.grid.lam.to("Angstrom").ndview, float)
         outside = (lam_arr < grid_lam[0]) | (lam_arr > grid_lam[-1])
@@ -2132,17 +2140,22 @@ class DraineLiGrainCurves(AttenuationLaw):
                     grid, pop, values, np.ones(1, dtype=bool), check=False
                 )[0]
 
-        self._lam_cache[key] = (grid, kappa_fixed)
+        # Cache the result (another thread may have beaten us to it, in
+        # which case its identical entry is simply replaced)
+        with self._lam_cache_lock:
+            self._lam_cache[key] = (grid, kappa_fixed)
 
-        # Evict the least recently used entries beyond the cache size,
-        # keeping the entry for the lam given at initialisation
-        unpinned = [k for k in self._lam_cache if k != self._pinned_lam_key]
-        for old_key in unpinned[
-            : max(0, len(unpinned) - self._LAM_CACHE_SIZE)
-        ]:
-            del self._lam_cache[old_key]
+            # Evict the least recently used entries beyond the cache size,
+            # keeping the entry for the lam given at initialisation
+            unpinned = [
+                k for k in self._lam_cache if k != self._pinned_lam_key
+            ]
+            for old_key in unpinned[
+                : max(0, len(unpinned) - self._LAM_CACHE_SIZE)
+            ]:
+                del self._lam_cache[old_key]
 
-        return self._lam_cache[key]
+        return grid, kappa_fixed
 
     @staticmethod
     def _lam_key(lam: unyt_array):

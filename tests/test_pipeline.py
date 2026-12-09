@@ -431,10 +431,12 @@ class TestMemoryProfiling:
                     raise RuntimeError("dictionary changed size")
                 yield from super().items()
 
-        # The change should be retried rather than raised
+        # The change should be retried rather than raised, and the retry
+        # should measure everything a second (unchanged) measurement does
         data = Changing(a=np.zeros(10))
-        assert get_full_memory(data) > 0
+        first = get_full_memory(data)
         assert data.changed
+        assert first == get_full_memory(data)
 
     def test_get_full_memory_numpy(self):
         """Test memory estimation for NumPy arrays."""

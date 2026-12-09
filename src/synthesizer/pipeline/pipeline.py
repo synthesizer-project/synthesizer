@@ -67,6 +67,7 @@ from synthesizer.pipeline.pipeline_utils import (
 )
 from synthesizer.synth_warnings import warn
 from synthesizer.units import Units, has_units, unyt_to_ndview
+from synthesizer.utils import free_threading
 from synthesizer.utils.art import Art
 from synthesizer.utils.free_threading import resolve_threads
 from synthesizer.utils.operation_timers import (
@@ -5003,6 +5004,31 @@ class Pipeline:
 
         return igal
 
+    @staticmethod
+    def _galaxies_overlap(gal, other):
+        """Return whether two galaxies are, or share part of, the same object.
+
+        Args:
+            gal (Galaxy): The first galaxy.
+            other (Galaxy): The second galaxy.
+
+        Returns:
+            bool: True if they are the same galaxy or share a component.
+        """
+        # The same galaxy added twice
+        if gal is other:
+            return True
+
+        # Distinct galaxies sharing a component (e.g. the same Stars)
+        for name in ("stars", "gas", "black_holes"):
+            component = getattr(gal, name, None)
+            if component is not None and component is getattr(
+                other, name, None
+            ):
+                return True
+
+        return False
+
     def _process_galaxy_on_thread(self, gal, igal):
         """Process a galaxy on a worker thread.
 
@@ -5075,10 +5101,14 @@ class Pipeline:
                     while len(self.galaxies) > 0 and (
                         len(in_flight) < max_in_flight
                     ):
-                        # A galaxy added more than once can't be processed
+                        # A galaxy added more than once (or sharing a
+                        # component with another galaxy) can't be processed
                         # by two threads at once, so hold it back until the
                         # earlier one has been finished
-                        if any(g is self.galaxies[0] for g, _ in in_flight):
+                        if any(
+                            self._galaxies_overlap(g, self.galaxies[0])
+                            for g, _ in in_flight
+                        ):
                             break
 
                         with timer("Pipeline.run.pop_galaxy"):
@@ -5264,7 +5294,18 @@ class Pipeline:
 
         # Process the galaxies, either one at a time or concurrently on
         # threads
-        if self.nr_galaxy_threads > 1:
+        if self.nr_galaxy_threads > 1 and free_threading.gil_enabled():
+            # The GIL has been re-enabled since the Pipeline was set up
+            # (e.g. by importing an extension module that isn't safe without
+            # it), so the threads would only contend for it
+            warn(
+                f"nr_galaxy_threads={self.nr_galaxy_threads} was requested "
+                "but the GIL has been re-enabled since the Pipeline was "
+                "created. Run with PYTHON_GIL=0 (or -Xgil=0) to keep the "
+                "GIL disabled. Processing the galaxies serially instead."
+            )
+            igal = self._run_single_gal_queue(n_done)
+        elif self.nr_galaxy_threads > 1:
             igal = self._run_per_thread_gal_queue(n_done)
         else:
             igal = self._run_single_gal_queue(n_done)

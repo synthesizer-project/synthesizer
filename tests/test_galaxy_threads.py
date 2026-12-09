@@ -6,6 +6,8 @@ on every build: the outputs must not depend on whether the threads actually
 run in parallel.
 """
 
+import threading
+
 import h5py
 import numpy as np
 import pytest
@@ -226,6 +228,22 @@ def _read_datasets(path):
     return datasets
 
 
+def _select_outputs(datasets):
+    """Return the paths of the datasets which must match between runs.
+
+    Args:
+        datasets (dict): Every dataset in a file keyed by its path.
+
+    Returns:
+        list: The paths of the galaxy, cosmic SED and line datasets.
+    """
+    return sorted(
+        key
+        for key in datasets
+        if key.startswith(("Galaxies", "CosmicSED", "Lines"))
+    )
+
+
 def test_threaded_flushing_matches_serial(
     no_gil, test_grid, nebular_emission_model, tmp_path
 ):
@@ -250,10 +268,9 @@ def test_threaded_flushing_matches_serial(
     # Every output should match, including its galaxy ordering
     expected = _read_datasets(tmp_path / "serial.hdf5")
     found = _read_datasets(tmp_path / "threaded.hdf5")
-    outputs = [
-        key for key in expected if key.startswith(("Galaxies", "CosmicSED"))
-    ]
+    outputs = _select_outputs(expected)
     assert len(outputs) > 0
+    assert outputs == _select_outputs(found)
     for key in outputs:
         np.testing.assert_array_equal(expected[key], found[key], err_msg=key)
 
@@ -325,10 +342,9 @@ def test_threaded_checkpoint_resume_matches_serial(
     # Every output should match, including its galaxy ordering
     expected = _read_datasets(tmp_path / "serial.hdf5")
     found = _read_datasets(tmp_path / "threaded.hdf5")
-    outputs = [
-        key for key in expected if key.startswith(("Galaxies", "CosmicSED"))
-    ]
+    outputs = _select_outputs(expected)
     assert len(outputs) > 0
+    assert outputs == _select_outputs(found)
     for key in outputs:
         np.testing.assert_array_equal(expected[key], found[key], err_msg=key)
 
@@ -401,8 +417,9 @@ def test_repeated_galaxy_matches_serial(
         # Record how many threads are processing each galaxy at once
         original = pipeline._process_galaxy
         active = []
+        lock = threading.Lock()
 
-        def _tracked(gal, igal, original=original, active=active):
+        def _tracked(gal, igal, original=original, active=active, lock=lock):
             """Process a galaxy, checking no other thread is processing it.
 
             Args:
@@ -410,16 +427,19 @@ def test_repeated_galaxy_matches_serial(
                 igal (int): The index of the galaxy.
                 original (callable): The method doing the processing.
                 active (list): The galaxies being processed.
+                lock (Lock): Guards the list of galaxies being processed.
 
             Returns:
                 float: The time taken to process the galaxy.
             """
-            assert not any(g is gal for g in active)
-            active.append(gal)
+            with lock:
+                assert not any(g is gal for g in active)
+                active.append(gal)
             try:
                 return original(gal, igal)
             finally:
-                active.remove(gal)
+                with lock:
+                    active.remove(gal)
 
         pipeline._process_galaxy = _tracked
         pipeline.run()
@@ -427,3 +447,46 @@ def test_repeated_galaxy_matches_serial(
 
     # The outputs must be identical
     _assert_same(*lnu_spectra, "lnu_spectra")
+
+
+def test_gil_enabled_after_init_runs_serially(
+    monkeypatch, test_grid, nebular_emission_model
+):
+    """Test a run falls back to serial if the GIL comes back after init.
+
+    Args:
+        monkeypatch (MonkeyPatch): Used to turn the GIL off and on.
+        test_grid (Grid): The grid the galaxies are made with.
+        nebular_emission_model (EmissionModel): The model to run with.
+    """
+    # Set up a threaded pipeline with the GIL disabled
+    monkeypatch.setattr(free_threading, "gil_enabled", lambda: False)
+    pipeline = Pipeline(nebular_emission_model, verbose=0, nr_galaxy_threads=2)
+    pipeline.add_galaxies(_make_galaxies(test_grid))
+    pipeline.get_spectra()
+
+    # Re-enable the GIL (as importing an unsafe extension module would) and
+    # make sure the threaded queue can't be used
+    monkeypatch.setattr(free_threading, "gil_enabled", lambda: True)
+    monkeypatch.setattr(Pipeline, "_run_per_thread_gal_queue", None)
+
+    # The run should warn and process the galaxies serially
+    with pytest.warns(RuntimeWarning, match="GIL has been re-enabled"):
+        pipeline.run()
+    assert pipeline._op_counts["Lnu Spectra"] > 0
+
+
+def test_galaxies_sharing_a_component_overlap(test_grid):
+    """Test galaxies sharing a component are never processed together.
+
+    Args:
+        test_grid (Grid): The grid the galaxies are made with.
+    """
+    # Two galaxies sharing their stars, and one with its own
+    first, other = _make_galaxies(test_grid, ngal=2)
+    shared = Galaxy(stars=first.stars, redshift=3.0)
+
+    # Only the galaxies sharing stars (or the same galaxy) overlap
+    assert Pipeline._galaxies_overlap(first, first)
+    assert Pipeline._galaxies_overlap(first, shared)
+    assert not Pipeline._galaxies_overlap(first, other)

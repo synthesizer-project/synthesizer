@@ -1,6 +1,7 @@
 """Tests for dust attenuation transformers."""
 
 import copy
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import h5py
@@ -978,6 +979,44 @@ def test_draine_li_wavelength_cache_is_bounded(lognormal_grid):
         curve.get_tau_at_lam(lam_init, **column),
         _tau(np.array([2.5e4, 1.5e4]), 0.1),
     )
+
+
+def test_draine_li_wavelength_cache_is_thread_safe(lognormal_grid):
+    """The wavelength cache can be shared between threads."""
+    curve = DraineLiGrainCurves(
+        _grid(lognormal_grid),
+        {
+            "silicate": {
+                "names": ["main"],
+                "grain_size": 0.01,
+                "grain_size_sigma": 0.5,
+            }
+        },
+    )
+
+    # More distinct wavelength sets than the cache holds, so the threads
+    # are constantly evicting entries while others look theirs up
+    lams = [
+        np.array([1000.0 + i, 2000.0]) * angstrom
+        for i in range(curve._LAM_CACHE_SIZE + 3)
+    ]
+
+    def _lookup(ithread):
+        """Look up every wavelength set many times over.
+
+        Args:
+            ithread (int): The index of the thread, used to stagger the
+                wavelength sets between the threads.
+        """
+        for i in range(500):
+            lam = lams[(i + ithread) % len(lams)]
+            grid, _ = curve._get_opacities_at_lam(lam)
+            np.testing.assert_array_equal(grid.lam, lam)
+
+    # No lookup should fail, whatever the other threads are doing
+    with ThreadPoolExecutor(8) as executor:
+        list(executor.map(_lookup, range(8)))
+    assert len(curve._lam_cache) <= curve._LAM_CACHE_SIZE
 
 
 def test_draine_li_get_tau_needs_the_v_band(lognormal_grid):
