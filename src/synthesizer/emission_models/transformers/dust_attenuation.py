@@ -17,7 +17,8 @@ Example usage::
 
 import copy
 import os
-from typing import Dict
+from collections import OrderedDict
+from typing import Dict, Union
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -26,6 +27,7 @@ from scipy import interpolate
 from unyt import (
     Gyr,
     Msun,
+    Unit,
     angstrom,
     cm,
     degree,
@@ -59,9 +61,11 @@ __all__ = [
     "DraineLiGrainCurves",
 ]
 
-_DRAINE_LI_MEAN_MOLECULAR_WEIGHT = 1.4
-_HYDROGEN_MASS = 1.6738e-24 * g
-_GAS_MASS_PER_H = (_DRAINE_LI_MEAN_MOLECULAR_WEIGHT * _HYDROGEN_MASS).to(Msun)
+# Optical depth per unit mass opacity (cm^2/g) per unit dust mass column
+# (Msun/pc^2), used by DraineLiGrainCurves (tau = kappa * Sigma_dust)
+_TAU_PER_KAPPA_SIGMA = float(
+    ((cm**2 / g) * (Msun / pc**2)).to("dimensionless").d
+)
 
 
 class AttenuationLaw(Transformer):
@@ -465,7 +469,7 @@ class PowerLaw(AttenuationLaw):
 
         Args:
             lam (float/np.ndarray of float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths.
 
         Returns:
@@ -483,7 +487,7 @@ class PowerLaw(AttenuationLaw):
 
         Args:
             lam (float/np.ndarray of float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths.
 
         Returns:
@@ -672,7 +676,7 @@ class Calzetti2000(AttenuationLaw):
 
         Args:
             lam (float/np.ndarray of float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
 
         Returns:
@@ -695,7 +699,7 @@ class Calzetti2000(AttenuationLaw):
 
         Args:
             lam (float/array-like, float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
 
         Returns:
@@ -765,7 +769,7 @@ class MWN18(AttenuationLaw):
 
         Args:
             lam (float/array, float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
             interp (str):
                 The type of interpolation to use. Can be 'linear', 'nearest',
@@ -803,7 +807,7 @@ class MWN18(AttenuationLaw):
 
         Args:
             lam (float/array, float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
             interp (str):
                 The type of interpolation to use. Can be 'linear', 'nearest',
@@ -946,7 +950,7 @@ class GrainModels(AttenuationLaw):
 
         Args:
             lam (float/np.ndarray of float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
 
             interp (str):
@@ -972,7 +976,7 @@ class GrainModels(AttenuationLaw):
 
         Args:
             lam (float/array-like, float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
             interp (str):
                 The type of interpolation to use. Can be 'linear', 'nearest',
@@ -1175,7 +1179,7 @@ class ParametricLi08(AttenuationLaw):
 
         Args:
             lam (float/np.ndarray of float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
 
         Returns:
@@ -1198,7 +1202,7 @@ class ParametricLi08(AttenuationLaw):
 
         Args:
             lam (float/array-like, float):
-                An array of wavelengths or a single wavlength at which to
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
 
         Returns:
@@ -1703,511 +1707,805 @@ class SommovigoBartlett2026(AttenuationLaw):
 
 
 class DraineLiGrainCurves(AttenuationLaw):
-    """Draine and Li extinction curves.
+    """Draine and Li grain-size resolved dust attenuation.
 
-    Draine and Li extinction curves obtained from pre-processing
-    the extinction efficiencies for the required grain size
-    distribution. This is done in the syncretize repo under
-    'syncretize/src/syncretize/dust/
-    create_dustextcurve_draine_li.py' for the required dust
-    parameters. Currently only implemented for 2 grain sizes
-    of graphites and silicates, and 1 size of PAHs.
+    The optical depth along a line of sight is the sum over grain
+    populations of each population's mass opacity times its dust mass
+    column,
+
+        tau(lam) = sum_pops kappa_pop(lam; size params) * Sigma_dust,pop.
+
+    The mass opacities kappa (cm^2 per g of dust) are read from grids made
+    with syncretize's 'dust/create_dustextcurve_draine_li.py', which compute
+    them from Draine's optical tables on a grid of grain-size distribution
+    parameters. Each grid holds the materials of one family (silicate and
+    graphite, or ionised and neutral PAHs) and one size-distribution shape,
+    with axes (grain_size, grain_size_sigma) for a lognormal (the
+    mass-median radius and the width in ln a) or (grain_size_min,
+    grain_size_max) for a power law (the radius cut-offs).
+
+    The grid is loaded by the user and passed in; loading it with
+    Grid(..., spectra_group="attenuation_curves") instead of the default
+    "extinction_curves" gives attenuation (Q_abs + (1 - g) Q_sca) rather
+    than extinction (Q_ext) opacities.
+
+    A grain population is a named set of grains of one material with its
+    own size distribution and dust mass column. The populations of one curve
+    come from its grid; to combine grids (e.g. MRN and lognormal, or silicate,
+    graphite, and PAHs) the extinction/attenuation can be chained, since
+    the optical depth is additive.
+
+    Every population needs its dust mass column, sigmalos_{material}_{name}
+    (mass per area). Its size-distribution parameters are either fixed on
+    the curve, or given as a string naming the attribute to read them from
+    (e.g. on the emitter), in which case they can differ between particles.
+    Like any attenuation law parameter, columns and strings are looked up on
+    the emission model, the emission, the emitter and finally the curve.
 
     Attributes:
-        grid_name (string):
-            Name of the extinction curve grid (without hdf5
-            extension)
-        grid_dir (string):
-            Location of the grid
-        grain_dict (Dict):
-            Dictionary containing the grain type ('graphite' or
-            'silicate' or 'pahionised' or 'pahneutral') and their
-            corresponding centre of the grain size distribution in
-            microns.
-            E.g. grain_dict = {'graphite': [0.01, 0.1]}
+        grid (Grid):
+            The grid to read the dust opacities from.
+        populations (dict):
+            The populations of each material, as passed in.
+        curve_type (str):
+            The grid group the opacities were read from,
+            "extinction_curves" or "attenuation_curves".
     """
+
+    # The most wavelength sets, besides the one given at initialisation,
+    # whose resampled opacities are kept
+    _LAM_CACHE_SIZE = 8
 
     @timed("DraineLiGrainCurves.__init__")
     def __init__(
         self,
-        grid_name: str,
-        grid_dir: str,
-        grain_dict: Dict = None,
+        grid: Grid,
+        populations: Dict,
         lam: unyt_array = None,
     ):
-        """Initialise the Draine and Li extinction curves.
+        """Initialise the Draine and Li grain-size resolved curves.
 
-        Draine and Li extinction curves obtained from pre-processing the
-        extinction efficiencies for the required grain size distribution. This
-        is done in the syncretize repo under
-        'syncretize/src/syncretize/dust/
-        create_dustextcurve_draine_li.py' for the required dust parameters.
-        Currently only implemented for 2 grain sizes of graphites and
-        silicates, and 1 size of PAHs.
-
-        Attributes:
-            grid_name (string):
-                Name of the extinction curve grid (without hdf5
-                extension)
-            grid_dir (string):
-                Location of the grid
-            grain_dict (Dict):
-                Dictionary containing the grain type ('graphite' or
-                'silicate' or 'pahionised' or 'pahneutral') and their
-                corresponding centre of the grain size distribution in
-                microns.
-                E.g. grain_dict = {'graphite': [0.01, 0.1]}
+        Args:
+            grid (Grid):
+                The grid to read the dust opacities from. The curve uses
+                the grid's wavelengths and opacities as they are at
+                initialisation; later in-place changes to the grid (e.g.
+                reduce_rest_frame_range(..., inplace=True)) do not affect
+                it.
+            populations (dict):
+                The grain populations of each material in the grid. Each
+                material maps to a dict with "names", a list of population
+                names, and one entry per axis of the grid. An axis entry is
+                a single value used by every population or a list with one
+                value per population. A value is a number (in the axis
+                units, micron for radii, if it has none) or a string naming
+                the attribute holding a per-particle value, e.g.
+                {"silicate": {"names": ["small", "large"],
+                    "grain_size": [0.01, 0.1],
+                    "grain_size_sigma": [0.75, "silicate_sigma"]}}
+                for a lognormal size distribution grid with axes
+                (grain_size, grain_size_sigma).
             lam (unyt_array, optional):
-                The target wavelength array for the extinction curves.
-                If provided, the grid will be resampled to these wavelengths
-                once at init time for better performance.
-
+                Wavelengths to resample the grids to once at initialisation,
+                speeding up later calls at these wavelengths.
         """
-        # Attach information about the grid file
-        self.grid_name = grid_name
-        self.grid_dir = grid_dir
-
-        # Attach the grain dict
-        self.grain_dict = grain_dict
-
-        # Store the target wavelengths if provided
-        if lam is not None:
-            self.lam = lam.to("Angstrom")
-
-        # We always need to be passed a grain dict, we only have it as a
-        # keyword argument so we can raise a clear error message if it is
-        # not provided
-        if self.grain_dict is None:
-            raise exceptions.MissingArgument(
-                "Provide `grain_dict` when initialising this dust law. "
-                "For example, use grain_dict = {'graphite': [0.01, 0.1]}. "
-                "The grain definition should correspond to the grid you are "
-                "providing."
+        if not isinstance(grid, Grid):
+            raise exceptions.InconsistentArguments(
+                "grid must be a synthesizer Grid holding Draine and Li mass "
+                f"opacities, not {type(grid).__name__}."
             )
+        units = grid._model_metadata.get("opacity_units")
+        if units != "cm**2/g":
+            raise exceptions.InconsistentArguments(
+                f"{grid.grid_name} is not a mass-opacity grid (Model "
+                f"attribute opacity_units is {units!r}, expected "
+                "'cm**2/g'). Remake it with syncretize's "
+                "dust/create_dustextcurve_draine_li.py."
+            )
+        # Snapshot the grid, so in-place changes to the user's grid cannot
+        # desynchronise the curve from its wavelength cache. Those changes
+        # rebind arrays and add, remove or replace entries of the grid's
+        # lists and dicts (spectra, axes and their metadata, e.g. collapse
+        # pops axes) rather than writing into arrays, so the containers are
+        # copied and the arrays are shared: no opacity data is copied.
+        self.grid = copy.copy(grid)
+        for name, value in vars(grid).items():
+            if isinstance(value, (list, dict)):
+                setattr(self.grid, name, copy.copy(value))
+        self.populations = populations
+        # Default is extinction curves, overriden at the grid level
+        self.curve_type = grid._spectra_group or "extinction_curves"
 
-        # Define the description for the attenuation law.
+        self._populations = self._parse_populations(populations)
+
+        # The required parameters: every population's dust column, then
+        # every distinct string naming a per-particle size parameter
+        required_params = [pop["column"] for pop in self._populations]
+        for pop in self._populations:
+            for value in pop["values"].values():
+                if isinstance(value, str) and value not in required_params:
+                    required_params.append(value)
+        self._param_names = tuple(required_params)
+
         description = (
-            "DraineLiGrainCurves: Draine and Li dust grain model for "
-            "extinction curves obtained from pre-processing the extinction "
-            "efficiencies for the required grain size distribution. The "
-            "different components and their relationship with the "
-            "dust-to-gas ratio are extracted from a grid."
+            "DraineLiGrainCurves: Draine and Li dust attenuation from the "
+            "mass opacities of grain populations with given size "
+            f"distributions ({self.curve_type} of {grid.grid_name})."
         )
-
-        # Define the required parameters based on the grain types and sizes
-        required_params = [
-            f"sigmalos_{grain_type}_a{grain_size}um".replace(".", "p")
-            for grain_type, grain_sizes in self.grain_dict.items()
-            for grain_size in grain_sizes
-        ]
-        required_params.append("sigmalos_H")
-
-        # Set up the parent class
         AttenuationLaw.__init__(
             self,
             description=description,
             required_params=required_params,
             require_tau_v=False,
         )
+        self._check_param_names()
 
-        # Create and attach the grid object containing the attenuation curves
-        # for the different grain components
-        self._base_grid = Grid(
-            self.grid_name,
-            self.grid_dir,
-            ignore_lines=True,
-        )
-        # Use the base grid for initial validation
-        self.grid = self._base_grid
-        self._validate_grid()
+        # Check the fixed populations once, on the grid's own wavelengths
+        for pop in self._populations:
+            if pop["fixed"]:
+                values = {
+                    axis: np.array([value])
+                    for axis, value in pop["values"].items()
+                }
+                self._interpolate_opacities(
+                    grid, pop, values, np.ones(1, dtype=bool)
+                )
 
-        # Cache resampled grids keyed by wavelength tuple for quick lookup.
-        self._grid_cache = {}
-        self._sigmalos_h_cache = {}
-
-        # If lam was provided at init, pre-compute the resampled grid for that
-        # wavelength.
-        if hasattr(self, "lam"):
-            self._get_resampled_grid(self.lam)
+        # The resampled grid and the fixed populations' opacities, keyed by
+        # wavelengths. This is a least recently used cache holding up to
+        # _LAM_CACHE_SIZE entries, plus the entry for lam (if given), which
+        # is never evicted
+        self._lam_cache = OrderedDict()
+        self._pinned_lam_key = None
+        if lam is not None:
+            self.lam = lam.to("Angstrom")
+            self._get_opacities_at_lam(self.lam)
+            self._pinned_lam_key = self._lam_key(self.lam)
 
     def __repr__(self):
         """Return a string representation of the DraineLiGrainCurves object."""
-        return f"DraineLiGrainCurves(grid_name={self.grid_name})"
-
-    @timed("DraineLiGrainCurves._validate_grid")
-    def _validate_grid(self):
-        """Validate that the attenuation grid matches class expectations."""
-        # Ensure the supplied attenuation grid actually contains spectra.
-        if not self.grid.available_spectra_emissions:
-            raise exceptions.InconsistentArguments(
-                "DraineLiGrainCurves requires an attenuation grid with "
-                "spectra."
-            )
-
-        # Ensure the extraction machinery only has to deal with a single dust
-        # to gas ratio axis.
-        if len(self.grid._extract_axes) != 1:
-            raise exceptions.UnimplementedFunctionality(
-                "DraineLiGrainCurves only supports attenuation grids with "
-                "a single dtg axis."
-            )
-
-        # Record whether the grid uses a linear or logarithmic dtg axis.
-        self._dtg_axis_name = self.grid._extract_axes[0]
-        if self._dtg_axis_name not in ("dtg", "log10dtg"):
-            raise exceptions.UnimplementedFunctionality(
-                "DraineLiGrainCurves only supports attenuation grids with "
-                "a dtg or log10dtg extraction axis."
-            )
-
-        # Cache the set of available spectra and make sure every grain
-        # component implied by grain_dict exists on the grid.
-        self._available_grain_spectra = set(
-            self.grid.available_spectra_emissions
+        names = [pop["column"] for pop in self._populations]
+        return (
+            f"DraineLiGrainCurves(grid={self.grid.grid_name}, "
+            f"curve_type={self.curve_type}, populations={names})"
         )
-        expected_spectra = {
-            param.split("sigmalos_", 1)[-1].replace("0p", "0.")
-            for param in self._required_params
-            if param != "sigmalos_H"
-        }
-        missing_spectra = expected_spectra - self._available_grain_spectra
-        if missing_spectra:
-            raise exceptions.InconsistentArguments(
-                "The provided attenuation grid is missing the following "
-                f"grain components: {sorted(missing_spectra)}"
+
+    @staticmethod
+    def _as_values(value, units):
+        """Strip units (converting to units) and return a 1D float array."""
+        if isinstance(value, (unyt_array, unyt_quantity)):
+            if units in (None, "", "None"):
+                units = "dimensionless"
+            value = value.to(units)
+            value = value.d if value.ndim == 0 else value.ndview
+        return np.atleast_1d(np.asarray(value, dtype=float))
+
+    @timed("DraineLiGrainCurves._parse_populations")
+    def _parse_populations(self, populations: Dict):
+        """Check the populations and convert fixed values to grid units.
+
+        Args:
+            populations (dict):
+                The populations of each material in the grid, as passed in.
+
+        Returns:
+            list:
+                A list of dicts, one per population, with keys:
+                - "material": the material name (str)
+                - "name": the population name (str)
+                - "column": the dust column name (str)
+                - "values": a dict mapping each axis to its value (float
+                or str)
+                - "fixed": True if all values are fixed numbers,
+                False if any are strings naming attributes.
+        """
+        if not isinstance(populations, dict) or not populations:
+            raise exceptions.MissingArgument(
+                "Provide `populations`, mapping each material to its "
+                "population names and size parameters, e.g. "
+                "{'silicate': {'names': ['small'], "
+                + ", ".join(f"'{axis}': ..." for axis in self.grid.axes)
+                + "}}."
             )
+        axes = list(self.grid.axes)
+        parsed = []
+        for material, spec in populations.items():
+            where = f"populations[{material!r}]"
+            if material not in self.grid.available_spectra_emissions:
+                raise exceptions.InconsistentArguments(
+                    f"{self.grid.grid_name} has no {material} curves; "
+                    f"it holds {self.grid.available_spectra_emissions}."
+                )
+            if not isinstance(spec, dict):
+                raise exceptions.InconsistentArguments(
+                    f"{where} must be a dict with 'names' and the axes "
+                    f"{axes}, not {spec!r}."
+                )
 
-        # Ensure the dtg axis values are numerically well behaved before we use
-        # them for particle validation and interpolation.
-        grid_dtg = self.grid._extract_axes_values[self._dtg_axis_name]
-        if not np.all(np.isfinite(grid_dtg)):
-            raise exceptions.InconsistentArguments(
-                "The attenuation grid dtg axis must contain only finite "
-                "values."
-            )
-        if np.any(np.diff(grid_dtg) <= 0.0):
-            raise exceptions.InconsistentArguments(
-                "The attenuation grid dtg axis must be strictly increasing."
-            )
+            names = spec.get("names")
+            if not isinstance(names, (list, tuple)) or not names:
+                raise exceptions.InconsistentArguments(
+                    f"{where}['names'] must be a non-empty list of "
+                    f"population names, not {names!r}."
+                )
+            for name in names:
+                if not isinstance(name, str) or not name.isidentifier():
+                    raise exceptions.InconsistentArguments(
+                        f"Population name {name!r} of {material} must be a "
+                        "string that is a valid Python identifier."
+                    )
+            if len(set(names)) != len(names):
+                raise exceptions.InconsistentArguments(
+                    f"{where}['names'] has repeated names: {list(names)}"
+                )
 
-        # Cache the dtg range once so get_tau_at_lam only needs the per-call
-        # particle validation and extraction logic.
-        self._grid_dtg_min = np.min(grid_dtg)
-        self._grid_dtg_max = np.max(grid_dtg)
+            given = set(spec) - {"names"}
+            if given != set(axes):
+                missing = [axis for axis in axes if axis not in given]
+                extra = sorted(given - set(axes))
+                raise exceptions.InconsistentArguments(
+                    f"{where} must give the axes {axes} of "
+                    f"{self.grid.grid_name}"
+                    + (f"; missing {missing}" if missing else "")
+                    + (f"; unknown {extra}" if extra else "")
+                    + "."
+                )
 
-    @timed("DraineLiGrainCurves._get_resampled_grid")
-    def _get_resampled_grid(self, lam):
-        """Get or create a resampled grid for given wavelengths.
+            # One value per population for every axis
+            columns = {}
+            for axis in axes:
+                columns[axis] = self._axis_entries(
+                    spec[axis], len(names), f"{where}[{axis!r}]", axis
+                )
 
-        This method caches resampled grids for performance when the same
-        wavelengths are requested multiple times.
+            for i, name in enumerate(names):
+                values = {axis: columns[axis][i] for axis in axes}
+                parsed.append(
+                    {
+                        "material": material,
+                        "name": name,
+                        "column": f"sigmalos_{material}_{name}",
+                        "values": values,
+                        "fixed": not any(
+                            isinstance(v, str) for v in values.values()
+                        ),
+                    }
+                )
+        return parsed
+
+    @timed("DraineLiGrainCurves._axis_entries")
+    def _axis_entries(
+        self,
+        entry: Union[float, str, list, tuple, np.ndarray],
+        npops: int,
+        where: str,
+        axis: str,
+    ):
+        """Expand an axis entry to one value (float or str) per population.
+
+        Numbers are converted to the axis units of the grid and
+        checked to be usable.
+
+        Args:
+            entry (float, str, list, tuple, np.ndarray):
+                The axis entry to expand.
+            npops (int):
+                The number of populations to expand to.
+            where (str):
+                A string describing the location of the entry for error
+                messages.
+            axis (str):
+                The name of the axis for error messages and unit conversion.
+
+        Returns:
+            list:
+                A list of length npops with one value (float or str) per
+                population.
+        """
+        units = self.grid._axes_units[axis]
+        if isinstance(entry, unyt_array) and entry.ndim > 0:
+            entry = list(self._as_values(entry, units))
+        if isinstance(entry, (list, tuple)) or (
+            isinstance(entry, np.ndarray) and entry.ndim > 0
+        ):
+            entries = list(entry)
+            if len(entries) != npops:
+                raise exceptions.InconsistentArguments(
+                    f"{where} has {len(entries)} values for {npops} "
+                    "populations; give one value per population or a "
+                    "single value for all."
+                )
+        else:
+            entries = [entry] * npops
+
+        log_axis = axis not in self.grid._extract_axes
+        out = []
+        for value in entries:
+            if isinstance(value, str):
+                if not value.isidentifier():
+                    raise exceptions.InconsistentArguments(
+                        f"{where}: {value!r} must be a valid attribute name."
+                    )
+                out.append(value)
+                continue
+            try:
+                if value is None or isinstance(value, bool):
+                    raise TypeError
+                value = float(self._as_values(value, units)[0])
+            except (TypeError, ValueError):
+                raise exceptions.InconsistentArguments(
+                    f"{where}: {value!r} must be a number or a string "
+                    "naming the attribute holding it."
+                )
+            if not np.isfinite(value) or (log_axis and value <= 0):
+                raise exceptions.InconsistentArguments(
+                    f"{where}: {value!r} must be finite"
+                    + (" and positive." if log_axis else ".")
+                )
+            out.append(value)
+        return out
+
+    @timed("DraineLiGrainCurves._check_param_names")
+    def _check_param_names(self):
+        """Check the column and string names can be set on the curve.
+
+        They are set as attributes on a copy of the curve when it is
+        applied, so they must not shadow its own attributes.
+        """
+        columns = {pop["column"] for pop in self._populations}
+        reserved = set(dir(self)) | set(vars(self)) | {"lam", "_lam_cache"}
+        for name in self._param_names:
+            if name in reserved:
+                raise exceptions.InconsistentArguments(
+                    f"{name!r} is an attribute of DraineLiGrainCurves; "
+                    "choose another name."
+                )
+            if name not in columns and name.startswith("sigmalos_"):
+                raise exceptions.InconsistentArguments(
+                    f"{name!r} looks like a dust column; strings naming "
+                    "size parameters must not start with 'sigmalos_'."
+                )
+
+    @timed("DraineLiGrainCurves._get_opacities_at_lam")
+    def _get_opacities_at_lam(self, lam: unyt_array):
+        """Get the grid and the fixed populations' opacities at lam.
+
+        The opacities are interpolated linearly in wavelength (an opacity is
+        not a flux density, so it is not rebinned). Outside the wavelength
+        range of the grid the opacity is taken to be zero, with a warning.
 
         Args:
             lam (unyt_array):
-                The target wavelength array.
+                The target wavelengths (Angstrom).
 
         Returns:
-            Grid: The resampled grid.
+            tuple:
+                The grid at lam (a shallow copy with its own opacities; the
+                user's grid is left alone) and a dict mapping the index of
+                each fixed population to its opacity at lam, shape (nlam,).
         """
-        # `lam` has already been normalised to Angstrom by `@accepts`, so we
-        # can use its raw view directly here and avoid another unit conversion
-        # in the hot path.
-        lam_arr = np.atleast_1d(lam.ndview)
-        cache_key = tuple(lam_arr)
+        lam_arr = np.atleast_1d(np.asarray(lam.ndview, dtype=float))
+        key = self._lam_key(lam)
+        if key in self._lam_cache:
+            self._lam_cache.move_to_end(key)
+            return self._lam_cache[key]
 
-        # Check if we already have this configuration cached.
-        if cache_key in self._grid_cache:
-            return self._grid_cache[cache_key]
-
-        # Resample the base grid to the requested wavelengths
-        if lam_arr.size == 1:
-            # For scalar wavelengths, make a copy to avoid mutating the base
-            # grid.
-            grid = copy.deepcopy(self._base_grid)
-            # Pass the original lam with units to get_spectra_at_lam
-            spectra_at_lam = grid.get_spectra_at_lam(lam)
-            for spectra_id, spectra in spectra_at_lam.items():
-                grid.spectra[spectra_id] = spectra[..., np.newaxis]
-            grid.lam = lam_arr
-            grid._ensure_spectra_data_contiguous()
-        else:
-            # For arrays of wavelengths
-            grid = self._base_grid.reduce_rest_frame_lam(lam)
-
-        # Cache the resampled grid.
-        self._grid_cache[cache_key] = grid
-
-        return grid
-
-    @timed("DraineLiGrainCurves._get_sigmalos_h")
-    def _get_sigmalos_h(self, sigmalos_H):
-        """Prepare hydrogen column inputs for DTG calculations."""
-        cache_key = id(sigmalos_H)
-        cached = self._sigmalos_h_cache.get(cache_key)
-        if cached is not None and cached[0] is sigmalos_H:
-            return cached[1:]
-
-        if not isinstance(sigmalos_H, (unyt_quantity, unyt_array)):
-            raise exceptions.InconsistentArguments(
-                "Provide units to the sigmalos_H quantity"
+        grid_lam = np.asarray(self.grid.lam.to("Angstrom").ndview, float)
+        outside = (lam_arr < grid_lam[0]) | (lam_arr > grid_lam[-1])
+        if np.any(outside):
+            warn(
+                f"{np.sum(outside)} of the {lam_arr.size} wavelengths are "
+                f"outside the range of {self.grid.grid_name} "
+                f"({grid_lam[0]:g} - {grid_lam[-1]:g} Angstrom); the dust "
+                "optical depth is set to zero there."
             )
 
-        sigmalos_H_arr = np.atleast_1d(np.asarray(sigmalos_H.ndview))
-        column_units = sigmalos_H.units
-        nparticles = sigmalos_H_arr.size
-        valid_hydrogen = np.isfinite(sigmalos_H_arr) & (sigmalos_H_arr > 0.0)
+        grid = copy.copy(self.grid)
+        # Interpolate the grid's opacities to the requested wavelengths,
+        # here we want to get the shape of the opacity arrays at the requested
+        # wavelengths, so we use linear interpolation, not spectres. The
+        # resampled opacities keep the grid's precision
+        grid.spectra = {
+            spectra_id: np.ascontiguousarray(
+                interpolate.interp1d(
+                    grid_lam,
+                    spectra,
+                    axis=-1,
+                    kind="linear",
+                    bounds_error=False,
+                    fill_value=0.0,
+                )(lam_arr),
+                dtype=spectra.dtype,
+            )
+            for spectra_id, spectra in self.grid.spectra.items()
+        }
+        grid.lam = unyt_array(lam_arr, angstrom)
 
-        self._sigmalos_h_cache[cache_key] = (
-            sigmalos_H,
-            sigmalos_H_arr,
-            column_units,
-            nparticles,
-            valid_hydrogen,
-        )
-        return (
-            sigmalos_H_arr,
-            column_units,
-            nparticles,
-            valid_hydrogen,
-        )
+        kappa_fixed = {}
+        for i, pop in enumerate(self._populations):
+            if pop["fixed"]:
+                values = {
+                    axis: np.array([value])
+                    for axis, value in pop["values"].items()
+                }
+                kappa_fixed[i] = self._interpolate_opacities(
+                    grid, pop, values, np.ones(1, dtype=bool), check=False
+                )[0]
 
-    @accepts(
-        lam=angstrom,
-        sigmalos_H=Msun / pc**2,
-        sigmalos_dust=Msun / pc**2,
-    )
-    @timed("DraineLiGrainCurves.get_tau_at_lam")
-    def get_tau_at_lam(
+        self._lam_cache[key] = (grid, kappa_fixed)
+
+        # Evict the least recently used entries beyond the cache size,
+        # keeping the entry for the lam given at initialisation
+        unpinned = [k for k in self._lam_cache if k != self._pinned_lam_key]
+        for old_key in unpinned[
+            : max(0, len(unpinned) - self._LAM_CACHE_SIZE)
+        ]:
+            del self._lam_cache[old_key]
+
+        return self._lam_cache[key]
+
+    @staticmethod
+    def _lam_key(lam: unyt_array):
+        """Return the wavelength cache key of lam (Angstrom)."""
+        return tuple(np.atleast_1d(np.asarray(lam.ndview, dtype=float)))
+
+    @timed("DraineLiGrainCurves._interpolate_opacities")
+    def _interpolate_opacities(
         self,
-        lam: unyt_array,
-        sigmalos_H: unyt_array,
-        **sigmalos_dust: unyt_array,
+        grid: Grid,
+        pop: Dict,
+        values: Dict,
+        valid: np.ndarray,
+        check: bool = True,
     ):
+        """Interpolate a population's opacity at each particle's sizes.
+
+        Args:
+            grid (Grid):
+                The grid to interpolate (at the wanted wavelengths).
+            pop (dict):
+                The population.
+            values (dict):
+                The size parameters of each particle, in grid units, keyed
+                by axis.
+            valid (np.ndarray of bool):
+                The particles to interpolate (the others are zero).
+            check (bool):
+                Whether to warn about values outside the axes and raise
+                for empty grid cells.
+
+        Returns:
+            np.ndarray:
+                The opacities in cm^2/g, shape (nparticles, nlam).
+        """
+        nparticles = valid.size
+        label = f"{pop['material']} population {pop['name']}"
+
+        # The axes, particle values and weights must match the precision
+        # of the opacities (set by the grid's use_precision)
+        dtype = grid.spectra[pop["material"]].dtype
+        axis_values, part_values = [], []
+        for axis, extract in zip(grid.axes, grid._extract_axes):
+            vals = values[axis]
+            log_axis = extract != axis
+            ok = np.isfinite(vals) & ((vals > 0.0) if log_axis else True)
+            if np.any(valid & ~ok):
+                raise exceptions.InconsistentArguments(
+                    f"The {axis} of {label} must be finite"
+                    + (" and positive" if log_axis else "")
+                    + " wherever its dust column is positive."
+                )
+            if log_axis:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    vals = np.log10(vals)
+            axis_values.append(grid._extract_axes_values[extract])
+            part_values.append(np.ascontiguousarray(vals, dtype=dtype))
+
+        # Power-law cutoffs must be ordered. This is checked before the
+        # interpolation, which would clamp reversed cutoffs outside the
+        # axes onto a valid cell
+        if "grain_size_min" in values and "grain_size_max" in values:
+            units = grid._axes_units
+            a_min = np.asarray(values["grain_size_min"], dtype=float)
+            a_max = (
+                unyt_array(
+                    np.asarray(values["grain_size_max"], dtype=float),
+                    Unit(units["grain_size_max"]),
+                    bypass_validation=True,
+                )
+                .to(units["grain_size_min"])
+                .ndview
+            )
+            reversed_cutoffs = valid & ~(a_min < a_max)
+            if np.any(reversed_cutoffs):
+                i = np.flatnonzero(reversed_cutoffs)[0]
+                raise exceptions.InconsistentArguments(
+                    f"{np.sum(reversed_cutoffs)} particle(s) of {label} have "
+                    "grain_size_min >= grain_size_max, e.g. "
+                    f"grain_size_min={a_min[i]:g}, "
+                    f"grain_size_max={a_max[i]:g} "
+                    f"{units['grain_size_min']}; grain_size_min must be "
+                    "below grain_size_max wherever the dust column is "
+                    "positive."
+                )
+
+        if check:
+            # Values outside the axes are clamped to the axis edges by the
+            # interpolation
+            inside = np.ones(nparticles, dtype=bool)
+            for axis_vals, vals in zip(axis_values, part_values):
+                inside &= (vals >= axis_vals.min()) & (vals <= axis_vals.max())
+            frac_outside = np.sum(valid & ~inside) / max(np.sum(valid), 1)
+            if frac_outside > 0.0 and pop["fixed"]:
+                given = ", ".join(
+                    f"{axis}={val:g}" for axis, val in pop["values"].items()
+                )
+                warn(
+                    f"The size parameters of {label} ({given}) are outside "
+                    f"the axes of {grid.grid_name}; they are clamped to the "
+                    "axis edges."
+                )
+            elif frac_outside > 0.0:
+                warn(
+                    f"{frac_outside * 100:.2f}% of the particles have "
+                    f"{label} size parameters outside the axes of "
+                    f"{grid.grid_name}; they are clamped to the axis edges."
+                )
+
+        kappa = compute_particle_seds(
+            grid.spectra[pop["material"]],
+            tuple(axis_values),
+            tuple(part_values),
+            np.ones(nparticles, dtype=dtype),
+            np.array(grid.shape, dtype=np.int32),
+            len(axis_values),
+            nparticles,
+            grid.nlam,
+            "cic",
+            1,
+            valid,
+            None,
+            False,
+            dtype,
+            tuple(grid._extract_axes),
+        )
+
+        if check:
+            # Cells with no valid size distribution (e.g. grain_size_min >=
+            # grain_size_max in a power-law grid) are NaN in the grid
+            bad = valid & ~np.all(np.isfinite(kappa), axis=1)
+            if np.any(bad):
+                i = np.flatnonzero(bad)[0]
+                example = ", ".join(
+                    f"{axis}={values[axis][i]:g}" for axis in grid.axes
+                )
+                raise exceptions.InconsistentArguments(
+                    f"{np.sum(bad)} particle(s) of {label} fall next to "
+                    f"empty (NaN) cells of {grid.grid_name}, e.g. "
+                    f"{example}. Power-law grids have no curve where "
+                    "grain_size_min >= grain_size_max."
+                )
+        return kappa
+
+    @timed("DraineLiGrainCurves._resolve_params")
+    def _resolve_params(self, params: Dict):
+        """Combine call parameters with values set on the curve.
+
+        The call's parameters are applied to a copy of the curve with
+        _with_params, as get_transmission does for parameters found on an
+        emission model or emitter, so they take precedence over values
+        already set on the curve.
+
+        Args:
+            params (dict):
+                The parameters passed to the call.
+
+        Returns:
+            dict:
+                A dict mapping each required parameter name with a value,
+                from the call or the curve, to that value.
+        """
+        # Check the names first, so a misspelt parameter raises rather than
+        # being set on the copy and ignored
+        unknown = set(params) - set(self._param_names)
+        if unknown:
+            raise exceptions.InconsistentArguments(
+                f"Unknown parameters {sorted(unknown)}; expected some of "
+                f"{list(self._param_names)}."
+            )
+        curve = self._with_params(**params)
+        return {
+            name: getattr(curve, name)
+            for name in self._param_names
+            if getattr(curve, name, None) is not None
+        }
+
+    @accepts(lam=angstrom)
+    @timed("DraineLiGrainCurves.get_tau_at_lam")
+    def get_tau_at_lam(self, lam: unyt_array, **params: unyt_array):
         """Calculate optical depth at a wavelength.
+
+        Only the populations with a dust column (given here or set on the
+        curve) contribute, so a single population can be evaluated on its
+        own. A population with a column also needs the values of any of its
+        size parameters given as strings.
 
         Args:
             lam (unyt_array, float):
                 An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
-            sigmalos_H (unyt array):
-                Line-of-sight H density in units of Msun/pc^2
-            sigmalos_dust (Dict: unyt_array):
-                Dictionary containing the different
-                line-of-sight dust density of the dust
-                components. This should follow the format
-                'sigmalos_{grain_type}_a{grain_bin_centre}um':
-                unyt_array (units of Msun/pc^2). The function will
-                unpack the contents.
+            **params:
+                Dust column density sigmalos_{material}_{name} (mass per
+                area with units, e.g. Msun/pc**2) and the size parameters
+                named by strings in populations (in the axis units if
+                unitless), each a scalar or one value per particle.
 
         Returns:
-            optical depth (unyt_array, float)
-                The optical depth at the given wavlength ((N_dtg, N_lambda)
-                if sigmalos input is array-like, otherwise shape (N_lambda,)).
-                Dimensionless
+            np.ndarray
+                The (dimensionless) optical depth at the given wavelengths,
+                shape (N_particles, N_lambda) if any parameter is array-like,
+                otherwise (N_lambda,).
         """
-        # Map the public keyword arguments onto the spectra names stored in the
-        # attenuation grid. TODO: modify the grid generation files to remove
-        # this remapping.
-        component_datasets = {
-            component_key: component_key.split("sigmalos_", 1)[-1].replace(
-                "0p", "0."
+        params = self._resolve_params(params)
+        # Only all-scalar parameters give a single curve; any array, even of
+        # length one, keeps the particle dimension
+        squeeze = all(np.ndim(value) == 0 for value in params.values())
+        active = [
+            (i, pop)
+            for i, pop in enumerate(self._populations)
+            if pop["column"] in params
+        ]
+        if not active:
+            raise exceptions.MissingArgument(
+                "Provide the dust column of at least one population, e.g. "
+                f"{self._populations[0]['column']}."
             )
-            for component_key in sigmalos_dust
-        }
 
-        # Prepare hydrogen column densities
-        (
-            sigmalos_H,
-            column_units,
-            nparticles,
-            valid_hydrogen,
-        ) = self._get_sigmalos_h(sigmalos_H)
-
-        # Get or create the resampled grid for this wavelength.
-        grid = self._get_resampled_grid(lam)
-
-        # Reuse the validated grid axis metadata cached during construction.
-        dtg_axis_name = self._dtg_axis_name
-
-        # Verify all requested grain types are available
-        for dataset_key in component_datasets.values():
-            if dataset_key not in self._available_grain_spectra:
+        # Dust columns times the kappa-to-tau conversion, so that
+        # tau = kappa * column
+        columns = {}
+        for _, pop in active:
+            column = params[pop["column"]]
+            if not isinstance(column, (unyt_array, unyt_quantity)):
                 raise exceptions.InconsistentArguments(
-                    f"Grain type {dataset_key} not in the provided dust grid!"
+                    f"Provide units for {pop['column']} (a dust mass column)."
                 )
-
-        # Accumulate the contribution from each grain component into the final
-        # optical-depth array.
-        # Evaluate at the precision of the wavelengths we were given (dust
-        # curves are evaluated at the spectra precision, see
-        # evaluate_dust_curve_at_dtype)
-        tau_dtype = np.result_type(np.asarray(lam).dtype, np.float32)
-        tau_all = np.zeros((nparticles, grid.nlam), dtype=tau_dtype)
-        tau_scale = (
-            ((1.0 * cm**2) / _GAS_MASS_PER_H).to(1 / column_units).ndview
-        )
-        grid_dtg_axis = grid._extract_axes_values[dtg_axis_name]
-        grid_shape = np.array(grid.shape, dtype=np.int32)
-        grid_weights = np.ones(nparticles)
-        dtg = np.ones(nparticles, dtype=float)
-        valid = np.empty(nparticles, dtype=bool)
-        hydrogen_column_scale = np.zeros(nparticles, dtype=float)
-
-        # Loop over the dust components
-        for component_key, dust_col in sigmalos_dust.items():
-            # Unit conversion/validation for dust columns is now handled by
-            # `@accepts(..., sigmalos_dust=...)`, so the hot path only needs a
-            # cheap array view plus any required broadcasting to the particle
-            # count.
-            dust_col = np.atleast_1d(np.asarray(dust_col.ndview))
-
-            if dust_col.size not in (1, nparticles):
-                raise exceptions.InconsistentArguments(
-                    f"{component_key} has length {dust_col.size}, but "
-                    f"expected 1 or {nparticles}."
-                )
-
-            if dust_col.size == 1 and nparticles > 1:
-                dust_col = np.broadcast_to(dust_col, (nparticles,))
-
-            # Map the public keyword argument onto the spectra name stored in
-            # the attenuation grid.
-            dataset_key = component_datasets[component_key]
-
-            valid[:] = (
-                valid_hydrogen & np.isfinite(dust_col) & (dust_col > 0.0)
+            columns[pop["column"]] = _TAU_PER_KAPPA_SIGMA * np.atleast_1d(
+                np.asarray(column.to(Msun / pc**2).ndview, dtype=float)
             )
+
+        # Per-particle size parameters, in grid units. A parameter can be
+        # used by several axes, so it is converted to the units of each
+        # (keyed by name and units, sharing a conversion where they agree)
+        strings = {}
+        for _, pop in active:
+            for axis, value in pop["values"].items():
+                if not isinstance(value, str):
+                    continue
+                key = (value, self.grid._axes_units[axis])
+                if key in strings:
+                    continue
+                if value not in params:
+                    raise exceptions.MissingArgument(
+                        f"{pop['column']} was given but not {value}, the "
+                        f"{axis} of {pop['material']} population "
+                        f"{pop['name']}."
+                    )
+                strings[key] = self._as_values(params[value], key[1])
+
+        sizes = {v.size for v in (*columns.values(), *strings.values())}
+        nparticles = max(sizes)
+        if not sizes <= {1, nparticles}:
+            raise exceptions.InconsistentArguments(
+                "All parameters must be scalars or have one value per "
+                f"particle (found sizes {sorted(sizes)})."
+            )
+
+        grid, kappa_fixed = self._get_opacities_at_lam(lam)
+        tau = np.zeros((nparticles, grid.nlam))
+        for i, pop in active:
+            column = np.broadcast_to(columns[pop["column"]], (nparticles,))
+            valid = np.isfinite(column) & (column > 0.0)
             if not np.any(valid):
                 continue
+            column = np.where(valid, column, 0.0)
 
-            dtg.fill(1.0)
-            dtg[valid] = dust_col[valid] / (
-                sigmalos_H[valid] * _DRAINE_LI_MEAN_MOLECULAR_WEIGHT
-            )
+            if pop["fixed"]:
+                tau += column[:, np.newaxis] * kappa_fixed[i][np.newaxis, :]
+                continue
 
-            # Log the grid axis if we need to
-            dtg_grid_values = (
-                np.log10(dtg) if dtg_axis_name == "log10dtg" else dtg
-            )
+            values = {
+                axis: np.broadcast_to(
+                    strings[(value, self.grid._axes_units[axis])]
+                    if isinstance(value, str)
+                    else value,
+                    (nparticles,),
+                )
+                for axis, value in pop["values"].items()
+            }
+            kappa = self._interpolate_opacities(grid, pop, values, valid)
+            tau += column[:, np.newaxis] * kappa
 
-            # Call the particle spectra extension directly for this single
-            # extraction axis instead of going through generate_lnu.
-            component_alam_by_hydrogen_col = compute_particle_seds(
-                grid.spectra[dataset_key],
-                (grid_dtg_axis,),
-                (dtg_grid_values,),
-                grid_weights,
-                grid_shape,
-                1,
-                nparticles,
-                grid.nlam,
-                "cic",
-                1,
-                valid,
-                None,
-                False,
-                tau_dtype,
-                (dtg_axis_name,),
-            )
+        if squeeze:
+            return tau[0]
+        return tau
 
-            # Grid values are in units of mag cm^2 / H nucleus, so we need to
-            # convert from mag cm^2 / H nucleus into optical depth per hydrogen
-            # column
-            component_tau = component_alam_by_hydrogen_col / 1.086
-            # Convert to units of optical depth per column density in the
-            # input sigmalos_H units
-            component_tau *= tau_scale
-
-            hydrogen_column_scale.fill(0.0)
-            hydrogen_column_scale[valid] = sigmalos_H[valid]
-            tau_all += component_tau * hydrogen_column_scale[:, np.newaxis]
-
-        # Preserve the previous scalar-like return shape for single-particle
-        # inputs.
-        if tau_all.shape[0] == 1:
-            return tau_all[0]
-        return tau_all
-
-    @accepts(
-        lam=angstrom,
-        sigmalos_H=Msun / pc**2,
-        sigmalos_dust=Msun / pc**2,
-    )
+    @accepts(lam=angstrom)
     def get_tau(
         self,
         lam: unyt_array,
-        sigmalos_H: unyt_array = None,
-        **sigmalos_dust: unyt_array,
+        **params: unyt_array,
     ):
         """Calculate optical depth normalised at V-band at a wavelength.
 
         Args:
-            lam (float/array-like, float):
-                An array of wavelengths or a single wavlength at which to
+            lam (unyt_array):
+                An array of wavelengths or a single wavelength at which to
                 calculate optical depths (in AA, global unit).
-            sigmalos_H (unyt array):
-                Line-of-sight H density in units of
-                Msun/pc^2
-            sigmalos_dust (Dict: unyt_array):
-                Dictionary containing the different
-                line-of-sight dust density of the dust
-                components. This should follow the format
-                'sigmalos_{grain_type}_a{grain_bin_centre}um':
-                unyt_array (units of Msun/pc^2). The function will
-                unpack the contents.
+            **params:
+                The dust columns and size parameters, as in get_tau_at_lam.
 
         Returns:
-            optical depth/optical depth at V-band (unyt_array, float)
-                The optical depth at the given wavlength ((N_dtg, N_lambda)
-                if sigmalos input is array-like, otherwise shape (N_lambda,)).
-                Dimensionless
+            np.ndarray
+                tau(lam) / tau(V), shaped as in get_tau_at_lam.
+
+        Raises:
+            InconsistentArguments:
+                If the grid does not cover the V band (5500 Angstrom).
         """
-        if sigmalos_H is None:
-            sigmalos_H = getattr(self, "sigmalos_H", None)
+        # The normalisation needs the V band; outside the grid tau(V) would
+        # be zero and every curve would come out as zero
+        grid_lam = self.grid.lam.to("Angstrom").ndview
+        if not grid_lam[0] <= 5500.0 <= grid_lam[-1]:
+            raise exceptions.InconsistentArguments(
+                f"{self.grid.grid_name} ({grid_lam[0]:g} - "
+                f"{grid_lam[-1]:g} Angstrom) does not cover the V band "
+                "(5500 Angstrom), so the curve cannot be normalised there. "
+                "Use get_tau_at_lam for the unnormalised optical depth."
+            )
 
-        if not sigmalos_dust:
-            # Collect any attributes starting with 'sigmalos_'
-            sigmalos_dust = {
-                key: getattr(self, key)
-                for key in vars(self)
-                if key.startswith("sigmalos_") and key != "sigmalos_H"
-            }
+        tau_lam = self.get_tau_at_lam(lam, **params)
+        tau_V = self.get_tau_at_lam(5500 * angstrom, **params)
 
-        tau_lam = self.get_tau_at_lam(lam, sigmalos_H, **sigmalos_dust)
-        tau_V = self.get_tau_at_lam(
-            5500 * angstrom, sigmalos_H, **sigmalos_dust
-        )
-
-        # Ignore divide-by-zero and invalid operations because zero column
-        # densities will result in tau_V = 0. The resulting NaNs and Infs are
-        # subsequently cleaned up by np.nan_to_num.
+        # Zero columns give tau_V = 0; clean up the resulting NaNs and Infs
         with np.errstate(invalid="ignore", divide="ignore"):
             out = tau_lam / tau_V
-
-        out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
-        return out
+        # 0/0 (no dust) is cleaned to zero below, but dust with no opacity
+        # at the V band cannot be normalised
+        if np.any(np.isinf(out)):
+            raise exceptions.InconsistentArguments(
+                f"{self.grid.grid_name} has zero opacity at the V band "
+                "(5500 Angstrom) for a population with a positive dust "
+                "column, so the curve cannot be normalised there."
+            )
+        return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
 
     @accepts(lam=angstrom)
     @timed("DraineLiGrainCurves.get_transmission")
-    def get_transmission(self, tau_v=None, lam=None, **dust_curve_kwargs):
+    def get_transmission(
+        self,
+        tau_v=None,
+        lam: Union[np.ndarray, float] = None,
+        **dust_curve_kwargs: Dict,
+    ):
         """Compute the transmission curve.
 
-         Returns the transmitted flux/luminosity fraction based on an optical
+        Returns the transmitted flux/luminosity fraction based on an optical
         depth at a range of wavelengths.
 
         Args:
             tau_v (None):
-                Optical depth at V-band, not required here.
+                Not used: the optical depth follows from the dust columns.
             lam (np.ndarray of float):
-                The wavelengths (with units) at which to calculate
+                The wavelengths (with units) at which to calculate the
                 transmission.
             **dust_curve_kwargs (dict):
-                Additional keyword arguments to be passed to the dust curve
-                which have been defined on the emitter or model.
+                The dust columns and size parameters found on the model or
+                emitter.
 
         Returns:
             np.ndarray of float:
-                The transmission at each wavelength
+                The transmission at each wavelength.
         """
         if tau_v is not None:
             warn(
@@ -2215,20 +2513,7 @@ class DraineLiGrainCurves(AttenuationLaw):
                 "not use tau_v. Ignoring tau_v in the calculation."
             )
 
-        # Apply any parameters defined on the model or emitter to a copy, so
-        # this curve is left alone for anything else using it
+        # Apply the parameters to a copy, leaving this curve alone for
+        # anything else using it, then evaluate with everything it holds
         curve = self._with_params(**dust_curve_kwargs)
-
-        sigmalos_H = getattr(curve, "sigmalos_H", None)
-
-        # Gather the sigmalos_* dust components
-        sigmalos_dust = {
-            key: getattr(curve, key)
-            for key in vars(curve)
-            if key.startswith("sigmalos_") and key != "sigmalos_H"
-        }
-
-        # Compute tau_lam directly (tau_v is not used for this model)
-        tau_lam = curve.get_tau_at_lam(lam, sigmalos_H, **sigmalos_dust)
-
-        return np.exp(-tau_lam)
+        return np.exp(-curve.get_tau_at_lam(lam))
