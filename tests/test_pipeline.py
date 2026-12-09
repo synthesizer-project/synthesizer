@@ -405,6 +405,37 @@ class TestMemoryProfiling:
         mem = get_full_memory(data)
         assert mem > 0
 
+    def test_get_full_memory_changing_mapping(self):
+        """Test a mapping changed by another thread is measured again."""
+
+        class Changing(dict):
+            """A dictionary which changes the first time it is looped over.
+
+            Attributes:
+                changed (bool): Whether the dictionary has changed yet.
+            """
+
+            changed = False
+
+            def items(self):
+                """Loop over the items, failing as a changed dict once.
+
+                Yields:
+                    tuple: Each key and value in the dictionary.
+
+                Raises:
+                    RuntimeError: The first time this is looped over.
+                """
+                if not self.changed:
+                    self.changed = True
+                    raise RuntimeError("dictionary changed size")
+                yield from super().items()
+
+        # The change should be retried rather than raised
+        data = Changing(a=np.zeros(10))
+        assert get_full_memory(data) > 0
+        assert data.changed
+
     def test_get_full_memory_numpy(self):
         """Test memory estimation for NumPy arrays."""
         # Small array

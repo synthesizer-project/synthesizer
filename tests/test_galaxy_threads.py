@@ -184,6 +184,10 @@ def test_threaded_matches_serial(
     # The worker threads' counts must sum to the serial counts
     assert serial._op_counts == threaded._op_counts
 
+    # And their timings must have been summed into the main ones
+    assert serial._op_timing.keys() == threaded._op_timing.keys()
+    assert threaded._op_timing["Lnu Spectra"] > 0
+
 
 def test_worker_error_propagates(no_gil, test_grid, nebular_emission_model):
     """Test an error on a worker thread is raised by run."""
@@ -202,6 +206,10 @@ def test_worker_error_propagates(no_gil, test_grid, nebular_emission_model):
     # The worker's error should be raised by run on the main thread
     with pytest.raises(ValueError, match="boom"):
         pipeline.run()
+
+    # No galaxy finished, so none should have been counted or timed
+    assert pipeline._op_counts["Lnu Spectra"] == 0
+    assert pipeline._op_timing["Lnu Spectra"] == 0
 
 
 def _read_datasets(path):
@@ -323,3 +331,99 @@ def test_threaded_checkpoint_resume_matches_serial(
     assert len(outputs) > 0
     for key in outputs:
         np.testing.assert_array_equal(expected[key], found[key], err_msg=key)
+
+
+def test_cosmic_sed_ignores_analysis_changes(
+    no_gil, test_grid, nebular_emission_model
+):
+    """Test the cosmic SED uses the galaxy as it was before the analysis.
+
+    Args:
+        no_gil (None): Pretends the GIL is disabled.
+        test_grid (Grid): The grid the galaxies are made with.
+        nebular_emission_model (EmissionModel): The model to run with.
+    """
+
+    def _move(gal):
+        """Move a galaxy out of the cosmic SED's redshift range.
+
+        Args:
+            gal (Galaxy): The galaxy to move.
+
+        Returns:
+            float: The galaxy's new redshift.
+        """
+        gal.redshift = 100.0
+        return gal.redshift
+
+    # Run a cosmic SED filtered on redshift with and without an analysis
+    # function which changes the redshift
+    cosmic_lnus = []
+    for analysis in (False, True):
+        pipeline = Pipeline(
+            nebular_emission_model, verbose=0, nr_galaxy_threads=2
+        )
+        if analysis:
+            pipeline.add_analysis_func(_move, "Move")
+        pipeline.add_galaxies(_make_galaxies(test_grid))
+        pipeline.get_spectra()
+        pipeline.get_cosmic_sed(gal_attr="redshift", upper_bound=2.5)
+        pipeline.run()
+        cosmic_lnus.append(pipeline.io_buffers.cosmic_lnus)
+
+    # The analysis function must not have changed which galaxies contribute
+    assert len(cosmic_lnus[0]["Stars"]) > 0
+    _assert_same(*cosmic_lnus, "cosmic_lnus")
+
+
+def test_repeated_galaxy_matches_serial(
+    no_gil, test_grid, nebular_emission_model
+):
+    """Test a galaxy added more than once is never on two threads at once.
+
+    Args:
+        no_gil (None): Pretends the GIL is disabled.
+        test_grid (Grid): The grid the galaxies are made with.
+        nebular_emission_model (EmissionModel): The model to run with.
+    """
+    # Run the same galaxy objects twice over, serially and on threads
+    lnu_spectra = []
+    for nr_galaxy_threads in (1, 4):
+        pipeline = Pipeline(
+            nebular_emission_model,
+            verbose=0,
+            nr_galaxy_threads=nr_galaxy_threads,
+        )
+        pipeline.add_galaxies(_make_galaxies(test_grid, ngal=3) * 2)
+        pipeline.get_spectra()
+        pipeline.get_cosmic_sed()
+
+        # Record how many threads are processing each galaxy at once
+        original = pipeline._process_galaxy
+        active = []
+
+        def _tracked(gal, igal, original=original, active=active):
+            """Process a galaxy, checking no other thread is processing it.
+
+            Args:
+                gal (Galaxy): The galaxy to process.
+                igal (int): The index of the galaxy.
+                original (callable): The method doing the processing.
+                active (list): The galaxies being processed.
+
+            Returns:
+                float: The time taken to process the galaxy.
+            """
+            assert not any(g is gal for g in active)
+            active.append(gal)
+            try:
+                return original(gal, igal)
+            finally:
+                active.remove(gal)
+
+        pipeline._process_galaxy = _tracked
+        pipeline.run()
+        lnu_spectra.append(pipeline.io_buffers.lnu_spectra)
+
+    # The outputs must be identical
+    _assert_same(*lnu_spectra, "lnu_spectra")

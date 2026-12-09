@@ -1105,8 +1105,31 @@ def get_dataset_properties(data, comm, root=0):
     return shapes, dtypes, units, out_paths
 
 
+def _snapshot(items):
+    """Return a list of the items in a container another thread may change.
+
+    A container changing size while it is looped over raises a RuntimeError
+    (e.g. a filter cache growing on a Pipeline galaxy thread), so we copy
+    the items out, trying again if the container changed during the copy.
+
+    Args:
+        items (iterable): The container (or view of it) to copy.
+
+    Returns:
+        list: The items in the container.
+    """
+    while True:
+        try:
+            return list(items)
+        except RuntimeError:
+            continue
+
+
 def get_full_memory(obj, seen=None):
     """Estimate memory usage of a Python object, including NumPy arrays.
+
+    This is safe to call while other threads are changing the containers
+    being measured (see _snapshot).
 
     Args:
         obj: The object to inspect.
@@ -1132,7 +1155,7 @@ def get_full_memory(obj, seen=None):
     # Built-in container types
     elif isinstance(obj, Mapping):
         size += sys.getsizeof(obj)
-        for k, v in obj.items():
+        for k, v in _snapshot(obj.items()):
             size += get_full_memory(k, seen)
             size += get_full_memory(v, seen)
 
