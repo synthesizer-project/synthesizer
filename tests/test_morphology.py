@@ -1248,7 +1248,7 @@ class TestPixelIntegration:
         edges = res * (np.arange(npix + 1) - npix / 2)
         px = np.diff(0.5 * (1 + erf((edges - x0) / (np.sqrt(2) * sx))))
         py = np.diff(0.5 * (1 + erf((edges - y0) / (np.sqrt(2) * sy))))
-        return np.outer(py, px)
+        return np.outer(px, py)
 
     @pytest.mark.parametrize(
         "sx, sy, x0, y0",
@@ -1294,11 +1294,37 @@ class TestPixelIntegration:
         )
 
     def test_point_source_pixel(self):
-        """A point source lands in the pixel containing it (x is columns)."""
+        """A point source lands in the pixel containing it (x comes first)."""
         point = PointSource(offset=np.array([1.04, -0.23]) * kpc)
         grid = point.get_density_grid(RESOLUTION, NPIX)
         assert grid.sum() == 1.0
-        assert grid[22, 35] == 1.0  # y = -0.23 is row 22, x = 1.04 col 35
+        assert grid[35, 22] == 1.0  # x = 1.04 is pixel 35, y = -0.23 is 22
+
+    def test_axis_order_matches_particle_images(self):
+        """Parametric and particle images share an axis order.
+
+        A point source and a particle at the same position should land in
+        the same pixel of an (npix_x, npix_y) image.
+        """
+        # Image a point source off centre in a non-square image
+        position = np.array([1.04, -0.23, 0.0])
+        point = PointSource(offset=position[:2] * kpc)
+        parametric = Image(resolution=RESOLUTION, fov=(6, 4) * kpc)
+        parametric.generate_img_smoothed(
+            unyt_quantity(1.0, units="Msun"), morphology=point
+        )
+
+        # And a particle at the same position
+        particle = Image(resolution=RESOLUTION, fov=(6, 4) * kpc)
+        particle.generate_img_hist(
+            unyt_array([1.0], "Msun"),
+            coordinates=unyt_array(position[None, :], kpc),
+        )
+
+        # Both should be x first and light up the same pixel
+        assert parametric.arr.shape == (60, 40)
+        assert particle.arr.shape == (60, 40)
+        np.testing.assert_array_equal(parametric.arr, particle.arr)
 
     def test_point_source_outside_image(self):
         """A point source outside the image contributes no light."""
@@ -1475,9 +1501,9 @@ class TestImagingExtension:
         img.generate_img_smoothed(signal, morphology=morph, normalisation=mass)
 
         # Each population's own signal comes back at its centre
-        ny, nx = img.arr.shape
-        np.testing.assert_allclose(img.arr[ny // 2, 20], 2.0, rtol=1e-6)
-        np.testing.assert_allclose(img.arr[ny // 2, nx - 20], 5.0, rtol=1e-6)
+        nx, ny = img.arr.shape
+        np.testing.assert_allclose(img.arr[20, ny // 2], 2.0, rtol=1e-6)
+        np.testing.assert_allclose(img.arr[nx - 20, ny // 2], 5.0, rtol=1e-6)
 
     def test_images_from_morphology(self):
         """An ImageCollection can be made straight from a morphology.
@@ -1543,7 +1569,7 @@ class TestImagingExtension:
         signals = np.ones((2, 3), dtype=np.float32)
         cube = annuli.get_weighted_density_grid(RESOLUTION, NPIX, signals)
         assert cube.dtype == np.float32
-        assert cube.shape == (NPIX[1], NPIX[0], 3)
+        assert cube.shape == (NPIX[0], NPIX[1], 3)
 
     def test_empty_image(self):
         """An image with no pixels is empty."""

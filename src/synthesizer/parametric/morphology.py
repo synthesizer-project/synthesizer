@@ -92,7 +92,7 @@ class MorphologyBase(ABC):
         """
         bins = resolution * (np.arange(npix) - (npix - 1) / 2)
 
-        xx, yy = np.meshgrid(bins, bins)
+        xx, yy = np.meshgrid(bins, bins, indexing="ij")
 
         img = self.compute_density_grid(xx, yy)[0]
 
@@ -151,7 +151,8 @@ class MorphologyBase(ABC):
 
         Returns:
             tuple of unyt_array:
-                The x and y coordinate of each pixel centre.
+                The x and y coordinate of each pixel centre, each with
+                shape (npix[0], npix[1]).
         """
         # Define 1D bin centres of each pixel, spaced by the resolution and
         # symmetric about the origin
@@ -162,8 +163,12 @@ class MorphologyBase(ABC):
             np.arange(npix[1]) - (npix[1] - 1) / 2 + offset[1]
         )
 
-        # Convert the 1D grid into 2D grids coordinate grids
-        xx, yy = np.meshgrid(xbin_centres, ybin_centres) * resolution.units
+        # Convert the 1D grid into 2D grids coordinate grids (with x along the
+        # first axis, as in an image)
+        xx, yy = (
+            np.meshgrid(xbin_centres, ybin_centres, indexing="ij")
+            * resolution.units
+        )
         return xx, yy
 
     @staticmethod
@@ -299,7 +304,7 @@ class MorphologyBase(ABC):
 
         Returns:
             np.ndarray:
-                The weighted density grid with shape (npix[1], npix[0], ...).
+                The weighted density grid with shape (npix[0], npix[1], ...).
 
         Raises:
             InconsistentArguments:
@@ -1453,7 +1458,7 @@ class PopulationMorphology(MorphologyBase):
 
         Returns:
             np.ndarray:
-                The weighted density grid with shape (npix[1], npix[0], ...).
+                The weighted density grid with shape (npix[0], npix[1], ...).
         """
         pass
 
@@ -1541,7 +1546,7 @@ class PerPopulation(PopulationMorphology):
 
         Returns:
             np.ndarray:
-                The weighted density grid with shape (npix[1], npix[0], ...).
+                The weighted density grid with shape (npix[0], npix[1], ...).
         """
         # Image every population at once if the extension knows them all
         signals = self._check_signals(signals)
@@ -1661,7 +1666,7 @@ class Annuli(PopulationMorphology):
 
         Returns:
             np.ndarray:
-                The weighted density grid with shape (npix[1], npix[0], ...).
+                The weighted density grid with shape (npix[0], npix[1], ...).
         """
         # Fall back on the default sampling
         if supersample is None:
@@ -1718,7 +1723,7 @@ class Annuli(PopulationMorphology):
 
         Returns:
             np.ndarray:
-                The weighted density grid with shape (npix[1], npix[0], ...).
+                The weighted density grid with shape (npix[0], npix[1], ...).
         """
         # Annuli emitting something but covering no samples are lost
         norm = np.sum(weights, axis=0)
@@ -1740,4 +1745,4 @@ class Annuli(PopulationMorphology):
         # Sum each annulus' signal over the pixels it covers
         scale = scale.reshape(self.npop, -1)
         out = weights @ scale
-        return out.reshape((npix[1], npix[0]) + signals.shape[1:])
+        return out.reshape((npix[0], npix[1]) + signals.shape[1:])

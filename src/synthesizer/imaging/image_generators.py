@@ -226,7 +226,7 @@ def _make_parametric_images(rows, signals, resolution, npix, nthreads=1):
 
     Returns:
         np.ndarray:
-            The images, with shape (npix[1], npix[0], ...).
+            The images, with shape (npix[0], npix[1], ...).
 
     Raises:
         InconsistentArguments:
@@ -245,7 +245,7 @@ def _make_parametric_images(rows, signals, resolution, npix, nthreads=1):
         )
 
     # The signal axes follow the image's
-    shape = (int(npix[1]), int(npix[0])) + signals.shape[1:]
+    shape = (int(npix[0]), int(npix[1])) + signals.shape[1:]
     signals = signals.reshape(len(rows), -1)
 
     # Make every image at once
@@ -1124,7 +1124,7 @@ def _generate_image_parametric_smoothed(
             signal = signal.copy()
             signal *= normalisation.value
 
-    # Get the (npix_y, npix_x, Nimg) array of images
+    # Get the (npix_x, npix_y, Nimg) array of images
     if profiles is not None:
         imgs_arr = make_parametric_images(
             np.ascontiguousarray(signal.reshape(npop, 1)),
@@ -1252,7 +1252,7 @@ def _generate_images_parametric_smoothed(
         # signals to make the most of cache locality, so we transpose them.
         signals = signals.T
 
-    # Get the (npix_y, npix_x, Nimg) array of images
+    # Get the (npix_x, npix_y, Nimg) array of images
     if profiles is not None:
         imgs_arr = make_parametric_images(
             np.ascontiguousarray(signals),

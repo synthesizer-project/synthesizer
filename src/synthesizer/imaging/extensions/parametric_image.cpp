@@ -530,7 +530,7 @@ static inline double population_norm(const Profile &prof) {
  * @param npix_x: The number of pixels along the x axis.
  * @param npix_y: The number of pixels along the y axis.
  * @param weights: The output normalised light in each pixel (row major in
- *                 y, x).
+ *                 x, y).
  */
 static void place_point_source(const Profile &prof, const double res,
                                const int npix_x, const int npix_y,
@@ -543,7 +543,7 @@ static void place_point_source(const Profile &prof, const double res,
   const int ix = (int)std::floor(prof.x0 / res + 0.5 * npix_x);
   const int iy = (int)std::floor(prof.y0 / res + 0.5 * npix_y);
   if (ix >= 0 && ix < npix_x && iy >= 0 && iy < npix_y) {
-    weights[(size_t)iy * npix_x + ix] = 1.0;
+    weights[(size_t)ix * npix_y + iy] = 1.0;
   }
 }
 
@@ -551,29 +551,29 @@ static void place_point_source(const Profile &prof, const double res,
  * @brief Sample a population's profile at the centre of a row of pixels.
  *
  * The samples have a margin of two pixels on every side of the image for
- * the stencils used when integrating the pixels, so there are npix_y + 4
- * rows of npix_x + 4 samples.
+ * the stencils used when integrating the pixels, so there are npix_x + 4
+ * rows of npix_y + 4 samples (a row being the pixels sharing an x).
  *
  * @param prof: The population's profile.
- * @param j: The row of samples (including the margin).
+ * @param i: The row of samples (including the margin).
  * @param res: The pixel resolution.
  * @param npix_x: The number of pixels along the x axis.
  * @param npix_y: The number of pixels along the y axis.
- * @param centres: The output centre samples, (npix_y + 4) * (npix_x + 4).
+ * @param centres: The output centre samples, (npix_x + 4) * (npix_y + 4).
  */
-static void sample_centre_row(const Profile &prof, const int j,
+static void sample_centre_row(const Profile &prof, const int i,
                               const double res, const int npix_x,
                               const int npix_y, std::vector<double> &centres) {
 
   /* Where does this row of samples sit? */
-  const int mx = npix_x + 4;
+  const int my = npix_y + 4;
   const double x_first = -res * (npix_x - 1) / 2.0;
   const double y_first = -res * (npix_y - 1) / 2.0;
-  const double y = y_first + (j - 2) * res;
+  const double x = x_first + (i - 2) * res;
 
   /* Sample the profile along the row. */
-  for (int i = 0; i < mx; i++) {
-    centres[(size_t)j * mx + i] = prof.value(x_first + (i - 2) * res, y);
+  for (int j = 0; j < my; j++) {
+    centres[(size_t)i * my + j] = prof.value(x, y_first + (j - 2) * res);
   }
 }
 
@@ -581,24 +581,24 @@ static void sample_centre_row(const Profile &prof, const int j,
  * @brief Compute a population's normalised light in a row of pixels.
  *
  * @param prof: The population's profile.
- * @param j: The row of pixels.
+ * @param i: The row of pixels.
  * @param res: The pixel resolution.
  * @param npix_x: The number of pixels along the x axis.
  * @param npix_y: The number of pixels along the y axis.
  * @param tol: The relative tolerance of each pixel's integral.
  * @param norm: The light within the population's annulus.
- * @param centres: The centre samples, (npix_y + 4) * (npix_x + 4).
+ * @param centres: The centre samples, (npix_x + 4) * (npix_y + 4).
  * @param weights: The output normalised light in each pixel (row major in
- *                 y, x).
+ *                 x, y).
  */
-static void integrate_pixel_row(const Profile &prof, const int j,
+static void integrate_pixel_row(const Profile &prof, const int i,
                                 const double res, const int npix_x,
                                 const int npix_y, const double tol,
                                 const double norm,
                                 const std::vector<double> &centres,
                                 std::vector<double> &weights) {
 
-  const int mx = npix_x + 4;
+  const int my = npix_y + 4;
   const double area = res * res;
   const double x_first = -res * (npix_x - 1) / 2.0;
   const double y_first = -res * (npix_y - 1) / 2.0;
@@ -613,16 +613,16 @@ static void integrate_pixel_row(const Profile &prof, const int j,
 
   /* The discrete Laplacian (times res^2) of the centre samples. */
   auto laplacian = [&](size_t c) {
-    return centres[c - 1] + centres[c + 1] + centres[c - mx] +
-           centres[c + mx] - 4.0 * centres[c];
+    return centres[c - 1] + centres[c + 1] + centres[c - my] +
+           centres[c + my] - 4.0 * centres[c];
   };
 
   /* Integrate each pixel in the row. */
-  const double y = y_first + j * res;
-  const double yl = y - 0.5 * res, yh = y + 0.5 * res;
-  for (int i = 0; i < npix_x; i++) {
-    const double x = x_first + i * res;
-    const double xl = x - 0.5 * res, xh = x + 0.5 * res;
+  const double x = x_first + i * res;
+  const double xl = x - 0.5 * res, xh = x + 0.5 * res;
+  for (int j = 0; j < npix_y; j++) {
+    const double y = y_first + j * res;
+    const double yl = y - 0.5 * res, yh = y + 0.5 * res;
     const double r = prof.radius(x, y);
     double light;
 
@@ -640,15 +640,15 @@ static void integrate_pixel_row(const Profile &prof, const int j,
        * sample corrected by that error (exact for a quadratic profile)
        * if its own error (estimated from the Laplacian of the Laplacian)
        * is small enough, or else adaptive cubature. */
-      const size_t c = (size_t)(j + 2) * mx + (i + 2);
+      const size_t c = (size_t)(i + 2) * my + (j + 2);
       const bool resolved = prof.local_scale(r) >= RESOLVED_PIXELS * res;
       const double f = centres[c];
       const double lap = laplacian(c);
       const double error = std::fabs(lap) / 24.0;
       const double corrected = f + lap / 24.0;
       const double error4 =
-          std::fabs(laplacian(c - 1) + laplacian(c + 1) + laplacian(c - mx) +
-                    laplacian(c + mx) - 4.0 * lap) /
+          std::fabs(laplacian(c - 1) + laplacian(c + 1) + laplacian(c - my) +
+                    laplacian(c + my) - 4.0 * lap) /
           300.0;
       /* (the fourth order estimate guards against the Laplacian
        * vanishing by chance, e.g. at an inflection of a profile
@@ -665,7 +665,7 @@ static void integrate_pixel_row(const Profile &prof, const int j,
             std::max(tol * std::fabs(coarse), floor_value * area), 0);
       }
     }
-    weights[(size_t)j * npix_x + i] = light / norm;
+    weights[(size_t)i * npix_y + j] = light / norm;
   }
 }
 
@@ -673,27 +673,27 @@ static void integrate_pixel_row(const Profile &prof, const int j,
  * @brief Add a population's light in a row of pixels to every image.
  *
  * @param weights: The population's normalised light in each pixel (row
- *                 major in y, x).
+ *                 major in x, y).
  * @param sig: The population's signal in each image.
- * @param j: The row of pixels.
- * @param npix_x: The number of pixels along the x axis.
+ * @param i: The row of pixels.
+ * @param npix_y: The number of pixels along the y axis.
  * @param img: The images to be populated.
  * @param nimgs: The number of images to populate.
  */
 template <typename SigReal>
 static void add_pixel_row(const std::vector<double> &weights,
-                          const SigReal *sig, const int j, const int npix_x,
+                          const SigReal *sig, const int i, const int npix_y,
                           SigReal *img, const int nimgs) {
 
   /* Get this row's weights. */
-  const double *row = weights.data() + (size_t)j * npix_x;
+  const double *row = weights.data() + (size_t)i * npix_y;
 
   /* Add each pixel's light to every image (every signal of a pixel sits
    * together). */
-  for (int i = 0; i < npix_x; i++) {
-    const double w = row[i];
+  for (int j = 0; j < npix_y; j++) {
+    const double w = row[j];
     if (w == 0.0) continue;
-    SigReal *out = img + ((size_t)j * npix_x + i) * nimgs;
+    SigReal *out = img + ((size_t)i * npix_y + j) * nimgs;
     for (int nimg = 0; nimg < nimgs; nimg++) {
       out[nimg] += static_cast<SigReal>(w * sig[nimg]);
     }
@@ -760,23 +760,23 @@ static int populate_parametric_images_parallel(
 
       /* Sample the profile at every pixel centre... */
 #pragma omp parallel for num_threads(nthreads) schedule(static)
-      for (int j = 0; j < npix_y + 4; j++) {
-        sample_centre_row(prof, j, res, npix_x, npix_y, centres);
+      for (int i = 0; i < npix_x + 4; i++) {
+        sample_centre_row(prof, i, res, npix_x, npix_y, centres);
       }
 
       /* ... and integrate each pixel (some pixels cost far more than
        * others so the rows are handed out dynamically). */
 #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 4)
-      for (int j = 0; j < npix_y; j++) {
-        integrate_pixel_row(prof, j, res, npix_x, npix_y, tol, norm, centres,
+      for (int i = 0; i < npix_x; i++) {
+        integrate_pixel_row(prof, i, res, npix_x, npix_y, tol, norm, centres,
                             weights);
       }
     }
 
     /* Add this population's light times its signal to every image. */
 #pragma omp parallel for num_threads(nthreads) schedule(static)
-    for (int j = 0; j < npix_y; j++) {
-      add_pixel_row(weights, sig, j, npix_x, img, nimgs);
+    for (int i = 0; i < npix_x; i++) {
+      add_pixel_row(weights, sig, i, npix_y, img, nimgs);
     }
   }
 
@@ -840,20 +840,20 @@ static int populate_parametric_images_serial(
     } else {
 
       /* Sample the profile at every pixel centre... */
-      for (int j = 0; j < npix_y + 4; j++) {
-        sample_centre_row(prof, j, res, npix_x, npix_y, centres);
+      for (int i = 0; i < npix_x + 4; i++) {
+        sample_centre_row(prof, i, res, npix_x, npix_y, centres);
       }
 
       /* ... and integrate each pixel. */
-      for (int j = 0; j < npix_y; j++) {
-        integrate_pixel_row(prof, j, res, npix_x, npix_y, tol, norm, centres,
+      for (int i = 0; i < npix_x; i++) {
+        integrate_pixel_row(prof, i, res, npix_x, npix_y, tol, norm, centres,
                             weights);
       }
     }
 
     /* Add this population's light times its signal to every image. */
-    for (int j = 0; j < npix_y; j++) {
-      add_pixel_row(weights, sig, j, npix_x, img, nimgs);
+    for (int i = 0; i < npix_x; i++) {
+      add_pixel_row(weights, sig, i, npix_y, img, nimgs);
     }
   }
 
@@ -939,7 +939,7 @@ static int populate_parametric_images(const double *profiles,
  * @param tol: The relative tolerance of each pixel's integral.
  * @param nimgs: The number of images to populate.
  * @param nthreads: The number of threads to use.
- * @return The (npix_y, npix_x, nimgs) images.
+ * @return The (npix_x, npix_y, nimgs) images.
  */
 PyObject *make_parametric_images(PyObject *self, PyObject *args) {
 
@@ -998,7 +998,7 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
 
   /* Allocate the images at the signal dtype and populate them. Accumulation
    * happens in double internally. */
-  npy_intp np_img_dims[3] = {npix_y, npix_x, nimgs};
+  npy_intp np_img_dims[3] = {npix_x, npix_y, nimgs};
   int nlost = 0;
   PyObject *result = dispatch_float(sig_typenum, [&](auto s) -> PyObject * {
     using SigReal = decltype(s);
