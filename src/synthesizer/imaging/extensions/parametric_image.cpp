@@ -1017,13 +1017,10 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
 
     toc("make_parametric_images.create_output_array");
 
-    /* Populate the images (we don't touch Python while doing so, so other
-     * Python threads are free to run). */
-    Py_BEGIN_ALLOW_THREADS;
+    /* Populate the images. */
     nlost = populate_parametric_images<SigReal>(profiles, signals, res, npix_x,
                                                 npix_y, npop, tol, img, nimgs,
                                                 nthreads);
-    Py_END_ALLOW_THREADS;
 
     return Py_BuildValue("N", np_img);
   });

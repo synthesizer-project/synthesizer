@@ -508,8 +508,9 @@ class ImageCollection(ImagingBase):
         kernel defined by their smoothing length. This uses C extensions to
         calculate the image for each particle efficiently.
 
-        In the parametric case the signal is smoothed over a density grid. This
-        density grid is an array defining the weight in each pixel.
+        In the parametric case the signal of each population is spread over
+        its morphology. This uses C extensions to integrate each population's
+        profile over each pixel efficiently.
 
         Args:
             photometry (unyt_array, float):
@@ -534,8 +535,7 @@ class ImageCollection(ImagingBase):
                 The number of threads to use when smoothing the image.
             normalisations (array_like, float):
                 The normalisation property. This is multiplied by the signal
-                before sorting, then normalised out. (Only applicable to
-                particle imaging)
+                before sorting, then normalised out.
 
         Returns:
             ImageCollection: The image collection containing the generated
@@ -550,6 +550,7 @@ class ImageCollection(ImagingBase):
                 morphology=morphology,
                 labels=photometry.filter_codes,
                 nthreads=nthreads,
+                normalisations=normalisations,
             )
         elif (
             coordinates is not None

@@ -20,7 +20,8 @@ from unyt import Msun, angstrom, kpc, mas, unyt_array, unyt_quantity, yr
 
 from synthesizer import exceptions
 from synthesizer.emission_models import IncidentEmission
-from synthesizer.imaging import Image
+from synthesizer.emissions import Sed
+from synthesizer.imaging import Image, ImageCollection, SpectralCube
 from synthesizer.instruments import FilterCollection, Instrument
 from synthesizer.parametric import Stars
 from synthesizer.parametric.morphology import (
@@ -32,6 +33,7 @@ from synthesizer.parametric.morphology import (
     Sersic2D,
     Sersic2DAnnuli,
 )
+from synthesizer.photometry import PhotometryCollection
 
 RESOLUTION = 0.1 * kpc  # Resolution for grid sampling
 NPIX = (50, 50)  # Number of pixels in x and y
@@ -1452,6 +1454,85 @@ class TestImagingExtension:
             img.generate_img_smoothed(
                 unyt_quantity(2.0, units="Msun"), morphology=morph
             )
+
+    def test_image_normalised_by_population_property(self):
+        """A parametric image can be normalised by a second property.
+
+        Weighting each population's signal by a property and dividing the
+        property's own image back out leaves the signal where one population
+        dominates.
+        """
+        # Give two well separated populations a different signal each
+        morph = PerPopulation(
+            [
+                Gaussian2D(-3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+                Gaussian2D(3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+            ]
+        )
+        signal = unyt_array([2.0, 5.0], yr)
+        mass = unyt_array([1.0, 10.0], "Msun")
+        img = Image(resolution=0.1 * kpc, fov=(10, 4) * kpc)
+        img.generate_img_smoothed(signal, morphology=morph, normalisation=mass)
+
+        # Each population's own signal comes back at its centre
+        ny, nx = img.arr.shape
+        np.testing.assert_allclose(img.arr[ny // 2, 20], 2.0, rtol=1e-6)
+        np.testing.assert_allclose(img.arr[ny // 2, nx - 20], 5.0, rtol=1e-6)
+
+    def test_images_from_morphology(self):
+        """An ImageCollection can be made straight from a morphology.
+
+        Each filter's image should be the image of its own photometry.
+        """
+        # Give a population some photometry in two top hat filters
+        filters = FilterCollection(
+            tophat_dict={
+                "a": {"lam_min": 1000 * angstrom, "lam_max": 2000 * angstrom},
+                "b": {"lam_min": 3000 * angstrom, "lam_max": 4000 * angstrom},
+            },
+            new_lam=np.linspace(500, 5000, 100) * angstrom,
+        )
+        photometry = PhotometryCollection(
+            filters, unyt_array([2.0, 3.0], "erg/s/Hz")
+        )
+        sersic = Sersic2D(r_eff=1 * kpc, sersic_index=2, ellipticity=0.3)
+        imgs = ImageCollection(resolution=0.1 * kpc, fov=(4, 3) * kpc)
+        imgs.generate_imgs_smoothed(photometry, morphology=sersic)
+
+        # Each image is the density grid times its filter's photometry
+        grid = sersic.get_density_grid(imgs.resolution, imgs.npix)
+        for code, value in zip(photometry.filter_codes, (2.0, 3.0)):
+            np.testing.assert_allclose(
+                imgs[code].arr, value * grid, rtol=1e-12
+            )
+
+    def test_cube_from_morphology(self):
+        """A SpectralCube can be made straight from a morphology.
+
+        Each population's spectrum should be spread over its own profile.
+        """
+        # Give two populations a different spectrum each
+        lam = np.linspace(1000, 2000, 5) * angstrom
+        lnu = unyt_array(np.array([np.ones(5), np.arange(5.0)]), "erg/s/Hz")
+        morph = PerPopulation(
+            [
+                Sersic2D(r_eff=1 * kpc, sersic_index=2, ellipticity=0.3),
+                Gaussian2D(0 * kpc, 0 * kpc, 1 * kpc, 2 * kpc),
+            ]
+        )
+        cube = SpectralCube(resolution=0.1 * kpc, lam=lam, fov=(4, 3) * kpc)
+        cube.generate_data_cube_smoothed(
+            Sed(lam, lnu=lnu), morphology=morph, quantity="lnu"
+        )
+
+        # The cube is each population's density grid times its spectrum
+        np.testing.assert_allclose(
+            cube.arr,
+            morph.get_weighted_density_grid(
+                cube.resolution, cube.npix, lnu.ndview
+            ),
+            rtol=1e-12,
+        )
 
     def test_signal_precision_sets_image_precision(self):
         """Float32 signals give float32 images."""

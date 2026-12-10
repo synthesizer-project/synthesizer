@@ -574,7 +574,7 @@ def _generate_ifu_generic(
     # For particle emitters, standardize units to ensure resolution, fov,
     # and emitter data are all in the same system (both angular or both
     # Cartesian). Parametric emitters handle their own geometry via
-    # morphology.get_density_grid() and don't need this standardization.
+    # their morphology and don't need this standardization.
     # NOTE: This does NOT modify the emitter's underlying data
 
     # Standardize particle geometry inputs before selecting a cube backend

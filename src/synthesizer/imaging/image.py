@@ -489,7 +489,6 @@ class Image(ImagingBase):
             normalisation (array_like, float):
                 The normalisation property to be used for the signal. This is
                 multiplied by the signal before smoothing, then normalised out.
-                (particle case only).
             nthreads (int):
                 The number of threads to use for the C extension.
 
@@ -511,6 +510,7 @@ class Image(ImagingBase):
                 signal,
                 morphology=morphology,
                 nthreads=nthreads,
+                normalisation=normalisation,
             )
         elif (
             coordinates is not None

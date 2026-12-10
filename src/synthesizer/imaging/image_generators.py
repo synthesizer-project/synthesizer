@@ -1067,6 +1067,7 @@ def _generate_image_parametric_smoothed(
     signal,
     morphology,
     nthreads,
+    normalisation=None,
 ):
     """Generate a smoothed image for a parametric emitter.
 
@@ -1085,11 +1086,16 @@ def _generate_image_parametric_smoothed(
             the image resolution units.
         nthreads (int):
             The number of threads to use when smoothing the image.
+        normalisation (unyt_quantity of float):
+            The optional normalisation to apply to the image.
 
     Returns:
         Image: The smoothed image.
     """
     with timer("_generate_image_parametric_smoothed.setup"):
+        # Avoid cyclic imports
+        from synthesizer.imaging import Image
+
         # Get the profile of each population in the image's units (None if
         # the extension doesn't know one of them, e.g. a user's own profile)
         profiles = _get_image_rows(morphology, img.resolution)
@@ -1110,6 +1116,13 @@ def _generate_image_parametric_smoothed(
 
         # Unpack the image properties we need
         res = img.resolution.value
+
+        # Apply normalisation to original signal if needed
+        if normalisation is not None:
+            # Make sure we are working on a copy of the signal so as not to
+            # modify the original
+            signal = signal.copy()
+            signal *= normalisation.value
 
     # Get the (npix_y, npix_x, Nimg) array of images
     if profiles is not None:
@@ -1141,6 +1154,20 @@ def _generate_image_parametric_smoothed(
         else None
     )
 
+    # Apply the normalisation if needed
+    if normalisation is not None:
+        with timer("_generate_image_parametric_smoothed.normalise"):
+            norm_img = Image(resolution=img.resolution, fov=img.fov)
+            norm_img = _generate_image_parametric_smoothed(
+                norm_img,
+                signal=normalisation,
+                morphology=morphology,
+                nthreads=nthreads,
+            )
+
+            # Normalise the image by the normalisation property
+            img.arr /= norm_img.arr
+
     return img
 
 
@@ -1151,6 +1178,7 @@ def _generate_images_parametric_smoothed(
     morphology,
     labels,
     nthreads,
+    normalisations=None,
 ):
     """Generate smoothed images for a parametric emitter.
 
@@ -1172,11 +1200,18 @@ def _generate_images_parametric_smoothed(
             labelled with these.
         nthreads (int):
             The number of threads to use when smoothing the image.
+        normalisations (dict):
+            The normalisations to use for the images. The keys must match the
+            labels of the signals. If not provided, normalisation is set to
+            None.
 
     Returns:
         ImageCollection: An image collection containing the smoothed images.
     """
     with timer("_generate_images_parametric_smoothed.setup"):
+        # Avoid cyclic imports
+        from synthesizer.imaging import Image
+
         # Get the profile of each population in the image's units (None if
         # the extension doesn't know one of them, e.g. a user's own profile)
         profiles = _get_image_rows(morphology, imgs.resolution)
@@ -1202,6 +1237,16 @@ def _generate_images_parametric_smoothed(
 
         # Unpack the image properties we need
         res = imgs.resolution.value
+
+        # Apply normalisation to original signal if needed
+        if normalisations is not None:
+            # Make sure we are working on a copy of the signals so as not to
+            # modify the original
+            signals = signals.copy()
+
+            # Apply the normalisation to the corresponding signal
+            for ind, key in enumerate(labels):
+                signals[ind, :] *= normalisations[key].value
 
         # In the C++ extension we want to be dealing with (Npop, Nimg)
         # signals to make the most of cache locality, so we transpose them.
@@ -1242,6 +1287,21 @@ def _generate_images_parametric_smoothed(
     with timer("_generate_images_parametric_smoothed.unpack"):
         for ind, key in enumerate(labels):
             imgs[key] = imgs_arr[:, :, ind]
+
+    # Apply normalisation if needed
+    if normalisations is not None:
+        with timer("_generate_images_parametric_smoothed.normalise"):
+            for ind, key in enumerate(labels):
+                norm_img = Image(resolution=imgs.resolution, fov=imgs.fov)
+                norm_img = _generate_image_parametric_smoothed(
+                    norm_img,
+                    signal=normalisations[key],
+                    morphology=morphology,
+                    nthreads=nthreads,
+                )
+
+                # Normalise the image by the normalisation property
+                imgs[key].arr /= norm_img.arr
 
     return imgs
 
@@ -1305,7 +1365,7 @@ def _generate_image_collection_generic(
     # For particle emitters, standardize units to ensure resolution, fov,
     # and emitter data are all in the same system (both angular or both
     # Cartesian). Parametric emitters handle their own geometry via
-    # morphology.get_density_grid() and don't need this standardization.
+    # their morphology and don't need this standardization.
     # NOTE: This does NOT modify the emitter's underlying data
     if isinstance(emitter, Particles):
         needs_smoothing_lengths = img_type == "smoothed"
@@ -1468,7 +1528,7 @@ def _generate_line_map_collection_generic(
     # For particle emitters, standardize units to ensure resolution, fov,
     # and emitter data are all in the same system (both angular or both
     # Cartesian). Parametric emitters handle their own geometry via
-    # morphology.get_density_grid() and don't need this standardization.
+    # their morphology and don't need this standardization.
     if isinstance(emitter, Particles):
         needs_smoothing_lengths = img_type == "smoothed"
         resolution, fov, coords, smls = _standardize_imaging_units(
