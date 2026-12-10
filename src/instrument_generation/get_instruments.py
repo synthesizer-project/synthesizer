@@ -114,7 +114,7 @@ def make_and_write_jwst_nircam():
     This will generate the NIRCam instrument cache file with all filters and
     PSFs.
 
-    Note that we oversampling the PSFs by a factor of 2.
+    Note that we oversample the PSFs by a factor of 2 and normalise them.
     """
     # First create the PSFs for all the NIRCam filters
     psfs = {}
@@ -127,7 +127,10 @@ def make_and_write_jwst_nircam():
         # premade instrument, so the long wavelength PSFs must too
         nc.pixelscale = 0.031
         psf = nc.calc_psf(oversample=2)
-        psfs[nc_filt] = psf[0].data
+
+        # Normalise the PSF so it conserves flux, any throughput lost in
+        # the optics is already in the filter transmission curve
+        psfs[nc_filt] = psf[0].data / psf[0].data.sum()
 
     # Now create the NIRCam instrument with the PSFs
     nircam = JWSTNIRCam(psfs=psfs, psf_resample_factor=2)
@@ -161,7 +164,7 @@ def make_and_write_jwst_miri():
     This will generate the MIRI instrument cache file with all filters and
     PSFs.
 
-    Note that we oversampling the PSFs by a factor of 2.
+    Note that we oversample the PSFs by a factor of 2 and normalise them.
     """
     # First create the PSFs for all the MIRI filters
     psfs = {}
@@ -170,7 +173,10 @@ def make_and_write_jwst_miri():
         print(f"Generating PSF for {miri_filt}")
         miri.filter = miri_filt.split(".")[-1]
         psf = miri.calc_psf(oversample=2)
-        psfs[miri_filt] = psf[0].data
+
+        # Normalise the PSF so it conserves flux, any throughput lost in
+        # the optics is already in the filter transmission curve
+        psfs[miri_filt] = psf[0].data / psf[0].data.sum()
 
     # Now create the MIRI instrument with the PSFs
     miri_inst = JWSTMIRI(psfs=psfs, psf_resample_factor=2)
@@ -185,7 +191,7 @@ def make_and_write_jwst_niriss():
     This will generate the NIRISS instrument cache file with all filters and
     PSFs.
 
-    Note that we oversample the PSFs by a factor of 2.
+    Note that we oversample the PSFs by a factor of 2 and normalise them.
     """
     # First create the PSFs for all the NIRISS filters
     psfs = {}
@@ -197,7 +203,10 @@ def make_and_write_jwst_niriss():
         # Sample the PSF on the pixel scale of the premade instrument
         niriss.pixelscale = 0.066
         psf = niriss.calc_psf(oversample=2)
-        psfs[niriss_filt] = psf[0].data
+
+        # Normalise the PSF so it conserves flux, any throughput lost in
+        # the optics is already in the filter transmission curve
+        psfs[niriss_filt] = psf[0].data / psf[0].data.sum()
 
     # Now create the NIRISS instrument with the PSFs
     niriss_inst = JWSTNIRISS(psfs=psfs, psf_resample_factor=2)
@@ -212,8 +221,8 @@ def make_and_write_roman_wfi():
     This will generate the WFI instrument cache file with all filters and
     PSFs.
 
-    Note that we oversample the PSFs by a factor of 2 and use the PSF at the
-    centre of the default detector (WFI01).
+    Note that we oversample the PSFs by a factor of 2, normalise them, and
+    use the PSF at the centre of the default detector (WFI01).
     """
     # First create the PSFs for all the WFI filters
     psfs = {}
@@ -225,7 +234,10 @@ def make_and_write_roman_wfi():
         # Sample the PSF on the pixel scale of the premade instrument
         wfi.pixelscale = 0.11
         psf = wfi.calc_psf(oversample=2)
-        psfs[wfi_filt] = psf[0].data
+
+        # Normalise the PSF so it conserves flux, any throughput lost in
+        # the optics is already in the filter transmission curve
+        psfs[wfi_filt] = psf[0].data / psf[0].data.sum()
 
     # Now create the WFI instrument with the PSFs
     wfi_inst = RomanWFI(psfs=psfs, psf_resample_factor=2)
