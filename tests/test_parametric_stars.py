@@ -852,3 +852,34 @@ def test_scale_mass_by_luminosity_rescales_sfh(test_grid, filters_UVJ):
     np.testing.assert_allclose(stars.sfh, np.sum(stars.sfzh, axis=1))
     np.testing.assert_allclose(stars.metal_dist, np.sum(stars.sfzh, axis=0))
     np.testing.assert_allclose(np.sum(stars.sfh), 2e9, rtol=1e-3)
+
+
+def test_scale_mass_clears_stale_photometry(test_grid, filters_UVJ):
+    """Rescaling the mass drops the photometry of the unscaled spectra.
+
+    Args:
+        test_grid (Grid):
+            The test grid fixture.
+        filters_UVJ (FilterCollection):
+            The UVJ filters fixture.
+    """
+    # Make some stars with spectra and photometry (from a single label)
+    stars = Stars(
+        test_grid.log10ages,
+        test_grid.metallicities,
+        sf_hist=SFH.Constant(max_age=100 * Myr),
+        metal_dist=ZDist.DeltaConstant(metallicity=0.01),
+        initial_mass=1e9 * Msun,
+    )
+    model = IncidentEmission(test_grid)
+    stars.get_spectra(model)
+    stars.get_photo_lnu(filters_UVJ, limit_to=model.label)
+    assert model.label in stars.photo_lnu
+
+    # Scale the mass to double the luminosity in the V band
+    lum = stars.photo_lnu[model.label]["V"]
+    stars.scale_mass_by_luminosity(2 * lum, filters_UVJ["V"], model.label)
+
+    # The photometry of the unscaled spectra is gone
+    assert stars.photo_lnu == {}
+    assert stars.spectra[model.label].photo_lnu is None

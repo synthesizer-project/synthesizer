@@ -5,7 +5,19 @@ only contains common attributes and methods to reduce boilerplate.
 """
 
 import numpy as np
-from unyt import Gyr, Mpc, Msun, Myr, arcsecond, degree, km, kpc, pc, s, yr
+from unyt import (
+    Gyr,
+    Mpc,
+    Msun,
+    Myr,
+    arcsecond,
+    degree,
+    km,
+    kpc,
+    pc,
+    s,
+    unyt_quantity,
+)
 
 from synthesizer import exceptions
 from synthesizer.cosmology import (
@@ -1486,6 +1498,7 @@ class BaseGalaxy:
         nthreads=1,
         cosmo=None,
         phot_type="lnu",
+        rng_seed=None,
     ):
         """Make an ImageCollection for a galaxy and attached components.
 
@@ -1534,6 +1547,9 @@ class BaseGalaxy:
             phot_type (str):
                 The type of photometry to use for the images. Either "lnu"
                 for luminosity per unit frequency images, or "fnu" for flux.
+            rng_seed (int):
+                The base seed for any noise the instrument applies, or None
+                for unseeded noise.
 
         Returns:
             ImageCollection/dict
@@ -1800,6 +1816,7 @@ class BaseGalaxy:
                     instrument=instrument,
                     phot_type=phot_type,
                     limit_to=emitter_labels,
+                    rng_seed=rng_seed,
                 )
             )
 
@@ -1812,6 +1829,7 @@ class BaseGalaxy:
                     instrument=instrument,
                     phot_type=phot_type,
                     limit_to=galaxy_combine_labels,
+                    rng_seed=rng_seed,
                 )
             )
 
@@ -1830,6 +1848,7 @@ class BaseGalaxy:
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection from luminosities.
 
@@ -1875,6 +1894,11 @@ class BaseGalaxy:
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             ImageCollection/dict
@@ -1892,6 +1916,7 @@ class BaseGalaxy:
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="lnu",
+            rng_seed=rng_seed,
         )
 
     def get_images_flux(
@@ -1904,6 +1929,7 @@ class BaseGalaxy:
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection from fluxes.
 
@@ -1949,6 +1975,11 @@ class BaseGalaxy:
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             ImageCollection/dict
@@ -1966,6 +1997,7 @@ class BaseGalaxy:
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="fnu",
+            rng_seed=rng_seed,
         )
 
     def _generate_line_maps(
@@ -1980,6 +2012,7 @@ class BaseGalaxy:
         nthreads=1,
         cosmo=None,
         phot_type="lnu",
+        rng_seed=None,
     ):
         """Make emission line map ImageCollections for a galaxy/components.
 
@@ -2033,6 +2066,9 @@ class BaseGalaxy:
             phot_type (str):
                 The type of line quantity to use for the maps, either
                 'lnu' for luminosity maps, or 'fnu' for flux.
+            rng_seed (int):
+                The base seed for any noise the instrument applies, or None
+                for unseeded noise.
 
         Returns:
             ImageCollection/dict
@@ -2255,6 +2291,7 @@ class BaseGalaxy:
                     instrument=instrument,
                     phot_type=phot_type,
                     limit_to=emitter_labels,
+                    rng_seed=rng_seed,
                 )
             )
 
@@ -2265,6 +2302,7 @@ class BaseGalaxy:
                     instrument=instrument,
                     phot_type=phot_type,
                     limit_to=galaxy_combine_labels,
+                    rng_seed=rng_seed,
                 )
             )
 
@@ -2283,6 +2321,7 @@ class BaseGalaxy:
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make emission line maps (ImageCollections) from luminosities.
 
@@ -2327,6 +2366,11 @@ class BaseGalaxy:
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             ImageCollection/dict
@@ -2344,6 +2388,7 @@ class BaseGalaxy:
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="lnu",
+            rng_seed=rng_seed,
         )
 
     def get_line_maps_flux(
@@ -2357,6 +2402,7 @@ class BaseGalaxy:
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make emission line maps (ImageCollections) from fluxes.
 
@@ -2401,6 +2447,11 @@ class BaseGalaxy:
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             ImageCollection/dict
@@ -2418,6 +2469,7 @@ class BaseGalaxy:
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="fnu",
+            rng_seed=rng_seed,
         )
 
     def _generate_data_cubes(
@@ -4032,7 +4084,7 @@ class BaseGalaxy:
                 )
             sigma_sfr = sfr / (np.pi * radius**2)
         elif not hasattr(sigma_sfr, "units"):
-            sigma_sfr = sigma_sfr * Msun / yr / kpc**2
+            sigma_sfr = unyt_quantity(sigma_sfr, units="Msun/yr/kpc**2")
 
         # Sample an inclination if a specific one was not provided
         if inclination is None:

@@ -133,6 +133,7 @@ class Grid:
         new_lam=None,
         lam_lims=(),
         use_precision=None,
+        spectra_group=None,
     ):
         """Initialise the grid object.
 
@@ -162,7 +163,16 @@ class Grid:
             use_precision (np.dtype/type/None):
                 If provided, coerce the loaded grid arrays to either
                 ``np.float32`` or ``np.float64`` in place before returning.
+            spectra_group (str/None):
+                The HDF5 group to read the spectra from. If None (the
+                default), "spectra" is used, falling back to
+                "extinction_curves" for dust grids. Dust grids holding more
+                than one kind of curve (e.g. "attenuation_curves") can select
+                one here.
         """
+        # Which HDF5 group holds the spectra (None means auto-detect)
+        self._spectra_group = spectra_group
+
         # Get the grid file path data
         self.grid_dir = ""
         self.grid_name = ""
@@ -611,8 +621,16 @@ class Grid:
         """
         with h5py.File(self.grid_filename, "r") as hf:
             # Most of the time the key will be "spectra" but for dust
-            # attenuation curve grids the key is "extinction_curves"
-            if "spectra" in hf.keys():
+            # attenuation curve grids the key is "extinction_curves", unless
+            # a specific group was requested
+            if self._spectra_group is not None:
+                if self._spectra_group not in hf.keys():
+                    raise exceptions.GridError(
+                        f"The grid file has no '{self._spectra_group}' "
+                        "group to read spectra from."
+                    )
+                spectra_key = self._spectra_group
+            elif "spectra" in hf.keys():
                 spectra_key = "spectra"
             elif "extinction_curves" in hf.keys():
                 spectra_key = "extinction_curves"
