@@ -21,6 +21,7 @@ from synthesizer.utils import (
     depluralize,
     pluralize,
 )
+from synthesizer.utils.util_funcs import get_attr_unit_conversion
 
 if TYPE_CHECKING:
     from synthesizer.components.component import Component
@@ -318,6 +319,78 @@ def get_fixed_param_name(param, model):
             if alias in fixed:
                 return alias
     return None
+
+
+def get_linear_axis_name(axis_name):
+    """Get the name of a grid axis without any log10 prefix.
+
+    Args:
+        axis_name (str):
+            The name of the grid axis (with or without a log10 prefix).
+
+    Returns:
+        str:
+            The name of the linear quantity along the axis.
+    """
+    return axis_name[5:] if axis_name.startswith("log10") else axis_name
+
+
+def get_linear_axis_value(axis_name, units, model, emitter):
+    """Get the linear value of an emitter along a grid axis.
+
+    The value is looked up as any parameter is (on the model's fixed
+    parameters, then the emitter). For a log10 axis the linear value is
+    preferred and converted to the axis' units before anything is logged, so
+    a value given with units (e.g. a density in m**-3 on a cm**-3 axis) is
+    placed correctly, and a log10 attribute cached on the emitter by an
+    earlier lookup can't shadow a later change to the linear value.
+
+    Args:
+        axis_name (str):
+            The name of the grid axis (with any log10 prefix).
+        units (str/unyt.Unit):
+            The units of the grid axis.
+        model (EmissionModel):
+            The emission model, or None.
+        emitter (object):
+            The emitter to look the value up on.
+
+    Returns:
+        np.ndarray of float:
+            The linear value(s) in the axis' units.
+
+    Raises:
+        MissingAttribute:
+            If neither the model nor the emitter has a value for the axis.
+    """
+    # Get the axis name without any log10 prefix
+    log = axis_name.startswith("log10")
+    axis = get_linear_axis_name(axis_name)
+
+    # A log10 value fixed on the model is used as given
+    fixed_name = get_fixed_param_name(axis_name, model)
+    if log and fixed_name is not None and "log10" in fixed_name:
+        value = get_param(fixed_name, model, None, emitter)
+        return 10 ** np.atleast_1d(value)
+
+    # Otherwise prefer the linear value (fixed on the model or the
+    # emitter's), only falling back to a log10 attribute on the emitter
+    try:
+        value = get_param(
+            fixed_name or axis, model, None, emitter, preserve_units=True
+        )
+    except exceptions.MissingAttribute:
+        if not log:
+            raise
+        value = get_param(axis_name, model, None, emitter)
+        return 10 ** np.atleast_1d(value)
+
+    # Convert the linear value into the axis' units. This scales a new array
+    # rather than converting in place, there's at most a value per population
+    # and the caller's quantity must keep its units
+    if isinstance(value, (unyt_array, unyt_quantity)):
+        value = value.ndview * get_attr_unit_conversion(value.units, units)
+    return np.atleast_1d(value)
 
 
 def get_param(

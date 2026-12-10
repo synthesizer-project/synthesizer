@@ -511,7 +511,9 @@ struct BicAxisTable {
  *
  * All populations share the same bin edges, so each bin's grid points and
  * fractions along each axis are computed once and reused for every
- * population and every bin sharing that edge pair.
+ * population and every bin sharing that edge pair. Along an axis where each
+ * population has its own edges the table holds every population's bins, one
+ * population after another.
  *
  * The mask is applied here too. Each bin is clipped to the mask's range
  * along the axis, its fractions are computed over the clipped extent and
@@ -543,34 +545,19 @@ static void build_bic_tables(GridProps *grid_props, Populations *pops,
     table.inds.clear();
     table.fracs.clear();
 
-    /* Get the mask's range along this axis. */
-    const double mask_lo = pops->get_mask_lo(dim);
-    const double mask_hi = pops->get_mask_hi(dim);
-
-    /* Compute each bin's grid points and fractions and append them. */
-    for (int ibin = 0; ibin < pops->nbins[dim]; ibin++) {
-      double lo = static_cast<double>(edges[ibin]);
-      double hi = static_cast<double>(edges[ibin + 1]);
+    /* Compute each bin's grid points and fractions and append them (for
+     * every population's row of edges if they have their own). */
+    const int nbins = pops->nbins[dim];
+    const int nrows = pops->is_per_population(dim) ? pops->npop : 1;
+    for (int ibin = 0; ibin < nrows * nbins; ibin++) {
+      const PopReal *row = edges + (ibin / nbins) * (nbins + 1);
+      double lo = static_cast<double>(row[ibin % nbins]);
+      double hi = static_cast<double>(row[ibin % nbins + 1]);
 
       /* Apply the mask (in the edges' own units). A point passes or fails
        * entirely, while a finite bin is clipped to the range and keeps the
        * fraction inside it. */
-      double scale = 1.0;
-      if (hi <= lo) {
-        if (lo < mask_lo || lo > mask_hi) {
-          scale = 0.0;
-        }
-      } else {
-        const double clip_lo = std::max(lo, mask_lo);
-        const double clip_hi = std::min(hi, mask_hi);
-        if (clip_hi <= clip_lo) {
-          scale = 0.0;
-        } else {
-          scale = (clip_hi - clip_lo) / (hi - lo);
-          lo = clip_lo;
-          hi = clip_hi;
-        }
-      }
+      const double scale = pops->clip_bin_to_mask(dim, lo, hi);
 
       /* A bin entirely outside the mask contributes nothing, so it gets an
        * empty run. Otherwise append its (scaled) grid points and fractions.
@@ -684,7 +671,8 @@ static void weight_loop_bic_serial(
 
     /* Get the bin's index along each grid axis and spread its mass onto
      * the grid. */
-    pops->get_bin_inds(static_cast<int>(ind % pops->ncells), bin_inds);
+    pops->get_bin_inds(static_cast<int>(ind % pops->ncells),
+                       static_cast<int>(ind / pops->ncells), bin_inds);
     spread_bin_bic(tables, pops->ndim, grid_props->dims, bin_inds, mass, out);
   }
 }
@@ -743,7 +731,8 @@ static void weight_loop_bic_omp(
 
       /* Get the bin's index along each grid axis and spread its mass onto
        * the grid. */
-      pops->get_bin_inds(static_cast<int>(ind % pops->ncells), bin_inds);
+      pops->get_bin_inds(static_cast<int>(ind % pops->ncells),
+                         static_cast<int>(ind / pops->ncells), bin_inds);
       spread_bin_bic(tables, pops->ndim, grid_props->dims, bin_inds, mass,
                      local_out.data());
     }
@@ -862,7 +851,7 @@ static void weight_population_bic(
 
     /* Get the bin's index along each grid axis and spread its mass onto
      * the grid. */
-    pops->get_bin_inds(cell, bin_inds);
+    pops->get_bin_inds(cell, ipop, bin_inds);
     spread_bin_bic(tables, pops->ndim, grid_props->dims, bin_inds, mass,
                    accum.data());
   }

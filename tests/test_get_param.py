@@ -8,6 +8,7 @@ from synthesizer import exceptions
 from synthesizer.emission_models.parameters import ParameterFunction
 from synthesizer.emission_models.utils import (
     cache_model_params,
+    get_linear_axis_value,
     get_param,
 )
 
@@ -1138,3 +1139,37 @@ class TestCacheModelParamsWithDifferentGenerators:
         )
         cache_model_params(model, emitter)
         assert "Casey12" in emitter.model_param_cache["casey12"]["generator"]
+
+
+class TestGetLinearAxisValue:
+    """Test getting an emitter's linear value along a grid axis."""
+
+    def test_units_converted_before_logging(self):
+        """A value with units is converted to the axis' units."""
+        # A density in m**-3 on a cm**-3 axis
+        emitter = MockEmitter()
+        emitter.hydrogen_density = 1e8 / unyt.m**3
+        value = get_linear_axis_value(
+            "log10hydrogen_density", "cm**-3", MockModel(), emitter
+        )
+        np.testing.assert_allclose(value, [100.0])
+
+    def test_linear_value_preferred_over_log10(self):
+        """A changed linear value wins over a cached log10 attribute."""
+        # The log10 attribute is stale after the linear value changes
+        emitter = MockEmitter()
+        emitter.ionisation_parameter = 1e-2
+        emitter.log10ionisation_parameter = -4.0
+        value = get_linear_axis_value(
+            "log10ionisation_parameter", "dimensionless", MockModel(), emitter
+        )
+        np.testing.assert_allclose(value, [1e-2])
+
+    def test_model_log10_value(self):
+        """A log10 value fixed on the model is used as given."""
+        model = MockModel()
+        model.fixed_parameters["log10ionisation_parameter"] = -3.0
+        value = get_linear_axis_value(
+            "log10ionisation_parameter", "dimensionless", model, MockEmitter()
+        )
+        np.testing.assert_allclose(value, [1e-3])

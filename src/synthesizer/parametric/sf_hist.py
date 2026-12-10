@@ -26,6 +26,7 @@ from scipy.special import erf, hyp2f1
 from unyt import Gyr, unyt_array, yr
 
 from synthesizer import exceptions
+from synthesizer.parametric import dist as _dist
 from synthesizer.utils.stats import weighted_mean, weighted_median
 
 # Define a list of the available parametrisations
@@ -604,16 +605,14 @@ class Gaussian(Common):
             np.asarray(ages, dtype=np.float64), self.min_age, self.max_age
         )
 
-        # The integral of exp(-((age - peak) / sigma)^2)
-        def integral(age):
-            return (
-                0.5
-                * np.sqrt(np.pi)
-                * self.sigma
-                * erf((age - self.peak_age) / self.sigma)
-            )
-
-        return integral(ages) - integral(self.min_age)
+        # exp(-((age - peak) / sigma)^2) is the generic normal with a
+        # standard deviation of sigma / sqrt(2) and an area of sqrt(pi) sigma
+        normal = _dist.Normal(self.peak_age, self.sigma / np.sqrt(2.0))
+        return (
+            np.sqrt(np.pi)
+            * self.sigma
+            * (normal.get_cdf(ages) - normal.get_cdf(self.min_age))
+        )
 
 
 class Exponential(Common):
