@@ -508,39 +508,95 @@ static double adaptive_cubature(const Profile &prof, double xl, double xh,
 }
 
 /**
- * @brief Compute a population's normalised light in every pixel.
+ * @brief Compute the light a population's pixels are normalised by.
+ *
+ * This is the profile's (analytic) light within the population's annulus
+ * (not the whole profile) since that is what the population's signal is
+ * spread over.
  *
  * @param prof: The population's profile.
- * @param res: The pixel size.
- * @param npix_x, npix_y: The number of pixels along x and y.
- * @param tol: The relative tolerance.
- * @param nthreads: The number of threads.
- * @param centres: Scratch space for the centre samples,
- *                 (npix_y + 4) * (npix_x + 4).
+ * @return The light within the annulus (zero if the population has no light
+ *         to image).
+ */
+static inline double population_norm(const Profile &prof) {
+  return prof.total * prof.between(prof.rlo, prof.rhi);
+}
+
+/**
+ * @brief Put all of a point source's light in the pixel containing it.
+ *
+ * @param prof: The population's profile.
+ * @param res: The pixel resolution.
+ * @param npix_x: The number of pixels along the x axis.
+ * @param npix_y: The number of pixels along the y axis.
  * @param weights: The output normalised light in each pixel (row major in
  *                 y, x).
- * @return Whether the profile has any light within the population's annulus
- *         (if not the weights are all zero).
  */
-static bool population_weights(const Profile &prof, double res, int npix_x,
-                               int npix_y, double tol, int nthreads,
-                               std::vector<double> &centres,
+static void place_point_source(const Profile &prof, const double res,
+                               const int npix_x, const int npix_y,
                                std::vector<double> &weights) {
+
+  /* Every other pixel is empty. */
   std::fill(weights.begin(), weights.end(), 0.0);
 
-  /* Normalise by the profile's light within the annulus. */
-  const double norm = prof.total * prof.between(prof.rlo, prof.rhi);
-  if (!(norm > 0.0)) return false;
-
-  /* A point source puts all its light in the pixel containing it. */
-  if (prof.type == POINT) {
-    const int ix = (int)std::floor(prof.x0 / res + 0.5 * npix_x);
-    const int iy = (int)std::floor(prof.y0 / res + 0.5 * npix_y);
-    if (ix >= 0 && ix < npix_x && iy >= 0 && iy < npix_y) {
-      weights[(size_t)iy * npix_x + ix] = 1.0;
-    }
-    return true;
+  /* Which pixel is the source in? (if it's in the image at all) */
+  const int ix = (int)std::floor(prof.x0 / res + 0.5 * npix_x);
+  const int iy = (int)std::floor(prof.y0 / res + 0.5 * npix_y);
+  if (ix >= 0 && ix < npix_x && iy >= 0 && iy < npix_y) {
+    weights[(size_t)iy * npix_x + ix] = 1.0;
   }
+}
+
+/**
+ * @brief Sample a population's profile at the centre of a row of pixels.
+ *
+ * The samples have a margin of two pixels on every side of the image for
+ * the stencils used when integrating the pixels, so there are npix_y + 4
+ * rows of npix_x + 4 samples.
+ *
+ * @param prof: The population's profile.
+ * @param j: The row of samples (including the margin).
+ * @param res: The pixel resolution.
+ * @param npix_x: The number of pixels along the x axis.
+ * @param npix_y: The number of pixels along the y axis.
+ * @param centres: The output centre samples, (npix_y + 4) * (npix_x + 4).
+ */
+static void sample_centre_row(const Profile &prof, const int j,
+                              const double res, const int npix_x,
+                              const int npix_y, std::vector<double> &centres) {
+
+  /* Where does this row of samples sit? */
+  const int mx = npix_x + 4;
+  const double x_first = -res * (npix_x - 1) / 2.0;
+  const double y_first = -res * (npix_y - 1) / 2.0;
+  const double y = y_first + (j - 2) * res;
+
+  /* Sample the profile along the row. */
+  for (int i = 0; i < mx; i++) {
+    centres[(size_t)j * mx + i] = prof.value(x_first + (i - 2) * res, y);
+  }
+}
+
+/**
+ * @brief Compute a population's normalised light in a row of pixels.
+ *
+ * @param prof: The population's profile.
+ * @param j: The row of pixels.
+ * @param res: The pixel resolution.
+ * @param npix_x: The number of pixels along the x axis.
+ * @param npix_y: The number of pixels along the y axis.
+ * @param tol: The relative tolerance of each pixel's integral.
+ * @param norm: The light within the population's annulus.
+ * @param centres: The centre samples, (npix_y + 4) * (npix_x + 4).
+ * @param weights: The output normalised light in each pixel (row major in
+ *                 y, x).
+ */
+static void integrate_pixel_row(const Profile &prof, const int j,
+                                const double res, const int npix_x,
+                                const int npix_y, const double tol,
+                                const double norm,
+                                const std::vector<double> &centres,
+                                std::vector<double> &weights) {
 
   const int mx = npix_x + 4;
   const double area = res * res;
@@ -555,105 +611,381 @@ static bool population_weights(const Profile &prof, double res, int npix_x,
    * signal is spread over. */
   const double floor_value = tol * 1e-6 * norm / area;
 
-  /* Sample the profile at every pixel centre, with a margin of two pixels
-   * for the stencils below. */
-#pragma omp parallel for num_threads(nthreads) schedule(static)
-  for (int j = 0; j < npix_y + 4; j++) {
-    const double y = y_first + (j - 2) * res;
-    for (int i = 0; i < mx; i++) {
-      centres[(size_t)j * mx + i] = prof.value(x_first + (i - 2) * res, y);
-    }
-  }
-
   /* The discrete Laplacian (times res^2) of the centre samples. */
   auto laplacian = [&](size_t c) {
     return centres[c - 1] + centres[c + 1] + centres[c - mx] +
            centres[c + mx] - 4.0 * centres[c];
   };
 
-  /* Integrate each pixel. */
-#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 4)
-  for (int j = 0; j < npix_y; j++) {
-    const double y = y_first + j * res;
-    const double yl = y - 0.5 * res, yh = y + 0.5 * res;
-    for (int i = 0; i < npix_x; i++) {
-      const double x = x_first + i * res;
-      const double xl = x - 0.5 * res, xh = x + 0.5 * res;
-      const double r = prof.radius(x, y);
-      double light;
+  /* Integrate each pixel in the row. */
+  const double y = y_first + j * res;
+  const double yl = y - 0.5 * res, yh = y + 0.5 * res;
+  for (int i = 0; i < npix_x; i++) {
+    const double x = x_first + i * res;
+    const double xl = x - 0.5 * res, xh = x + 0.5 * res;
+    const double r = prof.radius(x, y);
+    double light;
 
-      /* Pixels straddling an annulus edge or near a cusp's centre are
-       * integrated in shells. */
-      const bool at_edge =
-          (prof.rlo > 0.0 && std::fabs(r - prof.rlo) < reach) ||
-          (prof.rhi < UNBOUNDED && std::fabs(r - prof.rhi) < reach);
-      if (at_edge || (prof.cusp && r < core + reach)) {
-        light = integrate_pixel_shells(prof, xl, xh, yl, yh, res);
+    /* Pixels straddling an annulus edge or near a cusp's centre are
+     * integrated in shells. */
+    const bool at_edge =
+        (prof.rlo > 0.0 && std::fabs(r - prof.rlo) < reach) ||
+        (prof.rhi < UNBOUNDED && std::fabs(r - prof.rhi) < reach);
+    if (at_edge || (prof.cusp && r < core + reach)) {
+      light = integrate_pixel_shells(prof, xl, xh, yl, yh, res);
+    } else {
+      /* Otherwise use the centre sample if the midpoint rule's error
+       * (res^2 / 24 times the Laplacian, estimated from the neighbouring
+       * centre samples) is small enough. Failing that use the centre
+       * sample corrected by that error (exact for a quadratic profile)
+       * if its own error (estimated from the Laplacian of the Laplacian)
+       * is small enough, or else adaptive cubature. */
+      const size_t c = (size_t)(j + 2) * mx + (i + 2);
+      const bool resolved = prof.local_scale(r) >= RESOLVED_PIXELS * res;
+      const double f = centres[c];
+      const double lap = laplacian(c);
+      const double error = std::fabs(lap) / 24.0;
+      const double corrected = f + lap / 24.0;
+      const double error4 =
+          std::fabs(laplacian(c - 1) + laplacian(c + 1) + laplacian(c - mx) +
+                    laplacian(c + mx) - 4.0 * lap) /
+          300.0;
+      /* (the fourth order estimate guards against the Laplacian
+       * vanishing by chance, e.g. at an inflection of a profile
+       * narrower than a pixel) */
+      if (std::max(error, error4) <= floor_value ||
+          (resolved && std::max(error, error4) <= tol * std::fabs(f))) {
+        light = f * area;
+      } else if (resolved && error4 <= tol * std::fabs(corrected)) {
+        light = corrected * area;
       } else {
-        /* Otherwise use the centre sample if the midpoint rule's error
-         * (res^2 / 24 times the Laplacian, estimated from the neighbouring
-         * centre samples) is small enough. Failing that use the centre
-         * sample corrected by that error (exact for a quadratic profile)
-         * if its own error (estimated from the Laplacian of the Laplacian)
-         * is small enough, or else adaptive cubature. */
-        const size_t c = (size_t)(j + 2) * mx + (i + 2);
-        const bool resolved = prof.local_scale(r) >= RESOLVED_PIXELS * res;
-        const double f = centres[c];
-        const double lap = laplacian(c);
-        const double error = std::fabs(lap) / 24.0;
-        const double corrected = f + lap / 24.0;
-        const double error4 =
-            std::fabs(laplacian(c - 1) + laplacian(c + 1) + laplacian(c - mx) +
-                      laplacian(c + mx) - 4.0 * lap) /
-            300.0;
-        /* (the fourth order estimate guards against the Laplacian
-         * vanishing by chance, e.g. at an inflection of a profile
-         * narrower than a pixel) */
-        if (std::max(error, error4) <= floor_value ||
-            (resolved && std::max(error, error4) <= tol * std::fabs(f))) {
-          light = f * area;
-        } else if (resolved && error4 <= tol * std::fabs(corrected)) {
-          light = corrected * area;
-        } else {
-          const double coarse = gauss_legendre(prof, xl, xh, yl, yh);
-          light = adaptive_cubature(
-              prof, xl, xh, yl, yh, coarse,
-              std::max(tol * std::fabs(coarse), floor_value * area), 0);
-        }
+        const double coarse = gauss_legendre(prof, xl, xh, yl, yh);
+        light = adaptive_cubature(
+            prof, xl, xh, yl, yh, coarse,
+            std::max(tol * std::fabs(coarse), floor_value * area), 0);
       }
-      weights[(size_t)j * npix_x + i] = light / norm;
     }
+    weights[(size_t)j * npix_x + i] = light / norm;
   }
-  return true;
 }
 
 /**
- * @brief Make the images of a set of parametric populations.
+ * @brief Add a population's light in a row of pixels to every image.
+ *
+ * @param weights: The population's normalised light in each pixel (row
+ *                 major in y, x).
+ * @param sig: The population's signal in each image.
+ * @param j: The row of pixels.
+ * @param npix_x: The number of pixels along the x axis.
+ * @param npix_y: The number of pixels along the y axis.
+ * @param img: The images to be populated.
+ * @param nimgs: The number of images to populate.
+ * @param signal_first: Whether the images are laid out signal by signal
+ *                      rather than pixel by pixel.
+ */
+template <typename SigReal>
+static void add_pixel_row(const std::vector<double> &weights,
+                          const SigReal *sig, const int j, const int npix_x,
+                          const int npix_y, SigReal *img, const int nimgs,
+                          const bool signal_first) {
+
+  /* Get this row's weights. */
+  const double *row = weights.data() + (size_t)j * npix_x;
+
+  /* Are the images laid out signal by signal? If so we add the row to one
+   * image at a time. */
+  if (signal_first) {
+    const size_t npix = (size_t)npix_x * npix_y;
+    for (int nimg = 0; nimg < nimgs; nimg++) {
+      SigReal *out = img + (size_t)nimg * npix + (size_t)j * npix_x;
+      for (int i = 0; i < npix_x; i++) {
+        out[i] += static_cast<SigReal>(row[i] * sig[nimg]);
+      }
+    }
+    return;
+  }
+
+  /* Otherwise every signal of a pixel sits together. */
+  for (int i = 0; i < npix_x; i++) {
+    const double w = row[i];
+    if (w == 0.0) continue;
+    SigReal *out = img + ((size_t)j * npix_x + i) * nimgs;
+    for (int nimg = 0; nimg < nimgs; nimg++) {
+      out[nimg] += static_cast<SigReal>(w * sig[nimg]);
+    }
+  }
+}
+
+/**
+ * @brief Populate the images in parallel.
+ *
+ * Each population's light is integrated over every pixel (normalised by the
+ * profile's light within its annulus) and added to each image multiplied by
+ * the population's signal in that image. The populations are handled in
+ * turn with the rows of pixels shared between the threads.
+ *
+ * @param profiles: The profile parameters of each population, (npop,
+ *                  NPARAMS).
+ * @param signals: The signal of each population in each image, (npop,
+ *                 nimgs).
+ * @param res: The pixel resolution.
+ * @param npix_x: The number of pixels along the x axis.
+ * @param npix_y: The number of pixels along the y axis.
+ * @param npop: The number of populations.
+ * @param tol: The relative tolerance of each pixel's integral.
+ * @param img: The images to be populated.
+ * @param nimgs: The number of images to populate.
+ * @param signal_first: Whether the images are laid out signal by signal
+ *                      rather than pixel by pixel.
+ * @param nthreads: The number of threads to use.
+ * @return The number of populations emitting something with no light to
+ *         image.
+ */
+#ifdef WITH_OPENMP
+template <typename SigReal>
+static int populate_parametric_images_parallel(
+    const double *profiles, const SigReal *signals, const double res,
+    const int npix_x, const int npix_y, const int npop, const double tol,
+    SigReal *img, const int nimgs, const bool signal_first,
+    const int nthreads) {
+
+  /* Scratch space shared by every population. */
+  std::vector<double> centres((size_t)(npix_x + 4) * (npix_y + 4));
+  std::vector<double> weights((size_t)npix_x * npix_y);
+
+  /* The number of populations emitting something whose profile has no light
+   * within their annulus. */
+  int nlost = 0;
+
+  /* Add each population to the images in turn. */
+  for (int p = 0; p < npop; p++) {
+    const Profile prof(profiles + (size_t)p * NPARAMS);
+    const SigReal *sig = signals + (size_t)p * nimgs;
+
+    /* A population with nowhere to put its light is left out (and counted
+     * if it has anything to leave out). */
+    const double norm = population_norm(prof);
+    if (!(norm > 0.0)) {
+      if (std::any_of(sig, sig + nimgs, [](SigReal v) { return v != 0; })) {
+        nlost++;
+      }
+      continue;
+    }
+
+    /* Get the fraction of this population's light in each pixel. */
+    if (prof.type == POINT) {
+      place_point_source(prof, res, npix_x, npix_y, weights);
+    } else {
+
+      /* Sample the profile at every pixel centre... */
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+      for (int j = 0; j < npix_y + 4; j++) {
+        sample_centre_row(prof, j, res, npix_x, npix_y, centres);
+      }
+
+      /* ... and integrate each pixel (some pixels cost far more than
+       * others so the rows are handed out dynamically). */
+#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 4)
+      for (int j = 0; j < npix_y; j++) {
+        integrate_pixel_row(prof, j, res, npix_x, npix_y, tol, norm, centres,
+                            weights);
+      }
+    }
+
+    /* Add this population's light times its signal to every image. */
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+    for (int j = 0; j < npix_y; j++) {
+      add_pixel_row(weights, sig, j, npix_x, npix_y, img, nimgs, signal_first);
+    }
+  }
+
+  return nlost;
+}
+#endif
+
+/**
+ * @brief Populate the images in serial.
+ *
+ * Each population's light is integrated over every pixel (normalised by the
+ * profile's light within its annulus) and added to each image multiplied by
+ * the population's signal in that image.
+ *
+ * @param profiles: The profile parameters of each population, (npop,
+ *                  NPARAMS).
+ * @param signals: The signal of each population in each image, (npop,
+ *                 nimgs).
+ * @param res: The pixel resolution.
+ * @param npix_x: The number of pixels along the x axis.
+ * @param npix_y: The number of pixels along the y axis.
+ * @param npop: The number of populations.
+ * @param tol: The relative tolerance of each pixel's integral.
+ * @param img: The images to be populated.
+ * @param nimgs: The number of images to populate.
+ * @param signal_first: Whether the images are laid out signal by signal
+ *                      rather than pixel by pixel.
+ * @return The number of populations emitting something with no light to
+ *         image.
+ */
+template <typename SigReal>
+static int populate_parametric_images_serial(
+    const double *profiles, const SigReal *signals, const double res,
+    const int npix_x, const int npix_y, const int npop, const double tol,
+    SigReal *img, const int nimgs, const bool signal_first) {
+
+  /* Scratch space shared by every population. */
+  std::vector<double> centres((size_t)(npix_x + 4) * (npix_y + 4));
+  std::vector<double> weights((size_t)npix_x * npix_y);
+
+  /* The number of populations emitting something whose profile has no light
+   * within their annulus. */
+  int nlost = 0;
+
+  /* Add each population to the images in turn. */
+  for (int p = 0; p < npop; p++) {
+    const Profile prof(profiles + (size_t)p * NPARAMS);
+    const SigReal *sig = signals + (size_t)p * nimgs;
+
+    /* A population with nowhere to put its light is left out (and counted
+     * if it has anything to leave out). */
+    const double norm = population_norm(prof);
+    if (!(norm > 0.0)) {
+      if (std::any_of(sig, sig + nimgs, [](SigReal v) { return v != 0; })) {
+        nlost++;
+      }
+      continue;
+    }
+
+    /* Get the fraction of this population's light in each pixel. */
+    if (prof.type == POINT) {
+      place_point_source(prof, res, npix_x, npix_y, weights);
+    } else {
+
+      /* Sample the profile at every pixel centre... */
+      for (int j = 0; j < npix_y + 4; j++) {
+        sample_centre_row(prof, j, res, npix_x, npix_y, centres);
+      }
+
+      /* ... and integrate each pixel. */
+      for (int j = 0; j < npix_y; j++) {
+        integrate_pixel_row(prof, j, res, npix_x, npix_y, tol, norm, centres,
+                            weights);
+      }
+    }
+
+    /* Add this population's light times its signal to every image. */
+    for (int j = 0; j < npix_y; j++) {
+      add_pixel_row(weights, sig, j, npix_x, npix_y, img, nimgs, signal_first);
+    }
+  }
+
+  return nlost;
+}
+
+/**
+ * @brief Populate the images.
+ *
+ * This is a wrapper which will call the correct version of the function to
+ * populate the images based on whether or not OpenMP is available and the
+ * number of threads to use.
+ *
+ * @param profiles: The profile parameters of each population, (npop,
+ *                  NPARAMS).
+ * @param signals: The signal of each population in each image, (npop,
+ *                 nimgs).
+ * @param res: The pixel resolution.
+ * @param npix_x: The number of pixels along the x axis.
+ * @param npix_y: The number of pixels along the y axis.
+ * @param npop: The number of populations.
+ * @param tol: The relative tolerance of each pixel's integral.
+ * @param img: The images to be populated.
+ * @param nimgs: The number of images to populate.
+ * @param signal_first: Whether the images are laid out signal by signal
+ *                      rather than pixel by pixel.
+ * @param nthreads: The number of threads to use.
+ * @return The number of populations emitting something with no light to
+ *         image.
+ */
+template <typename SigReal>
+static int populate_parametric_images(const double *profiles,
+                                      const SigReal *signals, const double res,
+                                      const int npix_x, const int npix_y,
+                                      const int npop, const double tol,
+                                      SigReal *img, const int nimgs,
+                                      const bool signal_first,
+                                      const int nthreads) {
+  tic("populate_parametric_images");
+
+  int nlost;
+
+  /* If we have multiple threads and OpenMP we can parallelise. */
+#ifdef WITH_OPENMP
+  if (nthreads > 1) {
+
+    /* Populate the images in parallel. */
+    nlost = populate_parametric_images_parallel(profiles, signals, res, npix_x,
+                                                npix_y, npop, tol, img, nimgs,
+                                                signal_first, nthreads);
+
+  } else {
+
+    /* With a single thread call the serial version. */
+    nlost = populate_parametric_images_serial(profiles, signals, res, npix_x,
+                                              npix_y, npop, tol, img, nimgs,
+                                              signal_first);
+  }
+#else
+  (void)nthreads;
+
+  /* If we don't have OpenMP call the serial version. */
+  nlost =
+      populate_parametric_images_serial(profiles, signals, res, npix_x, npix_y,
+                                        npop, tol, img, nimgs, signal_first);
+#endif
+
+  toc("populate_parametric_images");
+
+  return nlost;
+}
+
+/**
+ * @brief Function to compute the images of a set of parametric populations.
+ *
+ * Each population's profile is integrated over every pixel (normalised by
+ * the profile's light within its annulus). Once a population's light in a
+ * pixel is found it is added to each image multiplied by the population's
+ * signal in that image.
  *
  * @param np_profiles: The (npop, NPARAMS) profile parameters (float64).
- * @param np_signals: The (npop, nsignal) signal of each population (float32
+ * @param np_signals: The (npop, nimgs) signal of each population (float32
  *                    or float64, which sets the image dtype).
- * @param res: The pixel size.
- * @param npix_x, npix_y: The number of pixels along x and y.
+ * @param res: The pixel resolution.
+ * @param npix_x: The number of pixels along the x axis.
+ * @param npix_y: The number of pixels along the y axis.
  * @param tol: The relative tolerance of each pixel's integral.
- * @param nthreads: The number of threads.
+ * @param nthreads: The number of threads to use.
  * @param signal_first: Whether the images are laid out signal by signal,
- *                      (nsignal, npix_y, npix_x), rather than pixel by
- *                      pixel, (npix_y, npix_x, nsignal).
- * @return The (npix_y, npix_x, nsignal) images, or (nsignal, npix_y,
- *         npix_x) if signal_first.
+ *                      (nimgs, npix_y, npix_x), rather than pixel by
+ *                      pixel, (npix_y, npix_x, nimgs).
+ * @return The (npix_y, npix_x, nimgs) images, or (nimgs, npix_y, npix_x) if
+ *         signal_first.
  */
 PyObject *make_parametric_images(PyObject *self, PyObject *args) {
+
+  tic("make_parametric_images");
+
+  tic("make_parametric_images.extract_python_data");
+
+  /* We don't need the self argument but it has to be there. Tell the
+   * compiler we don't care. */
   (void)self;
 
-  /* Unpack the arguments. */
-  PyArrayObject *np_profiles, *np_signals;
   double res, tol;
   int npix_x, npix_y, nthreads, signal_first;
+  PyArrayObject *np_profiles, *np_signals;
+
   if (!PyArg_ParseTuple(args, "OOdiidii", &np_profiles, &np_signals, &res,
-                        &npix_x, &npix_y, &tol, &nthreads, &signal_first)) {
+                        &npix_x, &npix_y, &tol, &nthreads, &signal_first))
     return NULL;
-  }
 
   /* We need a row of parameters for each population... */
   if (PyArray_TYPE(np_profiles) != NPY_FLOAT64 ||
@@ -673,7 +1005,7 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
       PyArray_DIM(np_signals, 0) != PyArray_DIM(np_profiles, 0)) {
     PyErr_SetString(PyExc_ValueError,
                     "signals must be a C contiguous float array of shape "
-                    "(npop, nsignal).");
+                    "(npop, nimgs).");
     return NULL;
   }
 
@@ -686,86 +1018,55 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
 
   /* Get the shapes and the profile parameters. */
   const int npop = (int)PyArray_DIM(np_profiles, 0);
-  const int nsig = (int)PyArray_DIM(np_signals, 1);
-  const double *params = data_ptr<const double>(np_profiles);
+  const int nimgs = (int)PyArray_DIM(np_signals, 1);
+  const double *profiles = data_ptr<const double>(np_profiles);
   const int sig_typenum = PyArray_TYPE(np_signals);
-  const size_t npix = (size_t)npix_x * npix_y;
 
-  /* Allocate the images (at the precision of the signals), with the signal
-   * axis first or last. */
-  npy_intp dims[3] = {npix_y, npix_x, nsig};
+  toc("make_parametric_images.extract_python_data");
+
+  /* The images are laid out with the signal axis first or last. */
+  npy_intp np_img_dims[3] = {npix_y, npix_x, nimgs};
   if (signal_first) {
-    dims[0] = nsig;
-    dims[1] = npix_y;
-    dims[2] = npix_x;
+    np_img_dims[0] = nimgs;
+    np_img_dims[1] = npix_y;
+    np_img_dims[2] = npix_x;
   }
-  PyArrayObject *np_img =
-      (PyArrayObject *)PyArray_ZEROS(3, dims, sig_typenum, 0);
-  if (np_img == NULL) return NULL;
 
-  tic("make_parametric_images");
-
-  /* The number of populations emitting something whose profile has no light
-   * within their annulus. */
+  /* Allocate the images at the signal dtype and populate them. Accumulation
+   * happens in double internally. */
   int nlost = 0;
-
-  /* Add each population to the images in turn. */
-  dispatch_float(sig_typenum, [&](auto s) {
+  PyObject *result = dispatch_float(sig_typenum, [&](auto s) -> PyObject * {
     using SigReal = decltype(s);
+
     const SigReal *signals = data_ptr<const SigReal>(np_signals);
-    SigReal *img = data_ptr<SigReal>(np_img);
 
-    /* Scratch space shared by every population. */
-    std::vector<double> centres((size_t)(npix_x + 4) * (npix_y + 4));
-    std::vector<double> weights(npix);
+    tic("make_parametric_images.create_output_array");
 
-    Py_BEGIN_ALLOW_THREADS;
-    for (int p = 0; p < npop; p++) {
-      const Profile prof(params + (size_t)p * NPARAMS);
-      const SigReal *sig = signals + (size_t)p * nsig;
-
-      /* Get the fraction of this population's light in each pixel. A
-       * population with nowhere to put its light is left out (and counted
-       * if it has anything to leave out). */
-      if (!population_weights(prof, res, npix_x, npix_y, tol, nthreads,
-                              centres, weights)) {
-        if (std::any_of(sig, sig + nsig, [](SigReal v) { return v != 0; })) {
-          nlost++;
-        }
-        continue;
-      }
-
-      /* Add this population's light times its signal to every image, one
-       * image at a time if they are laid out signal by signal. */
-      if (signal_first) {
-        for (int s_i = 0; s_i < nsig; s_i++) {
-          SigReal *out = img + (size_t)s_i * npix;
-#pragma omp parallel for num_threads(nthreads) schedule(static)
-          for (long long k = 0; k < (long long)npix; k++) {
-            out[k] += static_cast<SigReal>(weights[k] * sig[s_i]);
-          }
-        }
-        continue;
-      }
-
-      /* Otherwise every signal of a pixel sits together. */
-#pragma omp parallel for num_threads(nthreads) schedule(static)
-      for (long long k = 0; k < (long long)npix; k++) {
-        const double w = weights[k];
-        if (w == 0.0) continue;
-        SigReal *out = img + (size_t)k * nsig;
-        for (int s_i = 0; s_i < nsig; s_i++) {
-          out[s_i] += static_cast<SigReal>(w * sig[s_i]);
-        }
-      }
+    /* Create the zeroed image numpy array at the signal dtype. */
+    PyArrayObject *np_img =
+        (PyArrayObject *)PyArray_ZEROS(3, np_img_dims, sig_typenum, 0);
+    if (np_img == NULL) {
+      return NULL;
     }
+    SigReal *img = (SigReal *)PyArray_DATA(np_img);
+
+    toc("make_parametric_images.create_output_array");
+
+    /* Populate the images (we don't touch Python while doing so, so other
+     * Python threads are free to run). */
+    Py_BEGIN_ALLOW_THREADS;
+    nlost = populate_parametric_images<SigReal>(profiles, signals, res, npix_x,
+                                                npix_y, npop, tol, img, nimgs,
+                                                (bool)signal_first, nthreads);
     Py_END_ALLOW_THREADS;
+
+    return Py_BuildValue("N", np_img);
   });
 
   toc("make_parametric_images");
 
   /* Tell the user if anything went missing. */
-  if (nlost > 0 &&
+  if (result != NULL && nlost > 0 &&
       PyErr_WarnFormat(PyExc_RuntimeWarning, 1,
                        "%d populations have no light to image, their "
                        "emission will be missing from the image. Either "
@@ -773,10 +1074,11 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
                        "or their profile has no width along one of its "
                        "axes (e.g. an ellipticity of 1).",
                        nlost) < 0) {
-    Py_DECREF(np_img);
+    Py_DECREF(result);
     return NULL;
   }
-  return Py_BuildValue("N", np_img);
+
+  return result;
 }
 
 static PyMethodDef ParametricImageMethods[] = {
