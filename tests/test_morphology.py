@@ -1381,6 +1381,38 @@ class TestImagingExtension:
         many = sersic.get_density_grid(0.05 * kpc, (120, 100), nthreads=4)
         np.testing.assert_array_equal(one, many)
 
+    def test_threads_agree_for_populations(self):
+        """Many populations image the same in serial and in parallel.
+
+        This must hold for every kind of profile, at either precision and
+        with the signal axis before or after the image axes.
+        """
+        # Give each kind of profile its own signal in each of two images
+        morph = PerPopulation(
+            [
+                Sersic2D(r_eff=1 * kpc, sersic_index=2.5, ellipticity=0.4),
+                Gaussian2D(0.2 * kpc, -0.3 * kpc, 0.5 * kpc, 0.2 * kpc, 0.3),
+                PointSource(offset=unyt_array([0.4, 0.1], kpc)),
+            ]
+        )
+        signals = np.array([[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]])
+
+        # The serial and parallel flavours do the same sums in the same
+        # order, so they should agree exactly
+        for dtype in (np.float32, np.float64):
+            for signal_first in (False, True):
+                one, many = (
+                    morph.get_weighted_density_grid(
+                        0.05 * kpc,
+                        (60, 50),
+                        signals.astype(dtype),
+                        nthreads=nthreads,
+                        signal_first=signal_first,
+                    )
+                    for nthreads in (1, 4)
+                )
+                np.testing.assert_array_equal(one, many)
+
     def test_signal_precision_sets_image_precision(self):
         """Float32 signals give float32 images."""
         annuli = Annuli(

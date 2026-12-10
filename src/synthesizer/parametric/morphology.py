@@ -24,9 +24,16 @@ import numpy as np
 import scipy.special
 from unyt import kpc, mas, unyt_array
 from unyt.dimensions import angle, length
-from unyt.exceptions import UnitConversionError
 
 from synthesizer import exceptions
+from synthesizer.imaging.image_generators import (
+    _GAUSSIAN,
+    _POINT,
+    _SERSIC,
+    _get_image_rows,
+    _make_parametric_images,
+    _new_image_row,
+)
 from synthesizer.synth_warnings import deprecation, warn
 from synthesizer.units import accepts, unit_is_compatible
 from synthesizer.utils import TableFormatter
@@ -35,37 +42,6 @@ from synthesizer.utils.util_funcs import get_attr_unit_conversion
 # The number of samples per pixel along each axis used to integrate a profile
 # over each pixel (rather than sampling it at the pixel centre)
 DEFAULT_SUPERSAMPLE = 5
-
-# The relative tolerance each pixel of a parametric image is integrated to
-# (pixels at a cusp or straddling an annulus edge are instead integrated in
-# a fixed number of shells, good to a few times this)
-# (see synthesizer.imaging.extensions.parametric_image)
-IMAGE_TOLERANCE = 1e-4
-
-# The outer radius the imaging extension treats as unbounded (it can't use
-# infinities, see parametric_image.cpp)
-_UNBOUNDED = 1e300
-
-# The profiles the imaging extension knows (see parametric_image.cpp)
-_SERSIC, _GAUSSIAN, _POINT = range(3)
-
-# The indices of the parameters in an imaging extension profile row (see
-# parametric_image.cpp)
-(
-    _TYPE,
-    _X0,
-    _Y0,
-    _COS,
-    _SIN,
-    _Q,
-    _SCALE,
-    _INDEX,
-    _BN,
-    _RLO,
-    _RHI,
-    _CUSP,
-    _NPARAMS,
-) = range(13)
 
 
 def _in_units(value, units):
@@ -87,199 +63,6 @@ def _in_units(value, units):
             If the quantity can't be converted to the units.
     """
     return value.ndview * get_attr_unit_conversion(value.units, units)
-
-
-def _make_images(
-    rows, signals, resolution, npix, nthreads=1, signal_first=False
-):
-    """Make the images of populations with the parametric imaging extension.
-
-    Each pixel is integrated to a relative tolerance of IMAGE_TOLERANCE.
-
-    Args:
-        rows (list of np.ndarray):
-            The profile parameters of each population (see
-            _get_image_rows), in the units of the resolution.
-        signals (np.ndarray):
-            The signal of each population, with shape (npop, ...).
-        resolution (unyt_quantity):
-            The resolution of the grid.
-        npix (tuple, int):
-            The number of pixels in each dimension.
-        nthreads (int):
-            The number of threads to use.
-        signal_first (bool):
-            Whether the signal axes come before the image axes (so each
-            signal's image is contiguous) rather than after them.
-
-    Returns:
-        np.ndarray:
-            The images, with shape (npix[1], npix[0], ...), or
-            (..., npix[1], npix[0]) if signal_first.
-
-    Raises:
-        InconsistentArguments:
-            If there isn't a signal for each population.
-    """
-    # Avoid cyclic imports
-    from synthesizer.imaging.extensions.parametric_image import (
-        make_parametric_images,
-    )
-
-    # The extension works in single or double precision
-    signals = np.asarray(signals)
-    if signals.dtype not in (np.float32, np.float64):
-        signals = signals.astype(np.float64)
-
-    # We need a signal for each population the morphology describes
-    if len(signals) != len(rows):
-        raise exceptions.InconsistentArguments(
-            f"The morphology describes {len(rows)} populations but got "
-            f"signals for {len(signals)}."
-        )
-
-    # Where do the signal axes go? (before or after the image's)
-    image_shape = (max(int(npix[1]), 0), max(int(npix[0]), 0))
-    shape = (
-        signals.shape[1:] + image_shape
-        if signal_first
-        else image_shape + signals.shape[1:]
-    )
-    signals = signals.reshape(len(rows), -1)
-
-    # An image with no pixels (e.g. a field of view smaller than a pixel)
-    if npix[0] <= 0 or npix[1] <= 0:
-        return np.zeros(shape, dtype=signals.dtype)
-
-    # Make every image at once
-    return make_parametric_images(
-        np.ascontiguousarray(rows, dtype=np.float64),
-        np.ascontiguousarray(signals),
-        float(resolution.value),
-        int(npix[0]),
-        int(npix[1]),
-        IMAGE_TOLERANCE,
-        nthreads,
-        int(signal_first),
-    ).reshape(shape)
-
-
-def _keeps_profile(morphology, name):
-    """Check a morphology's profile is the one its method was written for.
-
-    A child overriding compute_density_grid changes the profile itself, so
-    anything it inherits describing the parent's profile (its imaging
-    extension parameters or its total) no longer applies.
-
-    Args:
-        morphology (MorphologyBase):
-            The morphology.
-        name (str):
-            The name of the method describing the profile.
-
-    Returns:
-        bool:
-            Whether compute_density_grid comes from the class defining the
-            method.
-    """
-    # Find the class the method comes from and see whether the profile
-    # still comes from there too
-    cls = type(morphology)
-    owner = next(c for c in cls.__mro__ if name in vars(c))
-    return cls.compute_density_grid is owner.compute_density_grid
-
-
-def _get_image_rows(morphology, resolution):
-    """Get the imaging extension's profile parameters of a morphology.
-
-    Args:
-        morphology (MorphologyBase):
-            The morphology (a single profile, Annuli or PerPopulation).
-        resolution (unyt_quantity):
-            The resolution of the grid (whose units the parameters are in).
-
-    Returns:
-        list of np.ndarray or None:
-            The parameters of each population, or None if the extension
-            can't image the morphology (e.g. a custom profile).
-
-    Raises:
-        InconsistentUnits:
-            If the morphology can't be converted to the units of the
-            resolution.
-    """
-    # A morphology per population is the rows of each of them in turn
-    if isinstance(morphology, PerPopulation):
-        rows = []
-        for morph in morphology.morphologies:
-            morph_rows = _get_image_rows(morph, resolution)
-            if morph_rows is None:
-                return None
-            rows.extend(morph_rows)
-        return rows
-
-    # Annuli are their profile's row repeated with the edges of each annulus
-    if isinstance(morphology, Annuli):
-        profile_rows = _get_image_rows(morphology.profile, resolution)
-        if profile_rows is None or len(profile_rows) != 1:
-            return None
-
-        # Get the edges in the units of the image (without any infinities)
-        if morphology.radii.units.dimensions != resolution.units.dimensions:
-            raise exceptions.InconsistentUnits(
-                f"The annulus radii ({morphology.radii.units}) are "
-                f"incompatible with the resolution ({resolution.units})."
-            )
-        radii = _in_units(morphology.radii, resolution.units)
-        np.minimum(radii, _UNBOUNDED, out=radii)
-
-        # Restrict the profile to each annulus in turn
-        rows = []
-        for lo, hi in zip(radii[:-1], radii[1:]):
-            row = profile_rows[0].copy()
-            row[_RLO], row[_RHI] = lo, hi
-            rows.append(row)
-        return rows
-
-    # Anything else is a single profile, which the extension can only image
-    # if it knows it (and a child hasn't changed it)
-    get_params = getattr(morphology, "_get_image_params", None)
-    if get_params is None or not _keeps_profile(
-        morphology, "_get_image_params"
-    ):
-        return None
-
-    # Get the profile's parameters in the units of the image
-    try:
-        return [get_params(resolution)]
-    except UnitConversionError as error:
-        raise exceptions.InconsistentUnits(
-            f"The {morphology.__class__.__name__} morphology can't be "
-            f"imaged at a resolution in {resolution.units}: {error}"
-        ) from error
-
-
-def _new_image_row(profile_type, x0, y0, angle=0.0, axis_ratio=1.0):
-    """Start an imaging extension profile row.
-
-    Args:
-        profile_type (int): _SERSIC, _GAUSSIAN or _POINT.
-        x0 (float): The x coordinate of the centre.
-        y0 (float): The y coordinate of the centre.
-        angle (float): The angle of the major axis (radians).
-        axis_ratio (float): The minor to major axis ratio.
-
-    Returns:
-        np.ndarray: The row, covering the whole profile (no annulus).
-    """
-    # Set what every profile has, leaving the rest to the profile itself
-    row = np.zeros(_NPARAMS)
-    row[_TYPE] = profile_type
-    row[_X0], row[_Y0] = x0, y0
-    row[_COS], row[_SIN] = np.cos(angle), np.sin(angle)
-    row[_Q] = axis_ratio
-    row[_RHI] = _UNBOUNDED
-    return row
 
 
 class MorphologyBase(ABC):
@@ -330,6 +113,28 @@ class MorphologyBase(ABC):
         This is a place holder method to be overwritten by child classes.
         """
         pass
+
+    def _keeps_profile(self, name):
+        """Check the profile is the one one of our methods was written for.
+
+        A child overriding compute_density_grid changes the profile itself,
+        so anything it inherits describing the parent's profile (its imaging
+        extension parameters or its total) no longer applies.
+
+        Args:
+            name (str):
+                The name of the method describing the profile.
+
+        Returns:
+            bool:
+                Whether compute_density_grid comes from the class defining
+                the method.
+        """
+        # Find the class the method comes from and see whether the profile
+        # still comes from there too
+        cls = type(self)
+        owner = next(c for c in cls.__mro__ if name in vars(c))
+        return cls.compute_density_grid is owner.compute_density_grid
 
     @staticmethod
     def _get_coordinate_grids(resolution, npix, offset=(0.0, 0.0)):
@@ -403,9 +208,10 @@ class MorphologyBase(ABC):
         over the whole plane, so light outside the field of view is lost
         rather than pushed back into it. The profiles the parametric imaging
         extension knows (Sersic2D, Gaussian2D and PointSource) are
-        integrated there to a relative tolerance of IMAGE_TOLERANCE, or a
-        few times that for pixels at a cusp or straddling an annulus edge
-        (see synthesizer.imaging.extensions.parametric_image). Pixels holding
+        integrated there to a relative tolerance of IMAGE_TOLERANCE (see
+        synthesizer.imaging.image_generators), or a few times that for
+        pixels at a cusp or straddling an annulus edge (see
+        synthesizer.imaging.extensions.parametric_image). Pixels holding
         a negligible share of the light (less than about 1e-10 of it) aren't
         held to this tolerance. Any other profile
         is sampled on a supersample x supersample grid within each pixel,
@@ -441,7 +247,7 @@ class MorphologyBase(ABC):
         if not kwargs and not isinstance(self, PopulationMorphology):
             rows = _get_image_rows(self, resolution)
             if rows is not None:
-                return _make_images(
+                return _make_parametric_images(
                     rows, np.ones((1, 1)), resolution, npix, nthreads
                 )[..., 0]
 
@@ -458,7 +264,7 @@ class MorphologyBase(ABC):
         # changing the profile doesn't have its parent's total)
         total = (
             self.get_total(resolution.units)
-            if not kwargs and _keeps_profile(self, "get_total")
+            if not kwargs and self._keeps_profile("get_total")
             else None
         )
         if total is None:
@@ -845,20 +651,18 @@ class Gaussian2D(MorphologyBase):
         major = eigvecs[:, 1]
 
         # Describe the ellipse in the units of the image
+        # (a profile narrower than a pixel is integrated in shells near its
+        # centre)
         scale = get_attr_unit_conversion(self.stddev_x.units, units)
-        row = _new_image_row(
+        return _new_image_row(
             _GAUSSIAN,
             _in_units(self.x_mean, units),
             _in_units(self.y_mean, units),
             np.arctan2(major[1], major[0]),
             np.sqrt(eigvals[0] / eigvals[1]),
+            scale=np.sqrt(eigvals[1]) * scale,
+            cusp=np.sqrt(eigvals[0]) * scale < resolution.value,
         )
-        row[_SCALE] = np.sqrt(eigvals[1]) * scale
-
-        # A profile narrower than a pixel is integrated in shells near its
-        # centre
-        row[_CUSP] = float(np.sqrt(eigvals[0]) * scale < resolution.value)
-        return row
 
     def get_enclosed_fraction(self, radius):
         """Get the fraction of the light within an (elliptical) radius.
@@ -1313,23 +1117,21 @@ class Sersic2D(MorphologyBase):
         Returns:
             np.ndarray: The profile parameters (see _get_image_rows).
         """
-        # Describe the ellipse in the units of the image
+        # Describe the ellipse in the units of the image. The centre of a
+        # Sersic profile is a cusp (or, for n < 1, a peak much sharper than
+        # a Gaussian), so it is integrated in shells
         units = resolution.units
-        row = _new_image_row(
+        return _new_image_row(
             _SERSIC,
             _in_units(self.x_0, units),
             _in_units(self.y_0, units),
             self.theta,
             1 - self.ellipticity,
+            scale=self._get_r_eff(units),
+            index=self.sersic_index,
+            b_n=scipy.special.gammaincinv(2 * self.sersic_index, 0.5),
+            cusp=True,
         )
-        row[_SCALE] = self._get_r_eff(units)
-        row[_INDEX] = self.sersic_index
-        row[_BN] = scipy.special.gammaincinv(2 * self.sersic_index, 0.5)
-
-        # The centre of a Sersic profile is a cusp (or, for n < 1, a peak
-        # much sharper than a Gaussian), so it is integrated in shells
-        row[_CUSP] = 1.0
-        return row
 
     def get_enclosed_fraction(self, radius):
         """Get the fraction of the light within an (elliptical) radius.
@@ -1718,7 +1520,7 @@ class PerPopulation(PopulationMorphology):
         signals = self._check_signals(signals)
         rows = _get_image_rows(self, resolution)
         if rows is not None:
-            return _make_images(
+            return _make_parametric_images(
                 rows, signals, resolution, npix, nthreads, signal_first
             )
 
@@ -1867,7 +1669,7 @@ class Annuli(PopulationMorphology):
         # Image every annulus at once if the extension knows the profile
         rows = _get_image_rows(self, resolution)
         if rows is not None:
-            return _make_images(
+            return _make_parametric_images(
                 rows, signals, resolution, npix, nthreads, signal_first
             )
 
