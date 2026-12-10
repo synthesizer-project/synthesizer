@@ -13,6 +13,7 @@ must define these methods, which will be called by the emission model
 to extract the emissions.
 """
 
+import hashlib
 import os
 from abc import ABC, abstractmethod
 
@@ -20,12 +21,18 @@ import numpy as np
 from unyt import Hz, Unit, c, erg, s, unyt_array, unyt_quantity
 
 from synthesizer import exceptions
-from synthesizer.emission_models.utils import get_param
+from synthesizer.emission_models.utils import (
+    get_param,
+)
 from synthesizer.emissions import LineCollection, Sed
 from synthesizer.extensions.doppler_particle_spectra import (
     compute_part_seds_with_vel_shift,
 )
 from synthesizer.extensions.integrated_spectra import compute_integrated_sed
+from synthesizer.extensions.parametric_spectra import (
+    compute_integrated_parametric_sed,
+    compute_population_seds,
+)
 from synthesizer.extensions.particle_spectra import (
     compute_particle_seds,
 )
@@ -38,6 +45,9 @@ from synthesizer.utils.precision import (
     verify_out_precision,
     weighted_sum_fits,
 )
+
+# The most parametric grid weights an emitter stores of each kind
+_MAX_STORED_WEIGHTS = 16
 
 
 class Extractor(ABC):
@@ -149,7 +159,159 @@ class Extractor(ABC):
         # Finally, attach a pointer to the grid object
         self._grid = grid
 
-    @timed("Extractor.get_emitter_attrs")
+    def _spectra_extraction_fits_dtype(self, dtype, emitter, model, **kwargs):
+        """Check whether this spectra extraction fits the output dtype.
+
+        Every extracted value (per-particle or integrated) is a sum of grid
+        values times the emitter's weights, with grid assignment fractions
+        summing to at most one per particle. It is therefore bounded by the
+        largest absolute grid value times the total weight, and if that bound
+        fits in dtype the outputs cannot overflow (see weighted_sum_fits), so
+        they needn't be scanned for inf.
+
+        Args:
+            dtype (np.dtype):
+                The output dtype.
+            emitter (Stars/BlackHoles/Gas):
+                The emitter the emission is extracted for.
+            model (EmissionModel):
+                The emission model defining the extraction.
+            **kwargs (dict):
+                The extraction's other arguments (unused).
+
+        Returns:
+            bool:
+                True if the extracted spectra cannot overflow dtype.
+        """
+        return weighted_sum_fits(
+            dtype,
+            self._grid._max_grid_values["spectra"][self._extract],
+            self._get_emitter_weights(emitter, model),
+        )
+
+    def _line_extraction_fits_dtype(self, dtype, emitter, model, **kwargs):
+        """Check whether this line extraction fits the output dtype.
+
+        As for _spectra_extraction_fits_dtype, using the larger of the line
+        luminosity and continuum grids' largest absolute values.
+
+        Args:
+            dtype (np.dtype):
+                The output dtype.
+            emitter (Stars/BlackHoles/Gas):
+                The emitter the emission is extracted for.
+            model (EmissionModel):
+                The emission model defining the extraction.
+            **kwargs (dict):
+                The extraction's other arguments (unused).
+
+        Returns:
+            bool:
+                True if the extracted line luminosities and continua cannot
+                overflow dtype.
+        """
+        return weighted_sum_fits(
+            dtype,
+            max(
+                self._grid._max_grid_values["line_lum"][self._extract],
+                self._grid._max_grid_values["line_cont"][self._extract],
+            ),
+            self._get_emitter_weights(emitter, model),
+        )
+
+    @abstractmethod
+    def generate_lnu(self, *args, **kwargs):
+        """Extract the spectra from the grid for the emitter."""
+        pass
+
+    @abstractmethod
+    def generate_line(self, *args, **kwargs):
+        """Extract the line luminosities from the grid for the emitter."""
+        pass
+
+    def _can_cache_grid_weights(self, model, mask):
+        """Check whether the emitter's stored grid weights can be used.
+
+        The grid weights only depend on the emitter and the grid unless a
+        mask is applied or the model fixes one of the attributes (or the
+        weight variable) the grid is weighted by, in which case they are
+        specific to this extraction and must be neither reused nor stored.
+
+        Args:
+            model (EmissionModel):
+                The emission model object.
+            mask (np.ndarray of bool):
+                The mask applied to the emitter, or None.
+
+        Returns:
+            bool:
+                True if the stored grid weights can be reused and stored.
+        """
+        # Masked weights are always specific to the extraction
+        if mask is not None:
+            return False
+
+        # Check whether the model fixes any of the attributes or the weight
+        # variable under any name get_param would resolve them by (with or
+        # without a log10 prefix, singular or plural)
+        fixed = getattr(model, "fixed_parameters", {})
+        return not any(
+            alias in fixed
+            for name in (*self._emitter_attributes, str(self._weight_var))
+            for base in (name, name.replace("log10", ""))
+            for alias in (base, depluralize(base), pluralize(base))
+        )
+
+    @abstractmethod
+    def get_emitter_attrs(self, emitter, model, do_grid_check):
+        """Get the attributes from the emitter.
+
+        Args:
+            emitter (Stars/BlackHoles/Gas):
+                The emitter object.
+            model (EmissionModel):
+                The emission model object.
+            do_grid_check (bool):
+                Whether to check how much of the emitter lies outside the
+                grid.
+
+        Returns:
+            tuple
+                The extracted attributes and the weight variable. A
+                parametric extractor also returns the bin axis matching each
+                grid axis and each grid axis' unit conversion factor (see
+                ParametricExtractorBase.get_emitter_attrs).
+        """
+        pass
+
+    @abstractmethod
+    def _get_emitter_weights(self, emitter, model, dtype=np.float64):
+        """Get the weights the grid is weighted by for the emitter.
+
+        Args:
+            emitter (Stars/BlackHoles/Gas):
+                The emitter object.
+            model (EmissionModel):
+                The emission model object.
+            dtype (np.dtype):
+                The dtype of any weights made by the extractor.
+
+        Returns:
+            np.ndarray/float:
+                The weights, without units.
+        """
+        pass
+
+
+class ParticleExtractorBase(Extractor):
+    """An abstract base class for extracting the emission of particles.
+
+    This class provides the machinery to extract each particle's attributes
+    corresponding to the grid axes and the weights the grid is weighted by.
+    Any particle Extractor must inherit from this class.
+    """
+
+    @timed("ParticleExtractorBase.get_emitter_attrs")
     def get_emitter_attrs(self, emitter, model, do_grid_check):
         """Get the attributes from the emitter.
 
@@ -265,40 +427,7 @@ class Extractor(ABC):
 
         return weight
 
-    def _can_cache_grid_weights(self, model, mask):
-        """Check whether the emitter's stored grid weights can be used.
-
-        The grid weights only depend on the emitter and the grid unless a
-        mask is applied or the model fixes one of the attributes (or the
-        weight variable) the grid is weighted by, in which case they are
-        specific to this extraction and must be neither reused nor stored.
-
-        Args:
-            model (EmissionModel):
-                The emission model object.
-            mask (np.ndarray of bool):
-                The mask applied to the emitter, or None.
-
-        Returns:
-            bool:
-                True if the stored grid weights can be reused and stored.
-        """
-        # Masked weights are always specific to the extraction
-        if mask is not None:
-            return False
-
-        # Check whether the model fixes any of the attributes or the weight
-        # variable under any name get_param would resolve them by (with or
-        # without a log10 prefix, singular or plural)
-        fixed = getattr(model, "fixed_parameters", {})
-        return not any(
-            alias in fixed
-            for name in (*self._emitter_attributes, str(self._weight_var))
-            for base in (name, name.replace("log10", ""))
-            for alias in (base, depluralize(base), pluralize(base))
-        )
-
-    @timed("Extractor.check_emitter_attrs")
+    @timed("ParticleExtractorBase.check_emitter_attrs")
     def check_emitter_attrs(self, emitter, extracted_attrs):
         """Compute the fraction of emitter attributes outside the grid axes.
 
@@ -332,78 +461,8 @@ class Extractor(ABC):
                 " the grid axes.",
             )
 
-    def _spectra_extraction_fits_dtype(self, dtype, emitter, model, **kwargs):
-        """Check whether this spectra extraction fits the output dtype.
 
-        Every extracted value (per-particle or integrated) is a sum of grid
-        values times the emitter's weights, with grid assignment fractions
-        summing to at most one per particle. It is therefore bounded by the
-        largest absolute grid value times the total weight, and if that bound
-        fits in dtype the outputs cannot overflow (see weighted_sum_fits), so
-        they needn't be scanned for inf.
-
-        Args:
-            dtype (np.dtype):
-                The output dtype.
-            emitter (Stars/BlackHoles/Gas):
-                The emitter the emission is extracted for.
-            model (EmissionModel):
-                The emission model defining the extraction.
-            **kwargs (dict):
-                The extraction's other arguments (unused).
-
-        Returns:
-            bool:
-                True if the extracted spectra cannot overflow dtype.
-        """
-        return weighted_sum_fits(
-            dtype,
-            self._grid._max_grid_values["spectra"][self._extract],
-            self._get_emitter_weights(emitter, model),
-        )
-
-    def _line_extraction_fits_dtype(self, dtype, emitter, model, **kwargs):
-        """Check whether this line extraction fits the output dtype.
-
-        As for _spectra_extraction_fits_dtype, using the larger of the line
-        luminosity and continuum grids' largest absolute values.
-
-        Args:
-            dtype (np.dtype):
-                The output dtype.
-            emitter (Stars/BlackHoles/Gas):
-                The emitter the emission is extracted for.
-            model (EmissionModel):
-                The emission model defining the extraction.
-            **kwargs (dict):
-                The extraction's other arguments (unused).
-
-        Returns:
-            bool:
-                True if the extracted line luminosities and continua cannot
-                overflow dtype.
-        """
-        return weighted_sum_fits(
-            dtype,
-            max(
-                self._grid._max_grid_values["line_lum"][self._extract],
-                self._grid._max_grid_values["line_cont"][self._extract],
-            ),
-            self._get_emitter_weights(emitter, model),
-        )
-
-    @abstractmethod
-    def generate_lnu(self, *args, **kwargs):
-        """Extract the spectra from the grid for the emitter."""
-        pass
-
-    @abstractmethod
-    def generate_line(self, *args, **kwargs):
-        """Extract the line luminosities from the grid for the emitter."""
-        pass
-
-
-class IntegratedParticleExtractor(Extractor):
+class IntegratedParticleExtractor(ParticleExtractorBase):
     """A class to extract the integrated emission from a particle.
 
     This Extractor will produce integrated emission from particle based
@@ -684,7 +743,7 @@ class IntegratedParticleExtractor(Extractor):
         )
 
 
-class DopplerShiftedParticleExtractor(Extractor):
+class DopplerShiftedParticleExtractor(ParticleExtractorBase):
     """A class to extract the Doppler shifted emission from a particle.
 
     This Extractor will produce a Doppler shifted spectra for each particle
@@ -848,7 +907,7 @@ class DopplerShiftedParticleExtractor(Extractor):
         )
 
 
-class IntegratedDopplerShiftedParticleExtractor(Extractor):
+class IntegratedDopplerShiftedParticleExtractor(ParticleExtractorBase):
     """A class to extract the Doppler shifted emission from a particle.
 
     This Extractor will produce the integrated Doppler shifted spectra for
@@ -977,7 +1036,7 @@ class IntegratedDopplerShiftedParticleExtractor(Extractor):
         )
 
 
-class ParticleExtractor(Extractor):
+class ParticleExtractor(ParticleExtractorBase):
     """A class to extract the emission from a particle.
 
     This Extractor will produce a spectra for each particle in a particle
@@ -1429,41 +1488,291 @@ class ParticleExtractor(Extractor):
         return part_line, integrated_line
 
 
-class IntegratedParametricExtractor(Extractor):
-    """A class to extract the integrated parametric emission from a particle.
+class ParametricExtractorBase(Extractor):
+    """An abstract base class for extracting the emission of populations.
 
-    This Extractor will produce integrated emission from parametric based
-    components. This differs from particle based components only in that we
-    can straight multiply the SFZH by the grid spectra to get the integrated
-    emission.
+    A parametric population is a set of bins (e.g. in age and metallicity)
+    each holding a mass, which are spread onto the grid with the bin in cell
+    (BIC) approach (see synthesizer.extensions.parametric_spectra). This
+    class provides the machinery to extract the bin edges corresponding to
+    the grid axes and the bin masses the grid is weighted by. Any parametric
+    Extractor must inherit from this class.
     """
 
-    def _check_emitter_axes(self, emitter):
-        """Ensure the emitter's SFZH axes match the grid axes.
+    @timed("ParametricExtractorBase.get_emitter_attrs")
+    def get_emitter_attrs(self, emitter, model, do_grid_check, mask=None):
+        """Get the attributes from the emitter.
 
-        The SFZH is multiplied bin by bin with the grid, so it is only
-        meaningful if both are defined on the same axes.
+        The attributes are the bin edges along each grid axis. A grid axis
+        the emitter isn't binned along, or one the model fixes, has all the
+        mass at a single value, so every bin along it collapses onto that
+        value. An axis the emitter isn't binned along can instead have one
+        value per population, each population then has its own (zero width)
+        bin along it. The edges and masses keep the emitter's own
+        units and axis order, so we also return the bin axis matching each
+        grid axis and the factor converting each axis' edges into the
+        grid's units. An axis the emitter is binned along that the grid
+        doesn't have is summed over by the extension, so its edges (which
+        any mask along it needs) and bin axis follow the grid axes'.
 
         Args:
             emitter (Stars):
-                The parametric emitter to check.
+                The parametric emitter object.
+            model (EmissionModel):
+                The emission model object.
+            do_grid_check (bool):
+                Whether to check how much of the mass lies outside the grid.
+                This is a sanity check that can be used to check the
+                consistency of your populations with the grid. It is False
+                by default.
+            mask (np.ndarray of float):
+                The allowed range along each bin axis (see
+                parametric.Stars.get_mask), or None.
+
+        Returns:
+            tuple
+                The extracted attributes, the weight variable, the bin axis
+                matching each grid axis and the unit conversion factor for
+                each grid axis.
 
         Raises:
             InconsistentArguments:
-                If the emitter axes differ from the grid axes.
+                If a grid axis the emitter isn't binned along doesn't have a
+                single value or one value per population.
+            UnimplementedFunctionality:
+                If the mask narrows a bin axis the model fixes.
+            MissingAttribute:
+                If neither the model nor the emitter has a value for a grid
+                axis the emitter isn't binned along.
         """
-        for name, grid_axis in zip(self._emitter_attributes, self._grid_axes):
-            emitter_axis = getattr(emitter, name, None)
-            if (
-                emitter_axis is None
-                or len(emitter_axis) != len(grid_axis)
-                or not np.allclose(np.asarray(emitter_axis), grid_axis)
-            ):
-                raise exceptions.InconsistentArguments(
-                    f"The {emitter.__class__.__name__} {name} axis does not "
-                    f"match the grid's {name} axis. A parametric SFZH must "
-                    "be defined on the grid axes, use get_sfzh to remap it."
-                )
+        # Match the emitter's bins to the grid's axes
+        extracted, weight, bin_axes, unit_scales = emitter._match_bins_to_axes(
+            self._emitter_attributes,
+            self._axes_units,
+            emitter._bin_edges,
+            self._get_emitter_weights(emitter, model),
+            model,
+            mask,
+        )
+
+        # Check if the mass is outside the grid axes if necessary
+        if do_grid_check:
+            self.check_emitter_attrs(
+                emitter, extracted, weight, bin_axes, unit_scales
+            )
+
+        return extracted, weight, bin_axes, unit_scales
+
+    def _get_emitter_weights(self, emitter, model, dtype=np.float64):
+        """Get the weights the grid is weighted by for the emitter.
+
+        These are the bin masses (nothing is copied).
+
+        Args:
+            emitter (Stars):
+                The parametric emitter object.
+            model (EmissionModel):
+                Unused, the weights are always the emitter's bin masses.
+            dtype (np.dtype):
+                Unused, the weights are always the emitter's bin masses.
+
+        Returns:
+            np.ndarray:
+                The weights, without units.
+        """
+        return emitter.bin_masses
+
+    def _get_weights_key(self, extracted, bin_axes, unit_scales, mask):
+        """Get the key an extraction's grid weights are stored under.
+
+        The weights depend on the grid and on everything the emitter's bin
+        masses are spread onto it with: the edges along each grid axis
+        (including any value fixed by the model or taken from an attribute
+        the emitter isn't binned along) and any mask. Hashing these means
+        stored weights are only ever reused for an identical extraction.
+
+        Args:
+            extracted (tuple of np.ndarray):
+                The edges along each grid axis.
+            bin_axes (tuple of int):
+                The input axis matching each grid axis.
+            unit_scales (tuple of float):
+                The factor converting each grid axis' edges into its units.
+            mask (np.ndarray of float):
+                The allowed range along each bin axis (see
+                parametric.Stars.get_mask), or None.
+
+        Returns:
+            tuple:
+                The grid name and the digest of the extraction's inputs.
+        """
+        # Hash each array with its shape (their buffers are read in place)
+        digest = hashlib.blake2b(digest_size=8)
+        for arr in (*extracted, mask):
+            if arr is None:
+                continue
+            digest.update(repr(arr.shape).encode())
+            digest.update(np.ascontiguousarray(arr))
+
+        # And how the edges map onto the grid
+        digest.update(repr((bin_axes, unit_scales)).encode())
+
+        return self._grid.grid_name, digest.digest()
+
+    def _store_grid_weights(self, emitter, kind, key, weights):
+        """Store an extraction's grid weights on the emitter for reuse.
+
+        Args:
+            emitter (Stars):
+                The parametric emitter.
+            kind (str):
+                The kind of weights ("bic" or "bic_populations").
+            key (tuple):
+                The key from _get_weights_key.
+            weights (np.ndarray):
+                The grid weights.
+        """
+        # Store the weights
+        cache = emitter._grid_weights.setdefault(kind, {})
+        cache[key] = weights
+
+        # ponytail: drops the oldest entry once full (every distinct mask
+        # stores its own weights), make this least recently used if a
+        # workload cycling through more masks than this ever matters
+        if len(cache) > _MAX_STORED_WEIGHTS:
+            del cache[next(iter(cache))]
+
+    def _select_populations(self, emitter, extracted, weight, mask):
+        """Apply the population level part of a mask to the weights.
+
+        A mask with a range per population (see parametric.Stars.get_mask)
+        excludes whole populations by emptying their ranges, while the
+        populations it includes all share the same ranges. The extension
+        takes a single set of ranges, so here we drop the excluded
+        populations from the weights and return the shared ranges.
+
+        Args:
+            emitter (Stars):
+                The parametric emitter.
+            extracted (tuple of np.ndarray):
+                The edges along each grid axis, any with a row per
+                population lose the excluded populations' rows too.
+            weight (np.ndarray):
+                The extracted weight variable (the bin masses), with one
+                row per population.
+            mask (np.ndarray of float):
+                The allowed range along each bin axis, with shape
+                (nbin_axes, 2) or (npop, nbin_axes, 2), or None.
+
+        Returns:
+            tuple
+                The edges and weights of the included populations, the
+                (nbin_axes, 2) ranges they share (or None) and which
+                populations were included (or None if they all were).
+        """
+        # Nothing to do without a range per population
+        if mask is None or mask.ndim == 2:
+            return extracted, weight, mask, None
+
+        # Find which populations the mask includes
+        include = emitter.get_population_mask(mask)
+
+        # If every population is excluded any of the (empty) ranges will
+        # exclude everything
+        if not include.any():
+            return extracted, weight, mask[0], None
+
+        # Every included population shares the same ranges
+        ranges = mask[np.argmax(include)]
+        if include.all():
+            return extracted, weight, ranges, None
+
+        # NOTE: copies the included populations' masses (only when a
+        # mask excludes some of them), give the extension a range per
+        # population if this ever matters
+        extracted = tuple(
+            np.ascontiguousarray(e[include]) if e.ndim == 2 else e
+            for e in extracted
+        )
+        return extracted, weight[include], ranges, include
+
+    @timed("ParametricExtractorBase.check_emitter_attrs")
+    def check_emitter_attrs(
+        self,
+        emitter,
+        extracted_attrs,
+        weight,
+        bin_axes,
+        unit_scales,
+    ):
+        """Compute the fraction of the emitter's mass outside the grid axes.
+
+        This is by default not run but can be invoked via the do_grid_check
+        argument in the generate_lnu and generate_line methods.
+
+        Args:
+            emitter (Stars):
+                The emitter from which the attributes were extracted.
+            extracted_attrs (tuple):
+                The extracted bin edges along each grid axis.
+            weight (np.ndarray):
+                The extracted weight variable (the bin masses).
+            bin_axes (tuple):
+                The bin axis matching each grid axis.
+            unit_scales (tuple):
+                The factor converting each grid axis' edges into its units.
+        """
+        # Loop over the extracted edges and flag the bins reaching outside
+        # the grid axes, we'll do this by updating a mask over the bins
+        outside = np.zeros((1,) + weight.shape[1:], dtype=bool)
+        for edges, axis, iaxis, scale, log in zip(
+            extracted_attrs,
+            self._grid_axes,
+            bin_axes,
+            unit_scales,
+            self._log_emitter_attr,
+        ):
+            # Get the grid axis' range in the edges' (linear) units
+            lo, hi = axis.min(), axis.max()
+            if log:
+                lo, hi = 10**lo, 10**hi
+            lo, hi = lo / scale, hi / scale
+
+            # Flag the bins along this axis reaching outside the range
+            # (edges with a row per population flag each population's own)
+            shape = [1] * outside.ndim
+            shape[0] = edges.shape[0] if edges.ndim == 2 else 1
+            shape[iaxis + 1] = edges.shape[-1] - 1
+            outside = outside | (
+                (edges[..., :-1] < lo) | (edges[..., 1:] > hi)
+            ).reshape(shape)
+
+        # Compute the fraction of the mass outside the grid axes
+        total = np.sum(weight)
+        outside = np.broadcast_to(outside, weight.shape)
+        frac_outside = np.sum(weight[outside]) / total if total > 0 else 0
+
+        # Warn the user if the fraction is greater than 0.0
+        if frac_outside > 0.0:
+            warn(
+                f"Found a {emitter.__class__.__name__} with "
+                f"{frac_outside * 100:.2f}% of its mass outside the grid "
+                "axes.",
+            )
+
+
+class IntegratedParametricExtractor(ParametricExtractorBase):
+    """A class to extract the integrated parametric emission from a grid.
+
+    This Extractor will produce integrated emission from parametric based
+    components. A parametric population is a set of bins (e.g. in age and
+    metallicity) each holding a mass, which are spread onto the grid with the
+    bin in cell (BIC) approach before being combined with the grid spectra
+    (see synthesizer.extensions.parametric_spectra).
+
+    If no mask is being used it will reuse any stored grid weights to reduce
+    the computation time.
+    """
 
     @timed("IntegratedParametricExtractor.generate_lnu")
     @verify_out_precision()
@@ -1485,54 +1794,81 @@ class IntegratedParametricExtractor(Extractor):
                 The emitter object from which to extract the emission.
             model (EmissionModel):
                 The emission model defining the emission to extract.
-            mask (np.ndarray of bool):
-                A mask to apply to the particles.
+            mask (np.ndarray of float):
+                The allowed range along each bin axis (see
+                parametric.Stars.get_mask), or None.
             lam_mask (np.ndarray of bool):
                 A mask to apply to the spectra's wavelength axis.
             grid_assignment_method (str):
-                The method to assign particles to the grid. Either
-                "cic" (Cloud-in-Cell) or "ngp" (Nearest Grid Point).
+                Unused, parametric populations are always spread onto the
+                grid with the bin in cell approach.
             nthreads (int):
                 The number of threads to use in the extraction. If -1 then
                 all available threads will be used.
             do_grid_check (bool):
-                Whether to check how many particles lie outside the grid. This
-                is a sanity check that can be used to check the consistency
-                of your particles with the grid. It is False by default
-                because the check is extreme expensive.
+                Whether to check how much of the mass lies outside the grid.
+                This is a sanity check that can be used to check the
+                consistency of your populations with the grid. It is False
+                by default.
             out_dtype (np.dtype):
                 Requested floating-point dtype for returned spectra arrays.
 
         Returns:
             Sed: The integrated spectra.
         """
-        # Ensure the SFZH is defined on the grid axes
-        self._check_emitter_axes(emitter)
+        # Resolve the requested output precision
+        out_dtype = resolve_out_dtype(out_dtype)
 
-        # Get a mask for non-zero bins in the SFZH
-        mask = emitter.get_mask("sfzh", 0, ">", mask=mask)
-
-        # Add an extra dimension to enable later summation
-        sfzh = np.expand_dims(emitter.sfzh, axis=self._grid_naxes)
-
-        # Get the grid spectra including any lam mask
-        if lam_mask is None:
-            grid_spectra = self._spectra_grid
-        else:
-            grid_spectra = self._spectra_grid[..., lam_mask]
-
-        # Compute the integrated lnu array by multiplying the sfzh by the
-        # grid spectra
-        spec = np.sum(grid_spectra[mask] * sfzh[mask], axis=0).astype(
-            resolve_out_dtype(out_dtype),
-            copy=False,
+        # Get the attributes and weights from the emitter
+        extracted, weight, bin_axes, unit_scales = self.get_emitter_attrs(
+            emitter, model, do_grid_check, mask
         )
+
+        # Get the key the grid weights are stored under
+        key = self._get_weights_key(extracted, bin_axes, unit_scales, mask)
+
+        # Drop any populations the mask excludes, leaving the ranges along
+        # the bin axes for the extension to apply
+        extracted, weight, mask, _ = self._select_populations(
+            emitter, extracted, weight, mask
+        )
+
+        # If nthreads is -1 then use all available threads
+        if nthreads == -1:
+            nthreads = os.cpu_count()
+
+        # Get the grid_weights if they exist (they already include any
+        # mask)
+        grid_weights = emitter._grid_weights.get("bic", {}).get(key, None)
+        if grid_weights is not None:
+            mask = None
+
+        # Compute the integrated lnu array
+        spec, grid_weights = compute_integrated_parametric_sed(
+            self._spectra_grid,
+            self._grid_axes,
+            extracted,
+            weight,
+            self._log_emitter_attr,
+            bin_axes,
+            unit_scales,
+            nthreads,
+            grid_weights,
+            mask,
+            lam_mask,
+            out_dtype,
+            self._emitter_attributes,
+        )
+
+        # Store the grid weights in case we can make use of them later
+        self._store_grid_weights(emitter, "bic", key, grid_weights)
 
         return Sed(
             model.lam,
             unyt_array(spec, erg / s / Hz, bypass_validation=True),
         )
 
+    @timed("IntegratedParametricExtractor.generate_line")
     @verify_out_precision()
     def generate_line(
         self,
@@ -1552,76 +1888,404 @@ class IntegratedParametricExtractor(Extractor):
                 The emitter object from which to extract the emission.
             model (EmissionModel):
                 The emission model defining the emission to extract.
-            mask (np.ndarray of bool):
-                A mask to apply to the particles.
+            mask (np.ndarray of float):
+                The allowed range along each bin axis (see
+                parametric.Stars.get_mask), or None.
             lam_mask (np.ndarray of bool):
-                A mask to apply to the spectra's wavelength axis.
+                A mask to apply to the lines.
             grid_assignment_method (str):
-                The method to assign particles to the grid. Either
-                "cic" (Cloud-in-Cell) or "ngp" (Nearest Grid Point).
+                Unused, parametric populations are always spread onto the
+                grid with the bin in cell approach.
             nthreads (int):
                 The number of threads to use in the extraction. If -1 then
                 all available threads will be used.
             do_grid_check (bool):
-                Whether to check how many particles lie outside the grid. This
-                is a sanity check that can be used to check the consistency
-                of your particles with the grid. It is False by default
-                because the check is extreme expensive.
+                Whether to check how much of the mass lies outside the grid.
+                This is a sanity check that can be used to check the
+                consistency of your populations with the grid. It is False
+                by default.
             out_dtype (np.dtype):
                 Requested floating-point dtype for returned line arrays.
+
+        Returns:
+            LineCollection: The integrated line luminosities and continua.
         """
-        with timer("IntegratedParametricExtractor.generate_line"):
-            out_dtype = resolve_out_dtype(out_dtype)
-            # Ensure the SFZH is defined on the grid axes
-            self._check_emitter_axes(emitter)
+        # Resolve the requested output precision
+        out_dtype = resolve_out_dtype(out_dtype)
 
-            # Get a mask for non-zero bins in the SFZH
-            mask = emitter.get_mask("sfzh", 0, ">", mask=mask)
+        # Get the attributes and weights from the emitter
+        extracted, weight, bin_axes, unit_scales = self.get_emitter_attrs(
+            emitter, model, do_grid_check, mask
+        )
 
-            # Add an extra dimension to enable later summation
-            sfzh = np.expand_dims(emitter.sfzh, axis=self._grid_naxes)
+        # Get the key the grid weights are stored under
+        key = self._get_weights_key(extracted, bin_axes, unit_scales, mask)
 
-            # Get the grid line lunminosities and continua including any lam
-            # mask.
-            if lam_mask is None:
-                grid_line_lums = self._line_lum_grid
-                grid_line_conts = self._line_cont_grid
-            else:
-                grid_line_lums = self._line_lum_grid[..., lam_mask]
-                grid_line_conts = self._line_cont_grid[..., lam_mask]
+        # Drop any populations the mask excludes, leaving the ranges along
+        # the bin axes for the extension to apply
+        extracted, weight, mask, _ = self._select_populations(
+            emitter, extracted, weight, mask
+        )
 
-            # Compute the integrated line array by multiplying the sfzh by the
-            # grids.
-            if lam_mask is not None:
-                lum = (
-                    np.zeros(self._grid.nlines, dtype=out_dtype)
-                    * self._line_lum_grid.units
-                )
-                cont = (
-                    np.zeros(self._grid.nlines, dtype=out_dtype)
-                    * self._line_cont_grid.units
-                )
-                lum[lam_mask] = np.sum(
-                    grid_line_lums[mask] * sfzh[mask],
-                    axis=0,
-                )
-                cont[lam_mask] = np.sum(
-                    grid_line_conts[mask] * sfzh[mask],
-                    axis=0,
-                )
-            else:
-                lum = np.sum(grid_line_lums[mask] * sfzh[mask], axis=0).astype(
-                    out_dtype,
-                    copy=False,
-                )
-                cont = np.sum(
-                    grid_line_conts[mask] * sfzh[mask],
-                    axis=0,
-                ).astype(out_dtype, copy=False)
+        # If nthreads is -1 then use all available threads
+        if nthreads == -1:
+            nthreads = os.cpu_count()
+
+        # Get the grid_weights if they exist (they already include any
+        # mask)
+        grid_weights = emitter._grid_weights.get("bic", {}).get(key, None)
+        if grid_weights is not None:
+            mask = None
+
+        # Compute the integrated line luminosities, then reuse the weights
+        # for the continuum (they already include any mask)
+        lum, grid_weights = compute_integrated_parametric_sed(
+            self._line_lum_grid,
+            self._grid_axes,
+            extracted,
+            weight,
+            self._log_emitter_attr,
+            bin_axes,
+            unit_scales,
+            nthreads,
+            grid_weights,
+            mask,
+            lam_mask,
+            out_dtype,
+            self._emitter_attributes,
+        )
+        cont, _ = compute_integrated_parametric_sed(
+            self._line_cont_grid,
+            self._grid_axes,
+            extracted,
+            weight,
+            self._log_emitter_attr,
+            bin_axes,
+            unit_scales,
+            nthreads,
+            grid_weights,
+            None,
+            lam_mask,
+            out_dtype,
+            self._emitter_attributes,
+        )
+
+        # Store the grid weights in case we can make use of them later
+        self._store_grid_weights(emitter, "bic", key, grid_weights)
 
         return LineCollection(
             line_ids=self._grid.line_ids,
             lam=self._grid.line_lams,
-            lum=lum,
-            cont=cont,
+            lum=lum * self._line_lum_grid.units,
+            cont=cont * self._line_cont_grid.units,
+        )
+
+
+class PopulationExtractor(IntegratedParametricExtractor):
+    """A class to extract the emission of each parametric population.
+
+    This is the parametric sibling of the ParticleExtractor: it produces the
+    emission of every population (stored as "per particle" emission, with one
+    row per population) alongside the integrated emission. Per population
+    parameters (e.g. a tau_v for each population) can then be applied to
+    each population's emission by the transformers, exactly as per particle
+    parameters are for particles.
+
+    The emission of every population is computed at once, reading each grid
+    spectrum once for all the populations (see
+    synthesizer.extensions.parametric_spectra).
+    """
+
+    def _get_population_spectra(
+        self,
+        emitter,
+        model,
+        mask,
+        grids,
+        lam_mask,
+        nthreads,
+        do_grid_check,
+        out_dtype,
+    ):
+        """Get the emission of each population from one or more grids.
+
+        The per population grid weights are computed once and used for every
+        grid (e.g. the line luminosities and continua). They are stored on
+        the emitter (keyed by grid) and reused by later extractions, unless
+        they are specific to this extraction (see _can_cache_grid_weights).
+
+        Args:
+            emitter (Stars):
+                The parametric emitter.
+            model (EmissionModel):
+                The emission model defining the emission to extract.
+            mask (np.ndarray of float):
+                The allowed range along each bin axis (see
+                parametric.Stars.get_mask), or None.
+            grids (tuple of np.ndarray):
+                The grids to extract (spectra or line luminosities and
+                continua), sharing the same axes.
+            lam_mask (np.ndarray of bool):
+                A mask to apply to the grids' last axis.
+            nthreads (int):
+                The number of threads to use.
+            do_grid_check (bool):
+                Whether to check how much of the mass lies outside the grid.
+            out_dtype (np.dtype):
+                Requested floating-point dtype for the result.
+
+        Returns:
+            list of np.ndarray:
+                The (npop, nlam) emission of each population from each grid.
+        """
+        # Get the attributes and weights from the emitter
+        extracted, weight, bin_axes, unit_scales = self.get_emitter_attrs(
+            emitter, model, do_grid_check, mask
+        )
+
+        # Get the grid weights if they exist
+        key = self._get_weights_key(extracted, bin_axes, unit_scales, mask)
+        pop_weights = emitter._grid_weights.get("bic_populations", {}).get(
+            key, None
+        )
+
+        # Drop any populations the mask excludes, leaving the ranges along
+        # the bin axes for the extension to apply (stored weights already
+        # include them)
+        extracted, weight, mask, include = self._select_populations(
+            emitter, extracted, weight, mask
+        )
+        if pop_weights is not None:
+            mask = None
+
+        # Compute the emission of each population from each grid, reusing
+        # the weights after the first (they already include any mask)
+        specs = []
+        for grid in grids:
+            spec, pop_weights = compute_population_seds(
+                grid,
+                self._grid_axes,
+                extracted,
+                weight,
+                self._log_emitter_attr,
+                bin_axes,
+                unit_scales,
+                nthreads,
+                pop_weights,
+                mask,
+                lam_mask,
+                out_dtype,
+                self._emitter_attributes,
+            )
+            specs.append(spec)
+            mask = None
+
+        # Store the grid weights in case we can make use of them later
+        self._store_grid_weights(emitter, "bic_populations", key, pop_weights)
+
+        # Excluded populations don't emit anything
+        if include is not None:
+            for ispec, spec in enumerate(specs):
+                full_spec = np.zeros((include.size, spec.shape[1]), spec.dtype)
+                full_spec[include] = spec
+                specs[ispec] = full_spec
+
+        return specs
+
+    @timed("PopulationExtractor.generate_lnu")
+    @verify_out_precision()
+    def generate_lnu(
+        self,
+        emitter,
+        model,
+        mask,
+        lam_mask,
+        grid_assignment_method,
+        nthreads,
+        do_grid_check,
+        out_dtype=None,
+    ):
+        """Extract the spectra of each population and the integrated spectra.
+
+        Args:
+            emitter (Stars):
+                The emitter object from which to extract the emission.
+            model (EmissionModel):
+                The emission model defining the emission to extract.
+            mask (np.ndarray of float):
+                The allowed range along each bin axis (see
+                parametric.Stars.get_mask), or None.
+            lam_mask (np.ndarray of bool):
+                A mask to apply to the spectra's wavelength axis.
+            grid_assignment_method (str):
+                Unused, parametric populations are always spread onto the
+                grid with the bin in cell approach.
+            nthreads (int):
+                The number of threads to use in the extraction. If -1 then
+                all available threads will be used.
+            do_grid_check (bool):
+                Whether to check how much of the mass lies outside the grid.
+                This is a sanity check that can be used to check the
+                consistency of your populations with the grid. It is False
+                by default.
+            out_dtype (np.dtype):
+                Requested floating-point dtype for returned spectra arrays.
+
+        Returns:
+            tuple:
+                The Sed of each population and the integrated Sed.
+        """
+        # Resolve the requested output precision
+        out_dtype = resolve_out_dtype(out_dtype)
+
+        # If nthreads is -1 then use all available threads
+        if nthreads == -1:
+            nthreads = os.cpu_count()
+
+        # A single population's emission is the integrated emission, which
+        # is cheaper to compute than a one row dense product (copied so the
+        # two Seds don't share a buffer, scaling both would double count)
+        if emitter.npop == 1:
+            integrated_sed = IntegratedParametricExtractor.generate_lnu(
+                self,
+                emitter,
+                model,
+                mask,
+                lam_mask,
+                grid_assignment_method,
+                nthreads,
+                do_grid_check,
+                out_dtype=out_dtype,
+            )
+            return (
+                Sed(model.lam, integrated_sed.lnu.reshape(1, -1).copy()),
+                integrated_sed,
+            )
+
+        # Otherwise the integrated emission is the sum of the populations',
+        # which is far cheaper than reading the grid again
+        (spec,) = self._get_population_spectra(
+            emitter,
+            model,
+            mask,
+            (self._spectra_grid,),
+            lam_mask,
+            nthreads,
+            do_grid_check,
+            out_dtype,
+        )
+        return (
+            Sed(
+                model.lam,
+                unyt_array(spec, erg / s / Hz, bypass_validation=True),
+            ),
+            Sed(
+                model.lam,
+                unyt_array(
+                    spec.sum(axis=0), erg / s / Hz, bypass_validation=True
+                ),
+            ),
+        )
+
+    @timed("PopulationExtractor.generate_line")
+    @verify_out_precision()
+    def generate_line(
+        self,
+        emitter,
+        model,
+        mask,
+        lam_mask,
+        grid_assignment_method,
+        nthreads,
+        do_grid_check,
+        out_dtype=None,
+    ):
+        """Extract the lines of each population and the integrated lines.
+
+        Args:
+            emitter (Stars):
+                The emitter object from which to extract the emission.
+            model (EmissionModel):
+                The emission model defining the emission to extract.
+            mask (np.ndarray of float):
+                The allowed range along each bin axis (see
+                parametric.Stars.get_mask), or None.
+            lam_mask (np.ndarray of bool):
+                A mask to apply to the lines.
+            grid_assignment_method (str):
+                Unused, parametric populations are always spread onto the
+                grid with the bin in cell approach.
+            nthreads (int):
+                The number of threads to use in the extraction. If -1 then
+                all available threads will be used.
+            do_grid_check (bool):
+                Whether to check how much of the mass lies outside the grid.
+                This is a sanity check that can be used to check the
+                consistency of your populations with the grid. It is False
+                by default.
+            out_dtype (np.dtype):
+                Requested floating-point dtype for returned line arrays.
+
+        Returns:
+            tuple:
+                The LineCollection of each population and the integrated
+                LineCollection.
+        """
+        # Resolve the requested output precision
+        out_dtype = resolve_out_dtype(out_dtype)
+
+        # If nthreads is -1 then use all available threads
+        if nthreads == -1:
+            nthreads = os.cpu_count()
+
+        # A single population's lines are the integrated lines (copied so
+        # scaling one never touches the other)
+        if emitter.npop == 1:
+            integrated_lines = IntegratedParametricExtractor.generate_line(
+                self,
+                emitter,
+                model,
+                mask,
+                lam_mask,
+                grid_assignment_method,
+                nthreads,
+                do_grid_check,
+                out_dtype=out_dtype,
+            )
+            return (
+                LineCollection(
+                    line_ids=self._grid.line_ids,
+                    lam=self._grid.line_lams,
+                    lum=integrated_lines.luminosity[None, :].copy(),
+                    cont=integrated_lines.continuum[None, :].copy(),
+                ),
+                integrated_lines,
+            )
+
+        # Otherwise the integrated lines are the sum of the populations'
+        lum, cont = self._get_population_spectra(
+            emitter,
+            model,
+            mask,
+            (self._line_lum_grid, self._line_cont_grid),
+            lam_mask,
+            nthreads,
+            do_grid_check,
+            out_dtype,
+        )
+        lum = lum * self._line_lum_grid.units
+        cont = cont * self._line_cont_grid.units
+        return (
+            LineCollection(
+                line_ids=self._grid.line_ids,
+                lam=self._grid.line_lams,
+                lum=lum,
+                cont=cont,
+            ),
+            LineCollection(
+                line_ids=self._grid.line_ids,
+                lam=self._grid.line_lams,
+                lum=lum.sum(axis=0),
+                cont=cont.sum(axis=0),
+            ),
         )

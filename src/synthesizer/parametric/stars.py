@@ -11,8 +11,6 @@ Example usage::
     stars.plot_spectra()
 """
 
-from copy import deepcopy
-
 import cmasher as cmr
 import matplotlib.pyplot as plt
 import numpy as np
@@ -29,15 +27,142 @@ from unyt import (
 
 from synthesizer import exceptions
 from synthesizer.components.stellar import StarsComponent
-from synthesizer.emission_models.utils import get_param
+from synthesizer.emission_models.utils import (
+    get_fixed_param_name,
+    get_linear_axis_name,
+    get_linear_axis_value,
+    get_param,
+)
 from synthesizer.grid import Grid
 from synthesizer.parametric.metal_dist import Common as ZDistCommon
 from synthesizer.parametric.sf_hist import Common as SFHCommon
 from synthesizer.synth_warnings import warn
-from synthesizer.units import Quantity, accepts
+from synthesizer.units import Quantity, accepts, convert_in_place
+from synthesizer.utils import depluralize, pluralize
 from synthesizer.utils.operation_timers import timed
 from synthesizer.utils.plt import single_histxy
 from synthesizer.utils.stats import weighted_mean, weighted_median
+from synthesizer.utils.util_funcs import get_attr_unit_conversion
+
+# The number of bins each interval between axis points is split into when
+# binning an SFH or metallicity distribution function. Mass is uniform within
+# each bin, so the error from this converges at second order: with 8 the
+# spectra are within 0.2% of the converged result for a narrow (sigma = 4 Myr)
+# young Gaussian SFH, and within 0.04% for typical SFHs.
+# TODO: Replace this fixed count with adaptive refinement, subdividing each
+# interval until its bin masses converge, so smooth SFHs use fewer bins and
+# sharp ones are resolved to a set tolerance.
+SFZH_SUBDIVISIONS = 8
+
+# The number of pieces each age bin is split into to average an age dependent
+# distribution (e.g. Z(t)) over the mass formed within the bin. With 8 the
+# average is within 1% for typical (fine) age bins, but a sharp step inside
+# one wide age bin can be off by around 6%.
+AGE_DEPENDENCE_SAMPLES = 8
+
+# The bound used for an open end of a mask's range. The extensions are
+# compiled with -ffast-math, which makes infinities undefined behaviour, so
+# masks use the largest finite float instead
+_MASK_BOUND = np.finfo(np.float64).max
+
+
+def union_edges(edges, other_edges):
+    """Get the union of two sets of bin edges.
+
+    A value repeated in either set (i.e. a zero width bin) is repeated in the
+    union as many times as in the set repeating it most, so every bin of
+    both sets can be rebuilt from bins of the union.
+
+    Args:
+        edges (np.ndarray of float):
+            The first (non-decreasing) bin edges.
+        other_edges (np.ndarray of float):
+            The second (non-decreasing) bin edges.
+
+    Returns:
+        np.ndarray of float:
+            The union of the edges.
+    """
+    values = np.union1d(edges, other_edges)
+
+    def count(arr):
+        """Count how many times each value of the union appears in arr.
+
+        Args:
+            arr (np.ndarray of float):
+                A (non-decreasing) set of bin edges.
+
+        Returns:
+            np.ndarray of int:
+                The number of times each union value appears in arr.
+        """
+        return np.searchsorted(arr, values, "right") - np.searchsorted(
+            arr, values, "left"
+        )
+
+    return np.repeat(
+        values, np.maximum(np.maximum(count(edges), count(other_edges)), 1)
+    )
+
+
+def rebin_axis(masses, axis, edges, new_edges):
+    """Rebin masses along one axis onto finer edges.
+
+    The new edges must contain every one of the old edges (e.g. the union
+    of two sets of edges), so every new bin lies within a single old bin. A
+    finite bin's mass is uniform within it, so each new finite bin takes the
+    fraction of its old bin's mass given by their widths. A zero width bin's
+    mass moves to the zero width bin at the same value (the first to the
+    first, the second to the second and so on when a value has several).
+
+    Args:
+        masses (np.ndarray):
+            The masses.
+        axis (int):
+            The axis of masses to rebin.
+        edges (np.ndarray of float):
+            The current bin edges along that axis.
+        new_edges (np.ndarray of float):
+            The new bin edges along that axis.
+
+    Returns:
+        np.ndarray:
+            The rebinned masses.
+    """
+    lo, hi = edges[:-1], edges[1:]
+    new_lo, new_hi = new_edges[:-1], new_edges[1:]
+    nbins = lo.size
+
+    # Find the old bin holding each new finite bin (searching to the right
+    # of any repeated edge lands in the finite bin after a zero width one)
+    source = np.searchsorted(edges, new_lo, side="right") - 1
+    inside = (source >= 0) & (source < nbins) & (new_hi > new_lo)
+    source = np.clip(source, 0, nbins - 1)
+    inside &= (hi[source] > lo[source]) & (new_hi <= hi[source])
+    fraction = np.where(
+        inside,
+        (new_hi - new_lo) / np.where(inside, hi[source] - lo[source], 1.0),
+        0.0,
+    )
+
+    # Zero width bins take the mass of the zero width bin at the same value.
+    # A value can have several zero width bins (e.g. every bin clipped to
+    # an age of zero), so the nth new one at a value takes the nth old one
+    points = np.flatnonzero(lo == hi)
+    new_points = np.flatnonzero(new_lo == new_hi)
+    if points.size > 0:
+        values, new_values = lo[points], new_lo[new_points]
+        rank = np.arange(new_values.size) - np.searchsorted(
+            new_values, new_values
+        )
+        matches = np.searchsorted(values, new_values) + rank
+        found = matches < np.searchsorted(values, new_values, side="right")
+        source[new_points[found]] = points[matches[found]]
+        fraction[new_points[found]] = 1.0
+
+    shape = [1] * masses.ndim
+    shape[axis] = fraction.size
+    return np.take(masses, source, axis=axis) * fraction.reshape(shape)
 
 
 class Stars(StarsComponent):
@@ -70,8 +195,8 @@ class Stars(StarsComponent):
             stellar population's morphology. This can be any of the family
             of morphology classes from synthesizer.morphology.
         sfzh (np.ndarray of float):
-            An array describing the binned SFZH. If provided all following
-            arguments are ignored.
+            The mass formed at each (age, metallicity) point. If provided
+            all following arguments are ignored.
         sf_hist (np.ndarray of float):
             An array describing the star formation history.
         metal_dist (np.ndarray of float):
@@ -80,10 +205,11 @@ class Stars(StarsComponent):
             An instance of one of the child classes of SFH. This will be
             used to calculate sf_hist and takes precedence over a passed
             sf_hist if both are present.
-        metal_dist_func (ZH.*)
-            An instance of one of the child classes of ZH. This will be
-            used to calculate metal_dist and takes precedence over a
-            passed metal_dist if both are present.
+        metal_dist_func (ZH.*/callable)
+            An instance of one of the child classes of ZH (or a function
+            of age returning one, or the metallicity at each age). This
+            will be used to calculate metal_dist and takes precedence over
+            a passed metal_dist if both are present.
         instant_sf (float):
             An age at which to compute an instantaneous SFH, i.e. all
             stellar mass populating a single SFH bin.
@@ -160,8 +286,8 @@ class Stars(StarsComponent):
                 stellar population's morphology. This can be any of the family
                 of morphology classes from synthesizer.morphology.
             sfzh (np.ndarray of float):
-                An array describing the binned SFZH. If provided all following
-                arguments are ignored.
+                The mass formed at each (age, metallicity) point. If provided
+                all following arguments are ignored.
             sf_hist (float/unyt_quantity/np.ndarray of float/SFH.*):
                 Either:
                     - An age at which to compute an instantaneous SFH, i.e. all
@@ -169,7 +295,7 @@ class Stars(StarsComponent):
                     - An array describing the star formation history.
                     - An instance of one of the child classes of SFH. This
                       will be used to calculate an array describing the SFH.
-            metal_dist (float/unyt_quantity/np.ndarray of float/ZDist.*):
+            metal_dist (float/unyt_quantity/np.ndarray/ZDist.*/callable):
                 Either:
                     - A metallicity at which to compute an instantaneous
                       ZH, i.e. all stellar mass populating a single Z bin.
@@ -177,14 +303,61 @@ class Stars(StarsComponent):
                     - An instance of one of the child classes of ZH. This
                       will be used to calculate an array describing the
                       metallicity distribution.
+                    - A function of age returning the metallicity at each
+                      age or a ZDist whose parameters are arrays over the
+                      ages (e.g. an enrichment history). It is called once
+                      with every age (a unyt_array), so it must be
+                      vectorised.
             fesc (float):
                 The escape fraction of incident radiation from the stars.
             fesc_ly_alpha (float):
                 The escape fraction of Ly-alpha radiation from the stars.
             **kwargs (dict):
                 Arbitrary keyword arguments to be set as attributes on the
-                Stars instance.
+                Stars instance, exactly as for particles. A grid axis other
+                than age and metallicity (e.g. ionisation_parameter) takes
+                its value from these at extraction (or from the emission
+                model).
+
+                To instead distribute the mass along such an axis, pass the
+                points defining the axis together with <axis>_dist, the
+                distribution along it (just like log10ages and sf_hist).
+                The axis is named linearly (ionisation_parameter, not
+                log10ionisation_parameter), its points must be increasing
+                and they are stored as an attribute. This reserves the
+                _dist suffix, an argument ending in it is always taken as
+                the distribution along an axis. The distribution is
+                either:
+                    - An array of the weight at each point of the axis.
+                      These are normalised, so the mass is unchanged.
+                    - A distribution object (e.g. Dist.LogNormal). The
+                      points should span the distribution, weight below the
+                      first point goes in a bin from zero and weight above
+                      the last is dropped.
+                    - A function of age returning the value at each age.
+                      Each value is split linearly between the points
+                      either side of it, so the points should include the
+                      grid's (simplest is to pass the grid's own axis). It
+                      is called once with every age (a unyt_array), so it
+                      must be vectorised. It can instead return a
+                      distribution object whose parameters are arrays over
+                      the ages.
+                Each distribution is combined with the age and metallicity
+                bins as an outer product (use from_binned for a joint
+                distribution). A value for the axis fixed on the emission
+                model replaces the distribution at extraction.
+
+        Raises:
+            InconsistentArguments:
+                If sf_hist or metal_dist is an unrecognised type, both
+                initial_mass and surviving_mass are given, surviving_mass
+                is given without a grid with a stellar_fraction, the bins
+                aren't finite or hold no mass to normalise, or an axis
+                and its distribution are malformed (see _add_axes).
         """
+        # Separate the axes given with a distribution from the attributes
+        axes = self._pop_axis_dists(kwargs)
+
         # Instantiate the parent
         StarsComponent.__init__(
             self,
@@ -195,6 +368,23 @@ class Stars(StarsComponent):
             fesc_ly_alpha=fesc_ly_alpha,
             **kwargs,
         )
+
+        # The names of the parameters describing the population(s), these
+        # become per population parameters when populations are combined
+        self._parameter_names = {"fesc", "fesc_ly_alpha", *kwargs}
+
+        # The (optional) names of the populations
+        self.population_names = None
+
+        # Containers for the emission of each population, one row per
+        # population. The emission models store per population emission
+        # under the same names as per particle emission, the
+        # population_spectra, population_lines and population_photo_*
+        # properties are the names to use
+        self.particle_spectra = {}
+        self.particle_lines = {}
+        self.particle_photo_lnu = {}
+        self.particle_photo_fnu = {}
 
         # Set the age grid lims
         self.log10ages_lims = [self.log10ages[0], self.log10ages[-1]]
@@ -234,8 +424,8 @@ class Stars(StarsComponent):
             )
 
         # Store the metallicity distribution we've been given, either...
-        if issubclass(type(metal_dist), ZDistCommon):
-            self.metal_dist_func = metal_dist  # a ZDist function
+        if issubclass(type(metal_dist), ZDistCommon) or callable(metal_dist):
+            self.metal_dist_func = metal_dist  # a ZDist or function of age
             self.metal_dist = None
             self._instant_metallicity = None
         elif isinstance(metal_dist, (unyt_quantity, float, np.floating)):
@@ -297,64 +487,87 @@ class Stars(StarsComponent):
         if self.surviving_mass is not None and grid is not None:
             self.stellar_fraction = grid.stellar_fraction
 
-        # If we have been handed an explict SFZH grid we can ignore all the
-        # calculation methods
+        # Get the bins describing the population, either from an explicit
+        # SFZH (defined at the points of the axes) or from the SFH and
+        # metallicity distribution. Either way the masses are a new array,
+        # so normalising them in place never touches the caller's SFZH
         if sfzh is not None:
-            # Store the SFZH grid
-            self.sfzh = sfzh
+            edges, masses = self._sfzh_to_bins(sfzh)
         else:
-            # Compute the SFZH grid
-            self.sfzh = self._get_sfzh()
+            edges, masses = self._get_bins()
 
-        # Check the SFZH grid doesn't contain any NaN or Inf values, this can
+        # Add the distributions along any further axes
+        edges, masses, self._bin_units = self._add_axes(
+            edges,
+            masses,
+            axes,
+            age_samples=lambda: self._get_age_samples(
+                edges["ages"], self.sf_hist_func
+            ),
+        )
+
+        # Check the masses don't contain any NaN or Inf values, this can
         # happen if the SFH or ZH functions return NaN or Inf values for some
         # reason, and this will cause all kinds of problems downstream if we
         # don't catch it here.
-        if np.any(~np.isfinite(self.sfzh)):
+        if np.any(~np.isfinite(masses)):
             raise exceptions.InconsistentArguments(
                 "SFZH grid contains NaN or Inf values! "
                 "Please check the input parameters."
             )
 
-        # We can't normalise an SFZH with no mass on the grid (e.g. an SFH
-        # or ZDist peaking far outside the axes), doing so would silently
-        # make it NaN
+        # Negative masses are unphysical
+        if np.any(masses < 0):
+            raise exceptions.InconsistentArguments(
+                "SFZH grid contains negative masses! "
+                "Please check the input parameters."
+            )
+
+        # We can't normalise bins with no mass (e.g. an SFH or ZDist peaking
+        # far outside the axes), doing so would silently make them NaN
         if (
             self.surviving_mass is not None or self.initial_mass is not None
-        ) and np.sum(self.sfzh) <= 0:
+        ) and np.sum(masses) <= 0:
             raise exceptions.InconsistentArguments(
                 "The SFH and metallicity distribution put no mass on the "
                 "age and metallicity axes, so the SFZH can't be normalised. "
                 "Please check the input parameters."
             )
 
-        # Normalise the SFZH grid if needs be, and calculate the initial mass
+        # Normalise the masses if needs be, and calculate the initial mass
         # if we have been given a surviving mass. If we have been given an
-        # initial mass we just need to rescale the SFZH grid to obey this
+        # initial mass we just need to rescale the masses to obey this
         # constraint, and if we have been given neither then we can just sum
-        # the SFZH grid to get the total initial mass.
+        # the masses to get the total initial mass.
         if self.surviving_mass is not None:
-            current_surviving_mass = np.sum(self.sfzh * self.stellar_fraction)
+            current_surviving_mass = np.sum(
+                self._get_surviving_sfzh(grid, edges, masses)
+            )
             self.sfzh_normalisation = (
                 self._surviving_mass / current_surviving_mass
             )
-            self.sfzh *= self.sfzh_normalisation
+            masses *= self.sfzh_normalisation
 
             # now calculate the initial mass
-            self.initial_mass = unyt_quantity(np.sum(self.sfzh), units="Msun")
+            self.initial_mass = unyt_quantity(np.sum(masses), units="Msun")
 
         elif self.initial_mass is not None:
-            self.sfzh_normalisation = self._initial_mass / np.sum(self.sfzh)
-            self.sfzh *= self.sfzh_normalisation
+            self.sfzh_normalisation = self._initial_mass / np.sum(masses)
+            masses *= self.sfzh_normalisation
 
         else:
             # Otherwise calculate the total initial mass by just summing the
-            # SFZH grid
-            self.initial_mass = unyt_quantity(np.sum(self.sfzh), units="Msun")
+            # masses
+            self.initial_mass = unyt_quantity(np.sum(masses), units="Msun")
 
-        # Ensure sf_hist and metal_dist reflect the rescaled sfzh
-        self.sf_hist = np.sum(self.sfzh, axis=1)
-        self.metal_dist = np.sum(self.sfzh, axis=0)
+        # Store the points defining any further axes, as the ages and
+        # metallicities are stored
+        for axis, (points, _) in axes.items():
+            self._set_axis(axis, points)
+
+        # Store the population's bins (sf_hist and metal_dist are then
+        # derived from them when they are needed)
+        self._set_bins(edges, masses, self._bin_units)
 
         # Attach the morphology model
         self.morphology = morphology
@@ -383,250 +596,816 @@ class Stars(StarsComponent):
             # Irregular
             self.metallicity_grid_type = None
 
-    @timed("ParametricStars._create_sfzh")
-    def _get_sfzh(self, age_offset=None):
-        """Compute the SFZH for all possible combinations of input.
+    @staticmethod
+    def _get_fine_edges(nodes, breakpoints=()):
+        """Get fine bin edges spanning zero to the last of a set of nodes.
 
-        If functions are passed for sf_hist_func and metal_dist_func then
-        the SFH and ZH arrays are computed first.
+        Each interval between nodes is split into SFZH_SUBDIVISIONS pieces
+        (log spaced when the nodes are positive), below the first node there
+        is a single bin from zero, and any breakpoints inside the range are
+        added as edges so no bin straddles one. If the first node is negative
+        there is no bin below it, the edges then span the nodes alone.
+
+        NOTE: Mass is spread uniformly within each bin, so the subdivisions
+        only need to resolve how the SFH (or metallicity distribution) varies
+        across each interval between nodes.
 
         Args:
-            age_offset (unyt_quantity):
-                The offset to apply to the age grid when calculating the SFZH
-        """
-        # Hide imports to avoid cyclic imports
-        from synthesizer.particle import Stars as ParticleStars
+            nodes (np.ndarray of float):
+                The (linear) axis points.
+            breakpoints (np.ndarray of float):
+                Values where the distribution changes abruptly.
 
+        Returns:
+            np.ndarray of float:
+                The bin edges.
+        """
+        # The fractional position of each subdivision within an interval
+        nodes = np.asarray(nodes, dtype=np.float64)
+        steps = np.arange(SFZH_SUBDIVISIONS) / SFZH_SUBDIVISIONS
+
+        # Subdivide each interval, in log space when every node is positive
+        # (the grids' axes are log spaced) and linearly otherwise
+        if nodes[0] > 0:
+            log_nodes = np.log10(nodes)
+            fine = 10 ** (
+                log_nodes[:-1, None] + np.diff(log_nodes)[:, None] * steps
+            )
+        else:
+            fine = nodes[:-1, None] + np.diff(nodes)[:, None] * steps
+
+        # Only breakpoints strictly inside (0, last node) add new edges
+        breakpoints = np.asarray(breakpoints, dtype=np.float64)
+        breakpoints = breakpoints[
+            (breakpoints > 0) & (breakpoints < nodes[-1])
+        ]
+
+        # Combine everything into sorted, unique edges starting at zero
+        # (unless the first node is negative, we then start there and zero
+        # is just another edge if the nodes straddle it) and ending at the
+        # last node
+        zero = [0.0] if nodes[-1] > 0 else []
+        return np.unique(
+            np.concatenate((zero, fine.ravel(), [nodes[-1]], breakpoints))
+        )
+
+    @staticmethod
+    def _points_to_bins(points, point_masses):
+        """Convert masses at a set of points along one axis into bins.
+
+        Each point becomes a zero width bin holding its mass, with an empty
+        finite bin between each pair of points.
+
+        Args:
+            points (np.ndarray of float):
+                The (linear) points.
+            point_masses (np.ndarray of float):
+                The mass at each point.
+
+        Returns:
+            tuple:
+                The bin edges and the mass in each bin.
+        """
+        # Repeating each point gives a zero width bin at every even index
+        # with an empty finite bin between each pair of points
+        masses = np.zeros(2 * len(points) - 1)
+        masses[::2] = point_masses
+        return np.repeat(np.asarray(points, dtype=np.float64), 2), masses
+
+    @timed("ParametricStars._get_age_bins")
+    def _get_age_bins(self, offset):
+        """Get the age bins and the mass formed in each.
+
+        Args:
+            offset (float):
+                The offset (in years) to apply to the ages.
+
+        Returns:
+            tuple:
+                The age bin edges (in years) and the mass in each bin.
+
+        Raises:
+            InconsistentArguments:
+                If no SFH has been defined.
+        """
+        # Work with the ages in years
+        ages = convert_in_place(self.ages, yr).ndview
+
+        # An SFH function is integrated exactly over fine bins of the axis
+        if self.sf_hist_func is not None:
+            edges = self._get_fine_edges(
+                ages, self.sf_hist_func._get_breakpoints() - offset
+            )
+            return edges, self.sf_hist_func.get_bin_masses(edges + offset)
+
+        # An instantaneous SFH is a single point
+        if self._instant_sf is not None:
+            age = (
+                float(self._instant_sf.ndview)
+                * get_attr_unit_conversion(self._instant_sf.units, yr)
+                + offset
+            )
+            return np.array([age, age]), np.array([1.0])
+
+        # An array is defined at the points of the axis
+        if self._sf_hist is not None:
+            return self._points_to_bins(ages, self._sf_hist)
+
+        # Without any of the above we have no SFH
+        raise exceptions.InconsistentArguments(
+            "A method for defining both the SFH and ZH must be provided!\n"
+            "For each either an instantaneous"
+            " value, a SFH/ZH object, or an array must be passed"
+        )
+
+    @timed("ParametricStars._get_metal_bins")
+    def _get_metal_bins(self):
+        """Get the metallicity bins and the weight of each.
+
+        Returns:
+            tuple:
+                The metallicity bin edges and the weight in each bin.
+
+        Raises:
+            InconsistentArguments:
+                If no metallicity distribution has been defined.
+        """
+        # Work with the metallicities as a plain float array
+        metals = np.asarray(self.metallicities, dtype=np.float64)
+
+        # A delta function is a single point
+        if self.metal_dist_func is not None and (
+            self.metal_dist_func.name == "DeltaConstant"
+        ):
+            metal = float(self.metal_dist_func.get_metallicity())
+            return np.array([metal, metal]), np.array([1.0])
+
+        # A metallicity distribution is integrated exactly over fine bins of
+        # the axis
+        if self.metal_dist_func is not None:
+            edges = self._get_fine_edges(metals)
+            return edges, self.metal_dist_func.get_bin_weights(edges)
+
+        # An instantaneous metallicity is a single point
+        if self._instant_metallicity is not None:
+            metal = float(self._instant_metallicity)
+            return np.array([metal, metal]), np.array([1.0])
+
+        # An array is defined at the points of the axis
+        if self._metal_dist is not None:
+            return self._points_to_bins(metals, self._metal_dist)
+
+        # Without any of the above we have no metallicity distribution
+        raise exceptions.InconsistentArguments(
+            "A method for defining both the SFH and ZH must be provided!\n"
+            "For each either an instantaneous"
+            " value, a SFH/ZH object, or an array must be passed"
+        )
+
+    @timed("ParametricStars._get_bins")
+    def _get_bins(self):
+        """Get the bins describing the population from the SFH and ZH.
+
+        The SFH and metallicity distribution are binned separately and the
+        population is their product.
+
+        Returns:
+            tuple:
+                The bin edges keyed by axis name and the (1, n_age, n_Z) bin
+                masses.
+        """
         # If no units assume unit system
         if self._instant_sf is not None and not isinstance(
             self._instant_sf, unyt_quantity
         ):
-            self._instant_sf *= self.ages.units
+            self._instant_sf = self._instant_sf * self.ages.units
 
-        # If arrays are passed for the SFH and ZH we can just use those
-        if self.sf_hist is not None and self.metal_dist is not None:
-            sf_hist = self.sf_hist
-            metal_dist = self.metal_dist
-        else:
-            sf_hist = None
-            metal_dist = None
+        # Bin the ages
+        age_edges, age_masses = self._get_age_bins(0.0)
 
-        # If we have been given an age offset then we need to reset the
-        # sf_hist and metal_dist to None so that they are recalculated
-        if age_offset is not None:
-            sf_hist = None
-            metal_dist = None
-        else:
-            age_offset = 0.0 * yr
-
-        # A delta function for metallicity is a special case
-        # equivalent to instant_metallicity = metal_dist_func.metallicity
-        if self.metal_dist_func is not None:
-            if self.metal_dist_func.name == "DeltaConstant":
-                self._instant_metallicity = (
-                    self.metal_dist_func.get_metallicity()
-                )
-
-        # If both are instantaneous then we can do the whole SFZH in one go
-        if (
-            self._instant_sf is not None
-            and self._instant_metallicity is not None
-        ):
-            inst_stars = ParticleStars(
-                # We can just use a single star with mass 1 Msun here, the
-                # normalisation will be applied later based on the initial
-                # mass or surviving mass if provided, or the total mass of
-                # the SFZH grid otherwise
-                initial_masses=np.array([1.0]) * Msun,
-                ages=np.array(
-                    [
-                        self._instant_sf.to("yr").value
-                        + age_offset.to("yr").value
-                    ]
-                )
-                * yr,
-                metallicities=np.array([self._instant_metallicity]),
-            )
-
-            # Compute the SFZH grid in one go, this will be a delta function
-            # in both age and metallicity so will just populate a single bin
-            # but this is the most straightforward way to do it
-            sfzh = inst_stars.get_sfzh(
-                self.log10ages,
-                self.metallicities,
-                grid_assignment_method="cic",
-            ).sfzh
-
-            # Project the SFZH to get the 1D SFH and ZH, this is a bit
-            # redundant but it means we can use the same code for all
-            # the different cases downstream
-            sf_hist = np.sum(sfzh, axis=1)
-            metal_dist = np.sum(sfzh, axis=0)
-
-            # Since we are not normalising the things here we can just
-            # return the SFZH, SFH and ZH at this point and skip the
-            # rest of the code which is really just for normalisation and
-            # checking consistency of the SFH and ZH arrays with the SFZH grid.
-            return sfzh
-
-        # Handle the instantaneous SFH case
-        elif (
-            self._instant_sf is not None and self._instant_metallicity is None
-        ):
-            inst_stars = ParticleStars(
-                # We can just use a single star with mass 1 Msun here, the
-                # normalisation will be applied later based on the initial
-                # mass or surviving mass if provided, or the total mass of
-                # the SFZH grid otherwise
-                initial_masses=np.array([1.0]) * Msun,
-                ages=np.array(
-                    [
-                        self._instant_sf.to("yr").value
-                        + age_offset.to("yr").value
-                    ]
-                )
-                * yr,
-                metallicities=np.array([0]),  # this is a dummy value
-            )
-
-            # Create SFH array
-            sf_hist = inst_stars.get_sfh(self.log10ages)
-
-        # Handle the instantaneous ZH case
-        elif (
-            self._instant_metallicity is not None and self._instant_sf is None
-        ):
-            inst_stars = ParticleStars(
-                # We can just use a single star with mass 1 Msun here, the
-                # normalisation will be applied later based on the initial
-                # mass or surviving mass if provided, or the total mass of
-                # the SFZH grid otherwise
-                initial_masses=np.array([1.0]) * Msun,
-                ages=np.array([0.0]) * yr,  # this is a dummy value
-                metallicities=np.array([self._instant_metallicity]),
-            )
-
-            # Create metal distribution array
-            metal_dist = inst_stars.get_metal_dist(self.metallicities)
-
-        # Calculate SFH from function if necessary
-        if self.sf_hist_func is not None and sf_hist is None:
-            # Get the mass in each age bin from the SFH's CDF, the bin edges
-            # are the midpoints between grid ages and the oldest bin extends
-            # up to the oldest grid age
-            ages = self.ages.to("yr").value
-            age_edges = np.concatenate(
-                ([0.0], 0.5 * (ages[1:] + ages[:-1]), [ages[-1]])
-            )
-            sf_hist = self.sf_hist_func.get_bin_masses(
-                age_edges + age_offset.to("yr").value
-            )
-
-        # Calculate ZH from function if necessary
-        if self.metal_dist_func is not None and metal_dist is None:
-            # Get the mass in each metallicity bin from the ZDist's CDF, the
-            # bin edges are the midpoints between grid metallicities and the
-            # most metal rich bin extends up to the highest grid metallicity
+        # A metallicity distribution that is a function of age is averaged
+        # over the mass formed in each age bin, so it differs between age
+        # bins
+        if callable(self.metal_dist_func):
+            # Sample the ages within each age bin, along with the fraction
+            # of the bin's mass formed at each
             metals = np.asarray(self.metallicities, dtype=np.float64)
-            metal_edges = np.concatenate(
-                ([0.0], 0.5 * (metals[1:] + metals[:-1]), [metals[-1]])
-            )
-            metal_dist = self.metal_dist_func.get_bin_weights(metal_edges)
+            ages, weights = self._get_age_samples(age_edges, self.sf_hist_func)
 
-        # Ensure that by this point we have an array for SFH and ZH
-        if sf_hist is None or metal_dist is None:
+            # Evaluate the function at every sample's age, a single
+            # metallicity "distribution" is just the metallicity at each
+            dist = self.metal_dist_func(unyt_array(ages, yr))
+            if getattr(dist, "name", None) == "DeltaConstant":
+                dist = dist.get_metallicity()
+
+            # Average what it returned over the samples in each age bin
+            # (values go on a fine metallicity axis)
+            metal_edges, metal_weights = self._get_age_weights(
+                "metallicities",
+                dist,
+                metals,
+                (ages, weights),
+                age_masses > 0,
+                fine=True,
+            )
+
+            # Each age bin now has its own metallicity weights
+            edges = {"ages": age_edges, "metallicities": metal_edges}
+            return edges, (age_masses[:, None] * metal_weights)[None]
+
+        # Otherwise bin the metallicities separately
+        metal_edges, metal_weights = self._get_metal_bins()
+
+        # The population is the outer product of the two, with a leading
+        # axis for the single population
+        edges = {"ages": age_edges, "metallicities": metal_edges}
+        masses = (age_masses[:, None] * metal_weights[None, :])[None]
+        return edges, masses
+
+    @staticmethod
+    def _get_age_samples(age_edges, sf_hist_func=None):
+        """Sample each age bin to average an age dependent distribution.
+
+        Each bin is split into AGE_DEPENDENCE_SAMPLES pieces (log spaced
+        when the bin is at positive ages), each weighted by the mass formed
+        in it: from the SFH function if there is one, otherwise uniformly
+        (the mass is spread uniformly within each bin). A zero width bin is
+        a single sample.
+
+        Args:
+            age_edges (np.ndarray of float):
+                The increasing age bin edges (in yr).
+            sf_hist_func (SFH.*):
+                The SFH function, or None.
+
+        Returns:
+            tuple:
+                The age (in yr) of each sample and the
+                fraction of the bin's mass in it, each (n_age_bins,
+                AGE_DEPENDENCE_SAMPLES).
+        """
+        # Split each age bin into samples (log spaced where the bin starts
+        # above zero, as the age bins are) and take the centre of each
+        lo = age_edges[:-1, None]
+        hi = age_edges[1:, None]
+        steps = np.arange(AGE_DEPENDENCE_SAMPLES + 1) / AGE_DEPENDENCE_SAMPLES
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sub_edges = np.where(
+                lo > 0, lo * (hi / lo) ** steps, lo + (hi - lo) * steps
+            )
+        ages = 0.5 * (sub_edges[:, 1:] + sub_edges[:, :-1])
+
+        # Weight each sample by the mass formed in it
+        if sf_hist_func is not None:
+            cdf = sf_hist_func.get_cdf(sub_edges.ravel())
+            weights = np.diff(cdf.reshape(sub_edges.shape), axis=1)
+        else:
+            weights = np.diff(sub_edges, axis=1)
+
+        # A zero width bin is a single sample, and a bin with no mass is
+        # weighted uniformly (it doesn't matter how)
+        weights[(hi == lo)[:, 0]] = 0.0
+        weights[(hi == lo)[:, 0], 0] = 1.0
+        total = np.sum(weights, axis=1, keepdims=True)
+        weights = np.where(
+            total > 0, weights / np.where(total > 0, total, 1.0), 0.0
+        )
+        weights[total[:, 0] <= 0] = 1.0 / AGE_DEPENDENCE_SAMPLES
+        return ages, weights
+
+    @staticmethod
+    def _average_over_samples(sample_weights, weights):
+        """Average per sample bin weights over the samples of each age bin.
+
+        Args:
+            sample_weights (np.ndarray):
+                The bin weights for each sample, (n_age_bins, n_samples,
+                n_bins).
+            weights (np.ndarray):
+                The fraction of each age bin's mass in each sample,
+                (n_age_bins, n_samples).
+
+        Returns:
+            np.ndarray:
+                The (n_age_bins, n_bins) average weights, each row
+                normalised.
+        """
+        # Sum the samples in each age bin, weighted by the mass in each
+        average = np.einsum("aib,ai->ab", sample_weights, weights)
+
+        # Normalise each age bin (any without weight are left at zero)
+        total = np.sum(average, axis=1, keepdims=True)
+        return average / np.where(total > 0, total, 1.0)
+
+    @classmethod
+    def _get_age_weights(
+        cls, axis, dist, points, samples, formed, units=None, fine=False
+    ):
+        """Get the weights along an axis in each age bin.
+
+        This takes what a function of age returned for the age samples and
+        averages it over the mass formed in each age bin. Values are split
+        linearly between the points either side of them, while a
+        distribution is integrated over fine bins of the axis (its closed
+        form CDF broadcasts over its per sample parameters).
+
+        Args:
+            axis (str):
+                The name of the axis (for error messages).
+            dist (float/np.ndarray/unyt_array/object):
+                What the function of age returned, either the value at each
+                sample's age (or one value for every age) or a distribution
+                with a get_bin_weights method.
+            points (np.ndarray of float):
+                The increasing points defining the axis.
+            samples (tuple):
+                The age (in yr) of each sample and the fraction of each age
+                bin's mass in it (see _get_age_samples).
+            formed (np.ndarray of bool):
+                Whether each age bin holds any mass.
+            units (unyt.Unit):
+                The units of the axis, or None if it has none.
+            fine (bool):
+                Whether values are placed on fine points between the points
+                of the axis rather than only on the points themselves.
+
+        Returns:
+            tuple:
+                The bin edges along the axis and the (n_age_bins, n_bins)
+                weights, each age bin's normalised.
+
+        Raises:
+            InconsistentArguments:
+                If the values aren't finite, the weights are negative or
+                undefined, or an age bin holding mass has no weight on the
+                axis.
+            UnitConversionError:
+                If the values are in units that can't be converted to the
+                axis' units.
+        """
+        ages, sample_weights = samples
+        if hasattr(dist, "get_bin_weights") and points.size == 1:
+            # A distribution along a single point puts all the mass there
+            edges = np.repeat(points, 2)
+            per_sample = np.ones(ages.shape + (1,))
+        elif hasattr(dist, "get_bin_weights"):
+            # A distribution is integrated over fine bins of the axis at
+            # each sample's age (its parameters may be single values, so
+            # broadcast the weights to every sample)
+            edges = cls._get_fine_edges(points)
+            per_sample = np.broadcast_to(
+                dist.get_bin_weights(edges), ages.shape + (edges.size - 1,)
+            )
+        else:
+            values = dist
+            if isinstance(values, unyt_array):
+                # Scale into the axis' units, leaving the returned array
+                # (which the function may have stored) alone
+                values = values.ndview * get_attr_unit_conversion(
+                    values.units, units or "dimensionless"
+                )
+
+            # A function may return a single value for every age, but every
+            # value must be a number
+            values = np.broadcast_to(
+                np.asarray(values, dtype=np.float64), ages.shape
+            )
+            if not np.all(np.isfinite(values)):
+                raise exceptions.InconsistentArguments(
+                    f"The {axis} function of age returned NaN or infinite "
+                    "values."
+                )
+
+            # Add points for any values beyond the axis (where mass forms),
+            # so they keep their value (as a constant one does) and aren't
+            # clamped onto its ends
+            if fine:
+                points = cls._get_fine_edges(points)[1:]
+            beyond = values[sample_weights * formed[:, None] > 0]
+            beyond = beyond[(beyond < points[0]) | (beyond > points[-1])]
+            if beyond.size > 0:
+                points = np.unique(
+                    np.concatenate([points, [beyond.min(), beyond.max()]])
+                )
+
+            # Split each value between the points either side of it
+            edges = np.repeat(points, 2)
+            per_sample = cls._deposit_on_points(values, points)
+
+        # Average over the samples in each age bin
+        age_weights = cls._average_over_samples(per_sample, sample_weights)
+
+        # The weights can't be negative or undefined (e.g. from a width
+        # that isn't positive at some age)
+        if not np.all(age_weights >= 0):
             raise exceptions.InconsistentArguments(
-                "A method for defining both the SFH and ZH must be provided!\n"
-                "For each either an instantaneous"
-                " value, a SFH/ZH object, or an array must be passed"
+                f"The {axis} distribution gives negative or undefined "
+                "weights at some ages."
             )
 
-        # Finally, calculate the SFZH grid based on the above calculations
-        return sf_hist[:, np.newaxis] * metal_dist
+        # An age bin with mass but no weight on the axis would lose its
+        # mass, as for a distribution without age dependence
+        if np.any(~np.any(age_weights > 0, axis=1) & formed):
+            raise exceptions.InconsistentArguments(
+                f"The {axis} distribution puts no weight on the axis at "
+                "some ages, so their mass would be lost."
+            )
+        return edges, age_weights
 
-    def _get_normalised_sfzh(self, age_offset):
-        """Get the correctly mass-scaled SFZH grid at an earlier lookback time.
+    @staticmethod
+    def _deposit_on_points(values, points):
+        """Split values linearly between their neighbouring points.
 
-        If this object has a SFZH constructed from continuous functions
-        the shape is re-integrated exactly and scaled by the precomputed
-        normalisation.
+        The split is linear in log10 when the points are positive (as the
+        grids' axes are), so for any grid whose points are a subset of these
+        the weights the grid gets are exactly those of the values themselves
+        (cloud in cell is exact for piecewise linear hat functions). Values
+        beyond the points are clamped onto the end points.
 
-        If continuous functions are not available, assume each age bin
-        is uniformly populated and remap the retained mass onto the
-        shifted age grid. Resolution is limited to the object's existing
-        age bins in this case and the two approaches will deviate.
+        Args:
+            values (np.ndarray of float):
+                The values (any shape).
+            points (np.ndarray of float):
+                The increasing points.
+
+        Returns:
+            np.ndarray:
+                The weights (summing to one) on the zero width bins at the
+                points, with the empty bins between them, shape
+                values.shape + (2 * len(points) - 1,).
+        """
+        # A single point takes every value
+        weights = np.zeros(np.shape(values) + (2 * points.size - 1,))
+        if points.size == 1:
+            weights[..., 0] = 1.0
+            return weights
+
+        # Get the coordinate of each value, in log10 if the points are
+        # positive
+        log = points[0] > 0
+        coords = np.log10(points) if log else points
+        values = np.asarray(values, dtype=np.float64)
+        if log:
+            # Values at or below zero are below the points
+            positive = values > 0
+            x = np.log10(np.where(positive, values, 1.0))
+            x = np.where(positive, x, coords[0])
+        else:
+            x = values
+
+        # Find the pair of points either side of each (clamped) value and
+        # split the value between them
+        x = np.clip(x, coords[0], coords[-1])
+        j = np.clip(np.searchsorted(coords, x, side="right") - 1, 0, None)
+        j = np.minimum(j, points.size - 2)
+        frac = (x - coords[j]) / (coords[j + 1] - coords[j])
+        index = np.indices(np.shape(values))
+        weights[(*index, 2 * j)] = 1.0 - frac
+        weights[(*index, 2 * j + 2)] += frac
+        return weights
+
+    @staticmethod
+    def _pop_axis_dists(kwargs):
+        """Remove the axes with a distribution from a set of arguments.
+
+        A distribution along an axis is given as <axis>_dist alongside the
+        axis itself (e.g. ionisation_parameter and
+        ionisation_parameter_dist), just as sf_hist and metal_dist go with
+        the ages and metallicities. An argument without a distribution is
+        left alone, it is an attribute of the Stars (as for particles).
+
+        Args:
+            kwargs (dict):
+                The arguments, the axes and their distributions are removed
+                from it.
+
+        Returns:
+            dict:
+                The (points, distribution) of each axis keyed by axis name,
+                in the order the distributions were given.
+
+        Raises:
+            InconsistentArguments:
+                If a distribution is given without its axis, or bin edges
+                are given.
+        """
+        # Bins along an axis can only be given to from_binned (which removes
+        # them before calling this)
+        for key in kwargs:
+            if key.endswith("_edges"):
+                raise exceptions.InconsistentArguments(
+                    f"{key} isn't an argument of Stars, give bins along an "
+                    "axis to Stars.from_binned."
+                )
+
+        # Pair each distribution with the axis it is defined along
+        axes = {}
+        for key in [key for key in kwargs if key.endswith("_dist")]:
+            axis = key[: -len("_dist")]
+            if axis not in kwargs:
+                raise exceptions.InconsistentArguments(
+                    f"{key} needs the axis it is defined along, give "
+                    f"{axis} too."
+                )
+            axes[axis] = (kwargs.pop(axis), kwargs.pop(key))
+        return axes
+
+    @classmethod
+    def _add_axes(cls, edges, masses, axes, units=None, age_samples=None):
+        """Add distributions along further axes to a set of bins.
+
+        Each distribution is combined with the existing bins as an outer
+        product, so it is the same for every existing bin (use from_binned
+        for a joint distribution).
+
+        Args:
+            edges (dict):
+                The existing bin edges keyed by axis name.
+            masses (np.ndarray):
+                The existing bin masses.
+            axes (dict):
+                The (points, distribution) of each new axis keyed by its
+                (linear) name (see _pop_axis_dists). The distribution is
+                the weight at each point, a distribution object or a
+                function of age (see Stars for what each means). Anything
+                that depends on age is averaged over the mass formed in
+                each age bin.
+            units (dict):
+                The units of the existing edges keyed by axis name (ages
+                default to yr).
+            age_samples (callable):
+                A function returning the age samples of each age bin and
+                their weights (see _get_age_samples), only called if a
+                distribution depends on age.
+
+        Returns:
+            tuple:
+                The bin edges, the bin masses and the units of the edges
+                (None if unitless) keyed by axis name.
+
+        Raises:
+            InconsistentArguments:
+                If an axis name is log10 prefixed or repeats an axis, the
+                points aren't finite and increasing, the weights don't
+                match the points, are negative, aren't finite or don't have
+                a positive sum, or a function of age returns something
+                unusable (see _get_age_weights).
+            UnitConversionError:
+                If a function of age returns values in units that can't be
+                converted to the axis' units.
+        """
+        # Copy the edges and units so the caller's are left alone
+        edges = dict(edges)
+        units = {
+            axis: (units or {}).get(axis, yr if axis == "ages" else None)
+            for axis in edges
+        }
+
+        # The age samples are only computed once, when first needed
+        samples = None
+        for axis, (points, dist) in axes.items():
+            # Make sure there aren't already bins along this axis
+            cls._check_axis_name(axis, edges)
+
+            # Strip (and remember) any units of the points defining the axis
+            points, axis_units = cls._strip_edge_units(
+                points if np.ndim(points) > 0 else [points]
+            )
+            if (
+                points.ndim != 1
+                or not np.all(np.isfinite(points))
+                or np.any(np.diff(points) <= 0)
+            ):
+                raise exceptions.InconsistentArguments(
+                    f"The {axis} axis must be 1D, finite and increasing."
+                )
+
+            # A distribution along a single point puts all the mass there
+            if points.size == 1 and hasattr(dist, "get_bin_weights"):
+                dist = np.ones(1)
+
+            # A function of age differs between age bins, so it is averaged
+            # over the mass formed in each
+            if callable(dist):
+                # Get the age samples if we don't have them yet
+                if samples is None:
+                    samples = age_samples()
+
+                # Evaluate the function at every sample's age and average
+                # what it returns over the samples in each age bin
+                axis_edges, age_weights = cls._get_age_weights(
+                    axis,
+                    dist(unyt_array(samples[0], yr)),
+                    points,
+                    samples,
+                    np.sum(masses, axis=(0, *range(2, masses.ndim))) > 0,
+                    axis_units,
+                )
+
+                # Spread each age bin's mass along the new axis
+                shape = (1, age_weights.shape[0]) + (1,) * (masses.ndim - 2)
+                edges[axis] = axis_edges
+                units[axis] = axis_units
+                masses = masses[..., None] * age_weights.reshape(
+                    shape + (age_weights.shape[1],)
+                )
+                continue
+
+            # A distribution is integrated exactly over fine bins of the
+            # axis, and weights are defined at the points of the axis
+            if hasattr(dist, "get_bin_weights"):
+                axis_edges = cls._get_fine_edges(points)
+                weights = dist.get_bin_weights(axis_edges)
+
+                # Are we losing much of the distribution beyond the edges?
+                # (whatever is left gets renormalised below)
+                lost = 1 - np.sum(weights)
+                if lost > 0.01:
+                    warn(
+                        f"{100 * lost:.1f}% of the {axis} distribution lies "
+                        f"outside the range the axis covers "
+                        f"({axis_edges[0]:g} -> {axis_edges[-1]:g}). This "
+                        "weight is dropped and the rest renormalised. Are "
+                        f"you sure the {axis} points span the distribution?"
+                    )
+            else:
+                try:
+                    weights = np.atleast_1d(np.asarray(dist, dtype=np.float64))
+                except (TypeError, ValueError):
+                    raise exceptions.InconsistentArguments(
+                        f"{axis}_dist must be the weight at each point of "
+                        "the axis, a distribution (e.g. Dist.LogNormal) or "
+                        f"a function of age, got {type(dist).__name__}."
+                    ) from None
+
+                # We need a weight for every point, each point then becomes
+                # a zero width bin holding its weight
+                if weights.shape != points.shape:
+                    raise exceptions.InconsistentArguments(
+                        f"Got {axis} weights with shape {weights.shape} "
+                        f"for {points.size} points."
+                    )
+                axis_edges, weights = cls._points_to_bins(points, weights)
+
+            # The weights are normalised, so they need a positive sum, and
+            # none can be negative (which would give negative masses) or
+            # undefined
+            if (
+                not np.all(np.isfinite(weights))
+                or np.any(weights < 0)
+                or not np.sum(weights) > 0
+            ):
+                raise exceptions.InconsistentArguments(
+                    f"The {axis} weights must be finite, can't be negative "
+                    "and must have a positive sum."
+                )
+
+            # Spread the mass of every bin along the new axis
+            edges[axis] = axis_edges
+            units[axis] = axis_units
+            masses = masses[..., None] * (weights / np.sum(weights))
+
+        return edges, masses, units
+
+    @staticmethod
+    def _check_axis_name(axis, edges):
+        """Check the name of a new bin axis is usable.
+
+        Args:
+            axis (str):
+                The name of the new axis.
+            edges (dict):
+                The existing bin edges keyed by axis name.
+
+        Raises:
+            InconsistentArguments:
+                If the name is log10 prefixed (bins are always linear, and
+                are matched to the grid's log10 axes by their linear name)
+                or there are already bins along the axis.
+        """
+        # Bins are always linear
+        if axis.startswith("log10"):
+            raise exceptions.InconsistentArguments(
+                f"Give {axis} as the linear {get_linear_axis_name(axis)}, "
+                "bins are matched to the grid's log10 axes by their linear "
+                "name."
+            )
+
+        # An axis can only be binned once (under either its singular or
+        # plural name, which masks treat as the same axis)
+        if axis in edges or pluralize(axis) in edges:
+            raise exceptions.InconsistentArguments(
+                f"There are already bins along {axis}."
+            )
+
+    @staticmethod
+    def _strip_edge_units(axis_edges):
+        """Get bin edges as doubles along with their units.
+
+        Args:
+            axis_edges (unyt_array/list/np.ndarray):
+                The bin edges, a unyt_array, a list of unyt_quantity or
+                unitless values.
+
+        Returns:
+            tuple:
+                The edges (without units) and their units (None if they are
+                unitless or dimensionless).
+
+        Raises:
+            InconsistentArguments:
+                If the edges aren't numbers.
+        """
+        # Get the units of an array, or of the quantities in a list
+        # (converting the rest to the first's units without copying them)
+        axis_units = None
+        if isinstance(axis_edges, unyt_array):
+            axis_units = axis_edges.units
+            axis_edges = axis_edges.ndview
+        elif np.ndim(axis_edges) > 0 and isinstance(
+            axis_edges[0], unyt_quantity
+        ):
+            axis_units = axis_edges[0].units
+            axis_edges = [
+                float(e.ndview) * get_attr_unit_conversion(e.units, axis_units)
+                for e in axis_edges
+            ]
+
+        # Make sure we have an array of doubles
+        try:
+            axis_edges = np.atleast_1d(
+                np.asarray(axis_edges, dtype=np.float64)
+            )
+        except (TypeError, ValueError):
+            raise exceptions.InconsistentArguments(
+                "Bin edges must be an array of numbers (with or without "
+                f"units), got {type(axis_edges).__name__}."
+            ) from None
+
+        # Dimensionless edges are treated as unitless, so they can be masked
+        # and combined with unitless values. Any with a dimensionless unit
+        # that isn't 1 (e.g. percent) are scaled first
+        if axis_units is not None and axis_units.is_dimensionless:
+            scale = get_attr_unit_conversion(axis_units, "dimensionless")
+            if scale != 1.0:
+                axis_edges = axis_edges * scale
+            axis_units = None
+
+        return axis_edges, axis_units
+
+    @timed("ParametricStars._get_bins_at_earlier_time")
+    def _get_bins_at_earlier_time(self, age_offset):
+        """Get the bins describing this population at an earlier time.
+
+        At a lookback time of age_offset every star was younger by
+        age_offset and stars younger than it hadn't formed. So the bins are
+        clipped to ages above age_offset (keeping only the mass in the part
+        of each bin that had formed) and shifted down by it. Mass exactly at
+        the offset is kept, with an age of zero.
 
         Args:
             age_offset (unyt_quantity):
-                The offset to apply to the age grid when calculating the SFZH.
+                The lookback time.
 
         Returns:
-            sfzh (np.ndarray):
-                The SFZH grid at the earlier lookback time.
+            tuple:
+                The bin edges keyed by axis name and the bin masses.
         """
-        # Re-integrate the SFZH over the shifted age bins if it is
-        # function based.
-        if self.sf_hist_func is not None and self.metal_dist_func is not None:
-            sfzh = self._get_sfzh(age_offset=age_offset)
-            if getattr(self, "sfzh_normalisation", None) is not None:
-                sfzh = sfzh * self.sfzh_normalisation
+        # Get the offset in years, snapped onto a bin edge it matches so
+        # that edge lands exactly on zero rather than a round off either
+        # side of it
+        offset = self._snap_to_bin_edge(
+            "ages", convert_in_place(age_offset, yr).value
+        )
 
-        # Otherwise, remap the existing SFZH onto the shifted age bins.
-        else:
-            # Construct linear age bins.
-            self.ages.convert_to_units("yr")
-            ages = self.ages.ndview
-            age_edges = np.empty(len(ages) + 1)
-            age_edges[0] = 0.0
-            age_edges[1:-1] = 0.5 * (ages[1:] + ages[:-1])
-            age_edges[-1] = ages[-1]
+        # Get the fraction of each age bin that had formed by then. Mass is
+        # uniform within a finite bin, and a zero width bin has formed if
+        # it isn't younger than the offset
+        ages = self._bin_edges["ages"]
+        lo, hi = ages[:-1], ages[1:]
+        finite = hi > lo
+        formed = np.where(
+            finite,
+            np.clip((hi - offset) / np.where(finite, hi - lo, 1.0), 0.0, 1.0),
+            lo >= offset,
+        )
 
-            offset = age_offset.to("yr").value
-            sfzh = np.zeros_like(self.sfzh)
+        # Clip the age edges to the offset and shift them down by it
+        edges = dict(self._bin_edges)
+        edges["ages"] = np.maximum(ages, offset) - offset
 
-            # Loop over each bin in the original SFZH.
-            for source_index in range(len(ages)):
-                source_start = age_edges[source_index]
-                source_end = age_edges[source_index + 1]
-                source_width = source_end - source_start
-
-                # Bins entirely younger than age_offset will not contribute.
-                if source_end <= offset:
-                    continue
-
-                # Shift the bin by age_offset.
-                retained_start = max(source_start, offset)
-                shifted_start = retained_start - offset
-                shifted_end = source_end - offset
-
-                # Loop over each bin in the new SFZH and compute the
-                # overlap with the shifted source bin.
-                for destination_index in range(len(ages)):
-                    destination_start = age_edges[destination_index]
-                    destination_end = age_edges[destination_index + 1]
-
-                    overlap_start = max(shifted_start, destination_start)
-                    overlap_end = min(shifted_end, destination_end)
-                    overlap_width = max(0, overlap_end - overlap_start)
-
-                    # If there is overlap, add the appropriate fraction
-                    # of the SFZH.
-                    if overlap_width > 0:
-                        sfzh[destination_index] += (
-                            self.sfzh[source_index]
-                            * overlap_width
-                            / source_width
-                        )
-
-        return sfzh
+        # Keep only the mass that had formed
+        shape = [1] * self._bin_masses.ndim
+        shape[self.bin_axes.index("ages") + 1] = formed.size
+        return edges, self._bin_masses * formed.reshape(shape)
 
     @accepts(age_offset=yr)
     def get_at_earlier_time(self, age_offset):
         """Get a Stars object representing the population at an earlier time.
 
-           Apply an age_offset to the SFZH age grid and use the precomputed
-           normalisation to so the new Stars object will have the correct
-           total masses.
+        The new Stars object holds the bins of this population shifted to
+        the earlier time (see _get_bins_at_earlier_time), so the stars that
+        hadn't formed yet are removed exactly.
 
         Args:
             age_offset (unyt_quantity):
@@ -636,11 +1415,680 @@ class Stars(StarsComponent):
             Stars:
                 New Stars object on the requested grid.
         """
-        # Simply get the normalised SFZH at the earlier time and use it
-        # to construct a new Stars object.
-        sfzh = self._get_normalised_sfzh(age_offset)
+        return self._from_bins(
+            *self._get_bins_at_earlier_time(age_offset),
+            names=self.population_names,
+            **self._get_population_params(),
+        )
 
-        return Stars(self.log10ages, self.metallicities, sfzh=sfzh)
+    def _set_axis(self, axis, points):
+        """Store the points defining an axis as an attribute.
+
+        Args:
+            axis (str):
+                The name of the axis.
+            points (unyt_array/list/np.ndarray):
+                The points defining the axis (in the units of its bin edges
+                if they have none of their own).
+        """
+        # Get the points as doubles, with their own units or else those of
+        # the bin edges along the axis
+        points, units = self._strip_edge_units(
+            points if np.ndim(points) > 0 else [points]
+        )
+        if units is None:
+            units = getattr(self, "_bin_units", {}).get(axis)
+        setattr(
+            self,
+            axis,
+            points
+            if units is None
+            else unyt_array(points, units, bypass_validation=True),
+        )
+
+    def _set_bins(self, edges, masses, units=None):
+        """Set the bins describing this population.
+
+        Args:
+            edges (dict):
+                The bin edges along each axis, in linear units (ages in yr),
+                keyed by axis name in the order of the masses' axes (ages and
+                metallicities first).
+            masses (np.ndarray):
+                The mass in each bin (Msun) with shape (npop, nbins_0, ...,
+                nbins_N).
+            units (dict):
+                The units of the edges (None if unitless) keyed by axis
+                name, defaults to the current units (ages in yr).
+        """
+        # Store the units of the edges along each axis
+        old_units = getattr(self, "_bin_units", {})
+        self._bin_units = {
+            axis: (units or {}).get(
+                axis, old_units.get(axis, yr if axis == "ages" else None)
+            )
+            for axis in edges
+        }
+
+        # Store the bins
+        self._bin_edges = edges
+        self._bin_masses = masses
+
+        # Any further axis is an attribute, as the ages and metallicities
+        # are, defaulting to the distinct bin edges if the points defining
+        # it weren't given
+        for axis in edges:
+            if axis in ("ages", "metallicities"):
+                continue
+            if getattr(self, axis, None) is None:
+                self._set_axis(axis, np.unique(edges[axis]))
+
+        # Anything derived from the bins is now stale (the SFZH, SFH and
+        # metallicity distribution on the axes are recomputed when needed)
+        self._sfzh_view = None
+        self._sf_hist = None
+        self._metal_dist = None
+        self._grid_weights = {"cic": {}, "ngp": {}}
+
+    def _sfzh_to_bins(self, sfzh):
+        """Convert an SFZH defined at the points of the axes into bins.
+
+        Each point of the age and metallicity axes becomes a zero width bin,
+        with the (empty) finite bins between them. Mapping these onto any
+        grid is then exactly cloud in cell, and onto this object's own axes
+        it returns the SFZH unchanged.
+
+        Args:
+            sfzh (np.ndarray):
+                The mass (Msun) at each (age, metallicity) point.
+
+        Returns:
+            tuple:
+                The bin edges keyed by axis name and the bin masses.
+
+        Raises:
+            InconsistentArguments:
+                If the SFZH doesn't have a mass for every point of the axes.
+        """
+        # The SFZH must have a mass for every point of the axes (any other
+        # shape would be silently broadcast onto them)
+        shape = (self.ages.size, np.size(self.metallicities))
+        if np.shape(sfzh) != shape:
+            raise exceptions.InconsistentArguments(
+                "The SFZH must have shape (n_ages, n_metallicities) = "
+                f"{shape}, got {np.shape(sfzh)}."
+            )
+
+        # Each point becomes a zero width bin with a finite bin between each
+        # pair of points (the masses go in below, so only the edges are
+        # needed here)
+        age_edges, _ = self._points_to_bins(
+            convert_in_place(self.ages, yr).ndview, 0.0
+        )
+        metal_edges, _ = self._points_to_bins(self.metallicities, 0.0)
+
+        # Put the SFZH in the zero width bins (even indices on both axes),
+        # leaving the finite bins between them empty
+        masses = np.zeros((1, age_edges.size - 1, metal_edges.size - 1))
+        masses[0, ::2, ::2] = sfzh
+        return {"ages": age_edges, "metallicities": metal_edges}, masses
+
+    @timed("ParametricStars._bins_to_axes")
+    def _bins_to_axes(self, edges, masses, mask=None):
+        """Map bins onto this object's age and metallicity axes.
+
+        Args:
+            edges (dict):
+                The bin edges keyed by axis name.
+            masses (np.ndarray):
+                The bin masses.
+            mask (np.ndarray of float):
+                The allowed range along each bin axis (see get_mask), or
+                None.
+
+        Returns:
+            np.ndarray:
+                The mass (Msun) at each (age, metallicity) point.
+        """
+        # Imported here to avoid importing the extension at module load
+        from synthesizer.extensions.parametric_spectra import (
+            compute_parametric_weights,
+        )
+
+        # Use log10 metallicity axes like the grids unless a metallicity of
+        # zero makes that impossible
+        log_metals = bool(np.all(self.metallicities > 0))
+        metal_axis = (
+            self.log10metallicities if log_metals else self.metallicities
+        )
+
+        # Spread the bins onto the axis points (ages are always log10), the
+        # extension sums over any axes after the ages and metallicities
+        return compute_parametric_weights(
+            (
+                np.ascontiguousarray(self.log10ages, dtype=np.float64),
+                np.ascontiguousarray(metal_axis, dtype=np.float64),
+            ),
+            tuple(
+                np.ascontiguousarray(edges[axis], dtype=np.float64)
+                for axis in edges
+            ),
+            np.ascontiguousarray(masses, dtype=np.float64),
+            (True, log_metals),
+            tuple(range(len(edges))),
+            (1.0, 1.0),
+            1,
+            mask,
+            (
+                "log10ages",
+                "log10metallicities" if log_metals else "metallicities",
+            ),
+        )
+
+    def _match_bins_to_axes(
+        self, axis_names, axis_units, edges, masses, model=None, mask=None
+    ):
+        """Match a set of bins to a set of grid axes.
+
+        This gets everything the extensions need to spread bins onto grid
+        axes. The bin axes are matched to the grid axes by name (with any
+        log10 prefix removed) and keep their own units and order, so we
+        also return the bin axis matching each grid axis and the factor
+        converting its edges into the grid's units.
+
+        A grid axis without bins (or one the model fixes) has all the mass
+        at a single value, looked up exactly as particle attributes are (on
+        the model's fixed parameters, then on this object). A grid axis
+        without bins can instead have a value per population, each
+        population then has its own (zero width) bin along it. A bin axis
+        the grid doesn't have is summed over by the extension, so its edges
+        (which any mask along it needs) and bin axis follow the grid axes'.
+
+        Args:
+            axis_names (list of str):
+                The names of the grid axes (with any log10 prefix).
+            axis_units (list of unyt.Unit/str):
+                The units of each grid axis.
+            edges (dict):
+                The bin edges keyed by axis name.
+            masses (np.ndarray):
+                The bin masses.
+            model (EmissionModel):
+                The emission model, or None.
+            mask (np.ndarray of float):
+                The allowed range along each bin axis (see get_mask), or
+                None.
+
+        Returns:
+            tuple:
+                The edges along each grid axis then each bin axis the grid
+                doesn't have (those with a value per population are
+                (npop, 2) arrays), the masses (a view with a trailing axis
+                for each grid axis without bins), the bin axis matching
+                each set of edges and the unit conversion factor for each
+                grid axis.
+
+        Raises:
+            InconsistentArguments:
+                If a grid axis without bins doesn't have a single value or
+                one value per population.
+            UnimplementedFunctionality:
+                If the mask narrows a bin axis the model fixes.
+            MissingAttribute:
+                If neither the model nor this object has a value for a grid
+                axis without bins.
+        """
+        # Get the bin axis behind each grid axis (we may have bins along the
+        # singular or plural form of its name, these are the same axis just
+        # as they are for masks and get_param)
+        grid_bin_axes = []
+        for axis_name in axis_names:
+            bin_axis = get_linear_axis_name(axis_name)
+            for alias in (pluralize(bin_axis), depluralize(bin_axis)):
+                if bin_axis not in edges and alias in edges:
+                    bin_axis = alias
+            grid_bin_axes.append(bin_axis)
+        axes = list(edges)
+
+        # Set up lists for the edges along each grid axis, the bin axis
+        # matching it and the factor converting the edges into its units
+        matched = []
+        bin_axes = []
+        unit_scales = []
+
+        # Loop over the grid's axes matching each to a bin axis
+        for axis_name, bin_axis, units in zip(
+            axis_names, grid_bin_axes, axis_units
+        ):
+            # If we have bins along this axis (and the model doesn't fix
+            # it) we can use the bin edges as they are, with the factor
+            # converting them into the grid's units if they have any
+            if (
+                bin_axis in edges
+                and get_fixed_param_name(axis_name, model) is None
+            ):
+                matched.append(edges[bin_axis])
+                bin_axes.append(axes.index(bin_axis))
+                bin_units = self._bin_units[bin_axis]
+                unit_scales.append(
+                    1.0
+                    if bin_units is None
+                    else get_attr_unit_conversion(bin_units, units)
+                )
+                continue
+
+            # A mask narrowing this axis selects on our own bins, which are
+            # lost once they collapse onto the model's value (an emptied
+            # range on any axis excludes the whole population, which still
+            # works). The mask may hold a range per population, so check
+            # them all
+            if mask is not None and bin_axis in edges:
+                ranges = mask[..., axes.index(bin_axis), :]
+                lo, hi = ranges.reshape(-1, 2).T
+                bound = np.finfo(np.float64).max
+                included = ~np.any(mask[..., 0] > mask[..., 1], axis=-1)
+                if np.any(np.ravel(included) & ((lo > -bound) | (hi < bound))):
+                    raise exceptions.UnimplementedFunctionality(
+                        f"Can't mask a {self.__class__.__name__} on "
+                        f"{bin_axis} when the model fixes {axis_name}."
+                    )
+
+            # Otherwise, get the linear value in the grid's units from the
+            # model or this object (flattened so a column of values works
+            # too)
+            try:
+                value = np.ravel(
+                    get_linear_axis_value(axis_name, units, model, self)
+                )
+            except exceptions.MissingAttribute:
+                raise exceptions.MissingAttribute(
+                    f"This parametric Stars has no bins or value along "
+                    f"{bin_axis}. Give it {bin_axis} and {bin_axis}_dist, "
+                    "or set a value on the emission model or the Stars."
+                ) from None
+
+            # The edges are linear and already in the grid's units
+            unit_scales.append(1.0)
+
+            # A fixed axis we have bins along collapses every bin onto the
+            # model's value
+            if bin_axis in edges:
+                if value.size != 1:
+                    raise exceptions.InconsistentArguments(
+                        f"A {self.__class__.__name__} binned along "
+                        f"{bin_axis} needs a single fixed value for it, "
+                        f"got {value.size}."
+                    )
+                matched.append(np.full(edges[bin_axis].size, value[0]))
+                bin_axes.append(axes.index(bin_axis))
+                continue
+
+            # Without bins the mass sits in a single zero width bin on a
+            # new trailing axis, at one value or at each population's own
+            if value.size == 1:
+                matched.append(np.repeat(value, 2))
+            elif value.size == masses.shape[0]:
+                matched.append(np.repeat(value[:, None], 2, axis=1))
+            else:
+                raise exceptions.InconsistentArguments(
+                    f"A {self.__class__.__name__} that isn't binned "
+                    f"along {bin_axis} needs a single value for it (or one "
+                    f"per population), got {value.size}. To distribute the "
+                    f"mass along it give {bin_axis}_dist too."
+                )
+            bin_axes.append(masses.ndim - 1)
+            masses = masses[..., None]
+
+        # The extension sums over the bin axes the grid doesn't have, their
+        # edges and bin axes go after the grid axes'
+        for i, bin_axis in enumerate(axes):
+            if bin_axis not in grid_bin_axes:
+                matched.append(edges[bin_axis])
+                bin_axes.append(i)
+
+        # The extension needs contiguous arrays at the masses' dtype
+        matched = tuple(
+            np.ascontiguousarray(e, dtype=masses.dtype) for e in matched
+        )
+        return matched, masses, tuple(bin_axes), tuple(unit_scales)
+
+    @timed("ParametricStars._bins_to_grid")
+    def _bins_to_grid(self, grid, edges, masses, naxes=None):
+        """Map bins onto a grid's axes.
+
+        Bin axes the grid doesn't have (or that aren't mapped onto) are
+        summed over by the extension, and a grid axis with no bins has all
+        the mass at a single value or one per population (see
+        _match_bins_to_axes).
+
+        Args:
+            grid (Grid):
+                The grid to map onto, whose axes are matched to the bin axes
+                by name (with any log10 prefix removed).
+            edges (dict):
+                The bin edges keyed by axis name.
+            masses (np.ndarray):
+                The bin masses.
+            naxes (int):
+                The number of the grid's leading axes to map onto, defaults
+                to all of them.
+
+        Returns:
+            np.ndarray:
+                The mass (Msun) at each point of the grid's axes.
+
+        Raises:
+            MissingAttribute:
+                If the grid has an axis this object has no bins or value
+                along.
+        """
+        # Imported here to avoid importing the extension at module load
+        from synthesizer.extensions.parametric_spectra import (
+            compute_parametric_weights,
+        )
+
+        # Match the bins to the grid axes we are mapping onto
+        grid_axes = grid._extract_axes[:naxes]
+        grid_edges, masses, bin_axes, unit_scales = self._match_bins_to_axes(
+            grid_axes,
+            [grid._axes_units[get_linear_axis_name(a)] for a in grid_axes],
+            edges,
+            np.ascontiguousarray(masses, dtype=np.float64),
+        )
+
+        # Spread the bins onto the grid points
+        return compute_parametric_weights(
+            tuple(grid._extract_axes_values[a] for a in grid_axes),
+            grid_edges,
+            masses,
+            tuple(a.startswith("log10") for a in grid_axes),
+            bin_axes,
+            unit_scales,
+            1,
+            None,
+            tuple(grid_axes),
+        )
+
+    def _get_population_params(self):
+        """Get the parameters and morphology describing the populations.
+
+        Returns:
+            dict:
+                The arguments giving a new Stars the same parameters and
+                morphology as this one.
+        """
+        params = {
+            name: getattr(self, name, None) for name in self._parameter_names
+        }
+        params["morphology"] = self.morphology
+        return params
+
+    def _from_bins(
+        self,
+        edges,
+        masses,
+        log10ages=None,
+        metallicities=None,
+        names=None,
+        units=None,
+        **kwargs,
+    ):
+        """Make a new Stars holding the given bins.
+
+        Args:
+            edges (dict):
+                The bin edges keyed by axis name.
+            masses (np.ndarray):
+                The bin masses.
+            log10ages (np.ndarray of float):
+                The log10 age axis, defaults to this object's.
+            metallicities (np.ndarray of float):
+                The metallicity axis, defaults to this object's.
+            names (list of str):
+                A name for each population, or None.
+            units (dict):
+                The units of the edges keyed by axis name, defaults to this
+                object's.
+            **kwargs (dict):
+                Any other arguments for the new Stars.
+
+        Returns:
+            Stars:
+                The new Stars.
+        """
+        # Default to this object's axes
+        if log10ages is None:
+            log10ages = self.log10ages
+        if metallicities is None:
+            metallicities = self.metallicities
+
+        # Make the Stars and give it the bins (the dummy SFZH only sets up
+        # the axes)
+        new = Stars(
+            log10ages,
+            metallicities,
+            sfzh=np.zeros((len(log10ages), len(metallicities))),
+            **kwargs,
+        )
+
+        # Keep the points defining any further axis whose bins are unchanged
+        # (otherwise they default to the distinct bin edges)
+        for axis in edges:
+            if (
+                axis not in ("ages", "metallicities")
+                and axis in self._bin_edges
+                and np.array_equal(edges[axis], self._bin_edges[axis])
+            ):
+                setattr(new, axis, getattr(self, axis))
+        new._set_bins(
+            edges, masses, self._bin_units if units is None else units
+        )
+        new.initial_mass = np.sum(masses) * Msun
+        new.population_names = None if names is None else list(names)
+        return new
+
+    def get_population_photo_lnu(self, *args, **kwargs):
+        """Calculate the luminosity photometry of each population.
+
+        This takes the same arguments as Particles.get_particle_photo_lnu,
+        with one row per population in place of one per particle.
+
+        Returns:
+            dict:
+                The PhotometryCollection of each population's spectra, keyed
+                by spectra label (also stored in population_photo_lnu).
+        """
+        from synthesizer.particle.particles import Particles
+
+        return Particles.get_particle_photo_lnu(self, *args, **kwargs)
+
+    def get_population_photo_fnu(self, *args, **kwargs):
+        """Calculate the flux photometry of each population.
+
+        This takes the same arguments as Particles.get_particle_photo_fnu,
+        with one row per population in place of one per particle.
+
+        Returns:
+            dict:
+                The PhotometryCollection of each population's spectra, keyed
+                by spectra label (also stored in population_photo_fnu).
+        """
+        from synthesizer.particle.particles import Particles
+
+        return Particles.get_particle_photo_fnu(self, *args, **kwargs)
+
+    @property
+    def population_spectra(self):
+        """The spectra of each population, keyed by label.
+
+        Returns:
+            dict:
+                The Sed of each label, with one row per population.
+        """
+        return self.particle_spectra
+
+    @property
+    def population_lines(self):
+        """The lines of each population, keyed by label.
+
+        Returns:
+            dict:
+                The LineCollection of each label, with one row per
+                population.
+        """
+        return self.particle_lines
+
+    @property
+    def population_photo_lnu(self):
+        """The luminosity photometry of each population, keyed by label.
+
+        Returns:
+            dict:
+                The PhotometryCollection of each label, with one row per
+                population.
+        """
+        return self.particle_photo_lnu
+
+    @property
+    def population_photo_fnu(self):
+        """The flux photometry of each population, keyed by label.
+
+        Returns:
+            dict:
+                The PhotometryCollection of each label, with one row per
+                population.
+        """
+        return self.particle_photo_fnu
+
+    @property
+    def bin_axes(self):
+        """The names of the axes the population is binned along.
+
+        Returns:
+            tuple of str:
+                The bin axis names in the order of the bin_masses axes.
+        """
+        return tuple(self._bin_edges)
+
+    @property
+    def bin_masses(self):
+        """The mass in each bin (Msun).
+
+        Returns:
+            np.ndarray:
+                The masses with shape (npop, nbins_0, ..., nbins_N).
+        """
+        return self._bin_masses
+
+    @property
+    def npop(self):
+        """The number of populations.
+
+        Returns:
+            int:
+                The number of populations.
+        """
+        return self._bin_masses.shape[0]
+
+    def get_bin_edges(self, axis, values_only=False):
+        """Get the bin edges along an axis.
+
+        Args:
+            axis (str):
+                The axis name (one of bin_axes).
+            values_only (bool):
+                Return the values without units.
+
+        Returns:
+            unyt_array/np.ndarray:
+                The bin edges in linear units.
+
+        Raises:
+            MissingAttribute:
+                If the population is not binned along the axis.
+        """
+        # Ensure we have bins along this axis
+        if axis not in self._bin_edges:
+            raise exceptions.MissingAttribute(
+                f"This parametric Stars has no bins along {axis} (it is "
+                f"binned along {self.bin_axes})."
+            )
+        # Attach the units of the edges (if they have any) to a view
+        edges = self._bin_edges[axis]
+        units = self._bin_units[axis]
+        if values_only or units is None:
+            return edges
+        return unyt_array(edges, units, bypass_validation=True)
+
+    @property
+    def sf_hist(self):
+        """The star formation history on this object's age axis.
+
+        This is computed from the SFZH (see sfzh) when it is first needed
+        and kept until the bins change.
+
+        Returns:
+            np.ndarray:
+                The mass (Msun) formed at each age.
+        """
+        if self._sf_hist is None:
+            self._sf_hist = np.sum(self.sfzh, axis=1)
+        return self._sf_hist
+
+    @sf_hist.setter
+    def sf_hist(self, value):
+        """Set the star formation history on this object's age axis.
+
+        Args:
+            value (np.ndarray):
+                The mass formed at each age, or None.
+        """
+        self._sf_hist = value
+
+    @property
+    def metal_dist(self):
+        """The metallicity distribution on this object's metallicity axis.
+
+        This is computed from the SFZH (see sfzh) when it is first needed
+        and kept until the bins change.
+
+        Returns:
+            np.ndarray:
+                The mass (Msun) formed at each metallicity.
+        """
+        if self._metal_dist is None:
+            self._metal_dist = np.sum(self.sfzh, axis=0)
+        return self._metal_dist
+
+    @metal_dist.setter
+    def metal_dist(self, value):
+        """Set the metallicity distribution on the metallicity axis.
+
+        Args:
+            value (np.ndarray):
+                The mass formed at each metallicity, or None.
+        """
+        self._metal_dist = value
+
+    @property
+    def sfzh(self):
+        """The SFZH on this object's age and metallicity axes.
+
+        This is a read-only view of the bins mapped onto the points of the
+        age and metallicity axes with the bin in cell approach (see
+        synthesizer.extensions.parametric_spectra).
+
+        Returns:
+            np.ndarray:
+                The mass (Msun) at each (age, metallicity) point.
+        """
+        # Compute the view lazily, caching it (read-only so the cache can't
+        # drift from the bins) until the bins change
+        if self._sfzh_view is None:
+            view = self._bins_to_axes(self._bin_edges, self._bin_masses)
+            view.setflags(write=False)
+            self._sfzh_view = view
+        return self._sfzh_view
 
     @timed("Stars.get_mask")
     def get_mask(
@@ -655,6 +2103,22 @@ class Stars(StarsComponent):
 
         Will derive a mask of the form attr op thresh, e.g. age > 10 Myr.
 
+        A condition on a bin axis (ages or metallicities, or their log10)
+        can cut through a bin, so rather than flagging bins the mask is the
+        allowed [lo, hi] range (inclusive, in the linear units of the bin
+        edges) along each bin axis. The extraction clips each bin to this
+        range and keeps the fraction of its mass inside it. A strict
+        inequality moves the bound by one floating point step, so a zero
+        width bin exactly on the threshold is excluded just as a particle
+        would be. "!=" can't be expressed as a single range so isn't
+        supported on a bin axis. An open end of a range is the largest
+        finite float rather than infinity, which the extensions can't handle.
+
+        Conditions on a population level value (e.g. a fixed model parameter)
+        include or exclude whole populations, a failing one empties the
+        range. A value per population can exclude only some of the
+        populations, in which case the mask holds a range for each of them.
+
         Args:
             attr (str):
                 The attribute to derive the mask from.
@@ -662,8 +2126,8 @@ class Stars(StarsComponent):
                 The threshold value.
             op (str):
                 The operation to apply. Can be '<', '>', '<=', '>=', "==",
-                or "!=".
-            mask (np.ndarray):
+                or "!=" ("!=" only on population level values).
+            mask (np.ndarray of float):
                 Optionally, a mask to combine with the new mask.
             attr_override_obj (object):
                 An alternative object to check from the attribute. This
@@ -671,65 +2135,245 @@ class Stars(StarsComponent):
                 fixed parameter override, but can be used more generally.
 
         Returns:
-            mask (np.ndarray):
-                The mask array.
+            mask (np.ndarray of float):
+                The combined mask, the allowed range along each bin axis with
+                shape (len(bin_axes), 2), or (npop, len(bin_axes), 2) if it
+                treats the populations differently.
+
+        Raises:
+            InconsistentArguments:
+                If the operator is unknown or "!=" is used on a bin axis, the
+                mask to combine with has the wrong shape, or the attribute is
+                neither a bin axis nor single valued.
         """
-        # Get the attribute
-        attr = get_param(attr, attr_override_obj, None, self)
-
-        # Resolve a string threshold as an attribute alias on the emitter
-        if isinstance(thresh, str):
-            thresh = get_param(thresh, attr_override_obj, None, self)
-
-        # Apply the operator
-        if op == ">":
-            new_mask = attr > thresh
-        elif op == "<":
-            new_mask = attr < thresh
-        elif op == ">=":
-            new_mask = attr >= thresh
-        elif op == "<=":
-            new_mask = attr <= thresh
-        elif op == "==":
-            new_mask = attr == thresh
-        elif op == "!=":
-            new_mask = attr != thresh
-        else:
+        # Reject unknown operators
+        if op not in ("<", ">", "<=", ">=", "==", "!="):
             raise exceptions.InconsistentArguments(
                 "Masking operation must be '<', '>', '<=', '>=', '==', or "
                 f"'!=', not {op}"
             )
 
-        # Broadcast the mask to get a mask for SFZH bins
-        if new_mask.size == self.sfzh.shape[0]:
-            new_mask = np.outer(
-                new_mask, np.ones(self.sfzh.shape[1], dtype=bool)
-            )
-        elif new_mask.size == self.sfzh.shape[1]:
-            new_mask = np.outer(
-                np.ones(self.sfzh.shape[0], dtype=bool), new_mask
-            )
-        elif new_mask.shape == self.sfzh.shape:
-            pass  # nothing to do here
+        # Start from a copy of the mask we're combining with, or an open
+        # range along every axis
+        nbin_axes = len(self.bin_axes)
+        if mask is None:
+            new_mask = np.empty((nbin_axes, 2))
+            new_mask[:, 0] = -_MASK_BOUND
+            new_mask[:, 1] = _MASK_BOUND
+        elif np.shape(mask) in (
+            (nbin_axes, 2),
+            (self.npop, nbin_axes, 2),
+        ):
+            new_mask = np.array(mask, dtype=np.float64)
         else:
             raise exceptions.InconsistentArguments(
-                "Masking array must be the same shape as the SFZH grid "
-                f"or an axis (mask.shape={new_mask.shape}, "
-                f"sfzh.shape={self.sfzh.shape})"
+                "Parametric Stars masks must be the allowed range along each "
+                f"bin axis with shape ({nbin_axes}, 2) or ({self.npop}, "
+                f"{nbin_axes}, 2), got {np.shape(mask)}."
             )
 
-        # Combine with the existing mask
-        if mask is not None:
-            if mask.shape == new_mask.shape:
-                new_mask = np.logical_and(new_mask, mask)
-            else:
+        # Resolve a string threshold as an attribute alias on the emitter
+        if isinstance(thresh, str):
+            thresh = get_param(
+                thresh, attr_override_obj, None, self, preserve_units=True
+            )
+
+        # A fixed model parameter applies to the whole population
+        override = None
+        if get_fixed_param_name(attr, attr_override_obj) is not None:
+            override = get_param(
+                attr, attr_override_obj, None, self, preserve_units=True
+            )
+
+        # Otherwise, is this a condition on a bin axis? (accepting the
+        # singular axis name, e.g. "metallicity", as get_param does)
+        axis = get_linear_axis_name(attr)
+        if pluralize(axis) in self.bin_axes:
+            axis = pluralize(axis)
+        if override is None and axis in self.bin_axes:
+            # "!=" would need a range with a hole in it
+            if op == "!=":
                 raise exceptions.InconsistentArguments(
-                    "Masking array must be the same shape as the SFZH grid "
-                    f"or an axis (mask.shape={new_mask.shape}, "
-                    f"sfzh.shape={self.sfzh.shape})"
+                    f"Can't mask a parametric Stars on {attr} with '!=', "
+                    "masks on the bin axes must be a single range."
                 )
 
+            # Narrow the axis' range, moving strict bounds by one step so a
+            # value exactly on the threshold fails
+            iaxis = self.bin_axes.index(axis)
+            value = self._get_axis_threshold(thresh, attr, axis)
+            if op in ("<", "<=", "=="):
+                hi = np.nextafter(value, -np.inf) if op == "<" else value
+                np.minimum(
+                    new_mask[..., iaxis, 1], hi, out=new_mask[..., iaxis, 1]
+                )
+            if op in (">", ">=", "=="):
+                lo = np.nextafter(value, np.inf) if op == ">" else value
+                np.maximum(
+                    new_mask[..., iaxis, 0], lo, out=new_mask[..., iaxis, 0]
+                )
+            return new_mask
+
+        # Anything else must be a population level value, either one for all
+        # populations or one per population
+        value = (
+            override
+            if override is not None
+            else get_param(attr, None, None, self, preserve_units=True)
+        )
+        if np.size(value) not in (1, self.npop):
+            raise exceptions.InconsistentArguments(
+                f"Can't mask a parametric Stars on {attr}: only the bin axes "
+                f"({self.bin_axes}) and quantities with one value (or one "
+                "per population) can be masked."
+            )
+
+        # Apply the operator
+        if op == ">":
+            include = value > thresh
+        elif op == "<":
+            include = value < thresh
+        elif op == ">=":
+            include = value >= thresh
+        elif op == "<=":
+            include = value <= thresh
+        elif op == "==":
+            include = value == thresh
+        else:
+            include = value != thresh
+
+        # A failing population level condition excludes a whole population,
+        # which we mark by emptying its first axis' range. Unless every
+        # population agrees this needs a range per population
+        include = np.ravel(np.asarray(include, dtype=bool))
+        if include.all():
+            return new_mask
+        if include.size > 1 and include.any() and new_mask.ndim == 2:
+            new_mask = np.tile(new_mask, (self.npop, 1, 1))
+        if new_mask.ndim == 3:
+            new_mask[~np.broadcast_to(include, (self.npop,)), 0] = (
+                _MASK_BOUND,
+                -_MASK_BOUND,
+            )
+        else:
+            new_mask[0] = (_MASK_BOUND, -_MASK_BOUND)
         return new_mask
+
+    def get_population_mask(self, mask):
+        """Get which populations a mask includes.
+
+        The ranges along the bin axes act on the bins when the emission is
+        extracted, so only a population level condition can exclude a whole
+        population.
+
+        Args:
+            mask (np.ndarray of float):
+                A mask from get_mask, or None.
+
+        Returns:
+            np.ndarray of bool:
+                Whether each population is included, or None if the mask
+                includes them all.
+        """
+        # No mask includes every population
+        if mask is None:
+            return None
+
+        # A single set of ranges treats every population alike: an empty
+        # first range (e.g. a condition they all fail) excludes them all
+        if np.ndim(mask) == 2:
+            if mask[0, 0] <= mask[0, 1]:
+                return None
+            return np.zeros(self.npop, dtype=bool)
+
+        # An excluded population has an empty first range
+        return mask[:, 0, 0] <= mask[:, 0, 1]
+
+    def _get_axis_threshold(self, thresh, attr, axis):
+        """Convert a mask threshold into the linear units of a bin axis.
+
+        Args:
+            thresh (float/unyt_quantity):
+                The threshold as given to the mask.
+            attr (str):
+                The masked attribute (e.g. "log10ages" or "ages").
+            axis (str):
+                The bin axis the attribute refers to (e.g. "ages").
+
+        Returns:
+            float:
+                The threshold in the units of the axis' bin edges, snapped
+                onto a bin edge it matches to within round off.
+
+        Raises:
+            InconsistentArguments:
+                If the axis has units but the threshold does not.
+        """
+        # A log10 attribute's threshold is the log10 of the linear value
+        if attr.startswith("log10"):
+            if isinstance(thresh, unyt_quantity):
+                thresh = thresh.ndview
+            return self._snap_to_bin_edge(axis, float(thresh), log=True)
+
+        # Otherwise convert any units to the edge units
+        elif isinstance(thresh, unyt_quantity):
+            if self._bin_units[axis] is not None:
+                value = float(thresh.ndview) * get_attr_unit_conversion(
+                    thresh.units, self._bin_units[axis]
+                )
+            else:
+                value = float(thresh.ndview)
+
+        # A unitless threshold can't be compared with an axis that has units
+        elif self._bin_units[axis] is not None:
+            raise exceptions.InconsistentArguments(
+                f"Masking attribute ({attr}) has units but threshold does not "
+                f"({thresh})."
+            )
+        else:
+            value = float(thresh)
+
+        return self._snap_to_bin_edge(axis, value)
+
+    def _snap_to_bin_edge(self, axis, value, log=False):
+        """Snap a value onto a bin edge it matches to within round off.
+
+        The edges and the value reach linear units by different routes (e.g.
+        10**log10age or a unit conversion), which can differ in the last few
+        bits. That would put a zero width bin lying exactly on the value on
+        the wrong side of it, so a value matching an edge becomes that edge.
+
+        The comparison is made in the space the value was given in, since a
+        round off in a log10 value is amplified when it is made linear.
+
+        Args:
+            axis (str):
+                The bin axis to snap onto (e.g. "ages").
+            value (float):
+                The value, in the units of the axis' bin edges (or their
+                log10 if log is True).
+            log (bool):
+                Whether the value is the log10 of a point on the axis.
+
+        Returns:
+            float:
+                The value in the linear units of the axis' bin edges, equal
+                to a bin edge if it matched one.
+        """
+        # Get the linear value and the edges either side of it
+        linear = 10**value if log else value
+        edges = self._bin_edges[axis]
+        upper = min(np.searchsorted(edges, linear), edges.size - 1)
+
+        # Return an edge the value matches to within a few floating point
+        # steps (an edge at zero has no log10 to match)
+        tol = 4 * np.spacing(abs(value))
+        for edge in (edges[max(upper - 1, 0)], edges[upper]):
+            if log and edge <= 0:
+                continue
+            if abs((np.log10(edge) if log else edge) - value) <= tol:
+                return float(edge)
+        return linear
 
     def calculate_median_age(self):
         """Calculate the median age of the stellar population."""
@@ -743,47 +2387,568 @@ class Stars(StarsComponent):
         """Calculate the mean metallicity of the stellar population."""
         return weighted_mean(self.metallicities, self.metal_dist)
 
+    @classmethod
+    @timed("ParametricStars.from_binned")
+    def from_binned(
+        cls,
+        age_edges,
+        metallicity_edges,
+        masses,
+        names=None,
+        log10ages=None,
+        metallicities=None,
+        **kwargs,
+    ):
+        """Create a Stars from binned masses, e.g. the output of a SAM.
+
+        The mass in each (age, metallicity) bin is spread uniformly over the
+        bin, so the bins are used exactly as given: nothing is interpolated
+        onto the axes. A zero width bin (an edge repeated) is a single value,
+        e.g. a single metallicity for the mass formed in an age bin.
+
+        The age and metallicity axes are only used to view the bins (the sfzh
+        property, plots and get_sfzh), and default to the distinct positive
+        bin edges.
+
+        Args:
+            age_edges (unyt_array/np.ndarray of float):
+                The age bin edges (in years if unitless), either increasing or
+                decreasing (as lookback time bins often are).
+            metallicity_edges (np.ndarray of float):
+                The increasing metallicity bin edges.
+            masses (unyt_array/np.ndarray of float):
+                The mass formed in each bin (in Msun if unitless), with shape
+                (n_age_bins, n_metallicity_bins, ...) for one population or
+                (npop, n_age_bins, n_metallicity_bins, ...) for several, with
+                a trailing axis for each further <axis>_edges.
+            names (list of str):
+                A name for each population.
+            log10ages (np.ndarray of float):
+                The log10 age axis to view the bins on, defaults to the log10
+                of the distinct positive age edges.
+            metallicities (np.ndarray of float):
+                The metallicity axis to view the bins on, defaults to the
+                distinct positive metallicity edges.
+            **kwargs (dict):
+                Any other arguments for the Stars, e.g. per population
+                parameters such as tau_v (one value per population).
+                WARNING: any argument with as many values as there are
+                populations is taken to hold one value per population. A
+                single property made of several values (a list, tuple or
+                array) should be passed as individual arguments instead.
+
+                The masses can be binned jointly along further axes (e.g.
+                the ionisation parameter) by passing <axis>_edges, the
+                increasing bin edges along each (named linearly, e.g.
+                ionisation_parameter_edges), in the order of the masses'
+                trailing axes. Edges with units are converted to the grid's
+                units at extraction. An axis can also be given with a
+                distribution (<axis> and <axis>_dist), which is combined
+                with the bins as an outer product (see Stars). Each axis is
+                stored as an attribute, the distinct bin edges for one given
+                as <axis>_edges.
+
+        Returns:
+            Stars:
+                The binned population(s).
+
+        Raises:
+            InconsistentArguments:
+                If a mass is given, the masses don't match the edges, the
+                edges aren't monotonic, the masses are negative or
+                infinite, the names don't match the populations (or aren't
+                unique), a further axis' name is log10 prefixed or repeats
+                an axis (or is given both edges and a value), or there are
+                too few edges to default an axis.
+        """
+        # The mass is set by the bins, so it can't also be given
+        for name in ("initial_mass", "surviving_mass"):
+            if kwargs.get(name) is not None:
+                raise exceptions.InconsistentArguments(
+                    f"from_binned can't take {name}, the mass is the sum "
+                    "of the binned masses."
+                )
+
+        # Get the edges as doubles in yr, without touching the caller's
+        # arrays (a unyt array's conversion makes a new array)
+        if isinstance(age_edges, unyt_array):
+            age_edges = age_edges.ndview * get_attr_unit_conversion(
+                age_edges.units, yr
+            )
+        age_edges = np.asarray(age_edges, dtype=np.float64)
+        metallicity_edges = np.asarray(metallicity_edges, dtype=np.float64)
+
+        # Collect the edges (and their units) along every axis
+        edges = {"ages": age_edges, "metallicities": metallicity_edges}
+        units = {"ages": yr, "metallicities": None}
+        for key in [key for key in kwargs if key.endswith("_edges")]:
+            axis = key[: -len("_edges")]
+            cls._check_axis_name(axis, edges)
+            if axis in kwargs:
+                raise exceptions.InconsistentArguments(
+                    f"Got both {key} and {axis}, the masses are either "
+                    f"binned along {axis} or have a value for it."
+                )
+            edges[axis], units[axis] = cls._strip_edge_units(kwargs.pop(key))
+
+        # Separate the axes given with a distribution from the attributes
+        axes = cls._pop_axis_dists(kwargs)
+
+        # Get a view of the masses with a leading population axis (a single
+        # population has none yet), flipped along the ages if the age edges
+        # are decreasing (as lookback time bins often are)
+        mass_units = masses.units if isinstance(masses, unyt_array) else None
+        masses = np.asarray(
+            masses.ndview if mass_units is not None else masses
+        )
+        if masses.ndim == len(edges):
+            masses = masses[None]
+
+        # The masses must have a value for every bin (checked before the
+        # flip, which needs an age axis)
+        nbins = tuple(axis_edges.size - 1 for axis_edges in edges.values())
+        if masses.shape[1:] != nbins:
+            raise exceptions.InconsistentArguments(
+                f"masses has shape {masses.shape} but the edges define "
+                f"{nbins} bins."
+            )
+        if age_edges.size > 1 and age_edges[0] > age_edges[-1]:
+            age_edges = age_edges[::-1]
+            edges["ages"] = age_edges
+            masses = masses[:, ::-1]
+
+        # Copy the masses once into doubles in Msun, so scaling them never
+        # touches the caller's array
+        masses = np.array(masses, dtype=np.float64, order="C")
+        if mass_units is not None:
+            masses *= get_attr_unit_conversion(mass_units, "Msun")
+
+        # A NaN mass (e.g. an empty bin in a SAM file) holds no mass
+        nans = np.isnan(masses)
+        if nans.any():
+            warn(
+                f"from_binned masses contain {nans.sum()} NaN values, "
+                "these have been set to zero."
+            )
+            masses[nans] = 0.0
+
+        # Infinite masses would poison everything downstream and negative
+        # masses are unphysical
+        if np.any(np.isinf(masses)) or np.any(masses < 0):
+            raise exceptions.InconsistentArguments(
+                "from_binned masses contain Inf or negative values."
+            )
+
+        # The edges must be numbers and in order
+        if any(
+            not np.all(np.isfinite(e)) or np.any(np.diff(e) < 0)
+            for e in edges.values()
+        ):
+            raise exceptions.InconsistentArguments(
+                "The bin edges must be finite and monotonic."
+            )
+
+        # Default the axes to the distinct positive edges (an axis needs at
+        # least two points)
+        if log10ages is None:
+            log10ages = np.log10(np.unique(age_edges[age_edges > 0]))
+        if metallicities is None:
+            metallicities = np.unique(metallicity_edges[metallicity_edges > 0])
+        if len(log10ages) < 2 or len(metallicities) < 2:
+            raise exceptions.InconsistentArguments(
+                "The bin edges have fewer than two distinct positive values "
+                "along an axis, pass log10ages and metallicities to view "
+                "the bins on."
+            )
+
+        # Add any distributions along further axes
+        edges, masses, units = cls._add_axes(
+            edges,
+            masses,
+            axes,
+            units,
+            age_samples=lambda: cls._get_age_samples(edges["ages"]),
+        )
+
+        # Make the Stars and give it the bins (the dummy SFZH only sets up
+        # the axes)
+        stars = cls(
+            log10ages,
+            metallicities,
+            sfzh=np.zeros((len(log10ages), len(metallicities))),
+            **kwargs,
+        )
+
+        # Store the points defining any axes given with a distribution
+        for axis, (points, _) in axes.items():
+            stars._set_axis(axis, points)
+        stars._set_bins(
+            {
+                axis: np.array(axis_edges, dtype=np.float64, order="C")
+                for axis, axis_edges in edges.items()
+            },
+            np.ascontiguousarray(masses),
+            units,
+        )
+        stars.initial_mass = np.sum(masses) * Msun
+
+        # Name the populations, one name each
+        if names is not None:
+            if len(names) != stars.npop:
+                raise exceptions.InconsistentArguments(
+                    f"Got {len(names)} names for {stars.npop} populations."
+                )
+            if len(set(names)) != len(names):
+                raise exceptions.InconsistentArguments(
+                    f"Population names must be unique (got {list(names)})."
+                )
+            stars.population_names = list(names)
+        return stars
+
+    @classmethod
+    @timed("ParametricStars.from_populations")
+    def from_populations(cls, *populations, **named_populations):
+        """Combine Stars into a single Stars holding all their populations.
+
+        Every population is kept separately (along the leading population
+        axis of the bin masses), so the integrated emission of the combined
+        Stars is extracted for all of them in a single call, exactly as for
+        the particles of a particle Stars. The populations are rebinned onto
+        the union of their edges along each axis (splitting a bin's uniformly
+        spread mass between the pieces it is cut into) so they share edges.
+
+        Parameters describing the populations (fesc, fesc_ly_alpha and any
+        other keyword argument given to their Stars, e.g. tau_v) become per
+        population parameters (one value per population) when they differ.
+        Populations must share a morphology to keep it, otherwise the
+        combined Stars has none.
+
+        Populations passed by keyword are named by it, e.g.
+        Stars.from_populations(disk=disk, bulge=bulge) gives stars["disk"]
+        and stars["bulge"]. Populations passed positionally (or as a single
+        list) keep their own names, if they have any. The combined Stars only
+        has names if every population has a unique one.
+
+        This will only work for Stars objects with the same axes.
+
+        Args:
+            *populations (parametric.Stars):
+                The Stars to combine, or a single list of them.
+            **named_populations (parametric.Stars):
+                The Stars to combine keyed by the name of their population.
+
+        Returns:
+            Stars:
+                A Stars holding every population.
+
+        Raises:
+            InconsistentArguments:
+                If there are no populations, or a named Stars holds more than
+                one population.
+            InconsistentAddition:
+                If the populations don't share the same axes.
+        """
+        # Accept a single list in place of several positional arguments
+        if len(populations) == 1 and isinstance(populations[0], (list, tuple)):
+            populations = populations[0]
+
+        # Get a name (or None) for each population, a positional Stars keeps
+        # its own names while a keyword names a single population
+        names = []
+        for stars in populations:
+            names.extend(stars.population_names or [None] * stars.npop)
+        for name, stars in named_populations.items():
+            if stars.npop != 1:
+                raise exceptions.InconsistentArguments(
+                    f"{name} holds {stars.npop} populations, only a single "
+                    "population can be named."
+                )
+            names.append(name)
+
+        # Combine the positional and named populations
+        populations = [*populations, *named_populations.values()]
+        if len(populations) == 0:
+            raise exceptions.InconsistentArguments(
+                "No populations were given to combine."
+            )
+
+        # Every population must share the same axes
+        first = populations[0]
+        for other in populations[1:]:
+            if not (
+                np.array_equal(first.log10ages, other.log10ages)
+                and np.array_equal(first.metallicities, other.metallicities)
+            ):
+                raise exceptions.InconsistentAddition(
+                    "Stars can only be combined if they have the same axes"
+                )
+
+            # The bins must also be along the same axes in the same units
+            if list(other._bin_units.items()) != list(
+                first._bin_units.items()
+            ):
+                raise exceptions.InconsistentAddition(
+                    "Stars can only be combined if they are binned along the "
+                    f"same axes in the same units (got {first._bin_units} "
+                    f"and {other._bin_units})"
+                )
+
+        # Rebin every population onto the union of all the edges
+        edges = {}
+        all_masses = [stars.bin_masses for stars in populations]
+        for iaxis, axis in enumerate(first.bin_axes):
+            axis_edges = [
+                stars.get_bin_edges(axis, values_only=True)
+                for stars in populations
+            ]
+            union = axis_edges[0]
+            for other_edges in axis_edges[1:]:
+                union = union_edges(union, other_edges)
+            all_masses = [
+                rebin_axis(masses, iaxis + 1, old, union)
+                for masses, old in zip(all_masses, axis_edges)
+            ]
+            edges[axis] = union
+
+        # Combine the parameters any population has, they become per
+        # population parameters (one value per population) if they differ
+        params = {}
+        every = set.union(*[stars._parameter_names for stars in populations])
+        for name in sorted(every):
+            given = [getattr(stars, name, None) for stars in populations]
+
+            # A parameter no population has set stays unset
+            if all(value is None for value in given):
+                params[name] = None
+                continue
+
+            # One only some populations have set can't be combined
+            if any(value is None for value in given):
+                warn(
+                    f"Only some of the populations have {name}, the "
+                    "combined Stars won't have it."
+                )
+                continue
+
+            # Values with and without units can't be combined
+            has_units = [isinstance(value, unyt_array) for value in given]
+            if any(has_units) and not all(has_units):
+                warn(
+                    f"Only some of the populations give {name} with units, "
+                    "the combined Stars won't have it."
+                )
+                continue
+
+            # Get one value per population, in the units of the first
+            units = getattr(given[0], "units", None)
+            try:
+                values = np.concatenate(
+                    [
+                        np.broadcast_to(
+                            np.asarray(
+                                value
+                                if units is None
+                                else value.ndview
+                                * get_attr_unit_conversion(value.units, units)
+                            ),
+                            (stars.npop,),
+                        )
+                        for stars, value in zip(populations, given)
+                    ]
+                )
+            except (ValueError, TypeError, AttributeError):
+                warn(
+                    f"Can't combine {name} into one value per population, "
+                    "the combined Stars won't have it."
+                )
+                continue
+
+            # Keep a single value if the populations agree
+            if np.all(values == values[0]):
+                values = values[0]
+            params[name] = values if units is None else values * units
+
+        # Combine the morphologies
+        params["morphology"] = cls._combine_morphologies(populations)
+
+        # Keep the names only if every population has a unique one (they are
+        # how populations are looked up), warning if any are lost
+        if None in names or len(set(names)) != len(names):
+            if any(name is not None for name in names):
+                warn(
+                    "Not every population has a unique name, the combined "
+                    "Stars won't have population names."
+                )
+            names = None
+
+        combined = first._from_bins(
+            edges, np.concatenate(all_masses, axis=0), names=names, **params
+        )
+
+        # The points defining any further axis are the union of every
+        # population's points (if they don't share units we leave the
+        # default, the distinct bin edges)
+        for axis in edges:
+            if axis in ("ages", "metallicities"):
+                continue
+            points = [getattr(stars, axis) for stars in populations]
+            units = getattr(points[0], "units", None)
+            if any(getattr(p, "units", None) != units for p in points):
+                continue
+            union = np.unique(np.concatenate([np.ravel(p) for p in points]))
+            combined._set_axis(
+                axis,
+                union
+                if units is None
+                else unyt_array(union, units, bypass_validation=True),
+            )
+
+        return combined
+
+    @staticmethod
+    def _combine_morphologies(populations):
+        """Combine the morphologies of a set of populations.
+
+        Args:
+            populations (list of parametric.Stars):
+                The Stars being combined.
+
+        Returns:
+            MorphologyBase:
+                The shared morphology if every population has the same one,
+                otherwise None.
+        """
+        # Keep the morphology only if every population shares it
+        morphologies = [stars.morphology for stars in populations]
+        if all(morph is morphologies[0] for morph in morphologies):
+            return morphologies[0]
+        warn(
+            "The combined Stars have different morphologies, the combined "
+            "Stars will have no morphology."
+        )
+        return None
+
+    def __getitem__(self, key):
+        """Get a single population as its own Stars.
+
+        Args:
+            key (int/str):
+                The population's index or name.
+
+        Returns:
+            Stars:
+                The population, with its bins, parameters and morphology, and
+                its row of any per population spectra and lines as its own
+                spectra and lines.
+
+        Raises:
+            InconsistentArguments:
+                If there is no population with that name or index.
+        """
+        # Get the population's index from its name or (possibly negative)
+        # index
+        if isinstance(key, str):
+            if self.population_names is None or (
+                key not in self.population_names
+            ):
+                raise exceptions.InconsistentArguments(
+                    f"No population named {key} (populations: "
+                    f"{self.population_names})."
+                )
+            index = self.population_names.index(key)
+        else:
+            index = int(key)
+            if index < 0:
+                index += self.npop
+            if not 0 <= index < self.npop:
+                raise exceptions.InconsistentArguments(
+                    f"Population {key} doesn't exist ({self.npop} "
+                    "populations)."
+                )
+
+        # Pick out this population's parameters
+        params = self._get_population_params()
+        for name in self._parameter_names:
+            value = params[name]
+            if np.size(value) == self.npop and self.npop > 1:
+                # Indexing an array directly keeps any units it has
+                if not isinstance(value, np.ndarray):
+                    value = np.asarray(value)
+                params[name] = value[index]
+
+        population = self._from_bins(
+            {axis: edges.copy() for axis, edges in self._bin_edges.items()},
+            self.bin_masses[index : index + 1].copy(),
+            names=None
+            if self.population_names is None
+            else [self.population_names[index]],
+            **params,
+        )
+
+        # Imported here to avoid a circular import at module load
+        from synthesizer.emissions import LineCollection, Sed
+
+        # Give the population its row of the per population emission (copied
+        # so scaling one never touches the other)
+        for label, sed in self.population_spectra.items():
+            population.spectra[label] = Sed(sed.lam, sed.lnu[index].copy())
+
+            # Keep its row of any observed spectra too
+            if sed.fnu is not None:
+                population.spectra[label].redshift = sed.redshift
+                population.spectra[label].obslam = sed.obslam
+                population.spectra[label].obsnu = sed.obsnu
+                population.spectra[label].fnu = sed.fnu[index].copy()
+        for label, lines in self.population_lines.items():
+            population.lines[label] = LineCollection(
+                line_ids=lines.line_ids,
+                lam=lines.lam,
+                lum=lines.luminosity[index].copy(),
+                cont=lines.continuum[index].copy(),
+            )
+
+            # Keep its row of any observed lines too
+            if lines.flux is not None:
+                population.lines[label].obslam = lines.obslam
+                population.lines[label].flux = lines.flux[index].copy()
+                population.lines[label].continuum_flux = lines.continuum_flux[
+                    index
+                ].copy()
+
+        return population
+
+    def __iter__(self):
+        """Iterate over the populations, each as its own Stars.
+
+        Yields:
+            Stars:
+                Each population in turn (see __getitem__).
+        """
+        for index in range(self.npop):
+            yield self[index]
+
     def __add__(self, other_stars):
         """Add two Stars instances together.
 
-        In simple terms this sums the SFZH grids of both Stars instances.
+        The result holds the populations of both (see from_populations).
 
-        This will only work for Stars objects with the same SFZH grid axes.
+        NOTE: Every addition keeps the populations separate and rebins all
+        of them onto the union of their edges, so adding many Stars one at
+        a time (e.g. total = total + stars in a loop) redoes that work for
+        every population already added. To combine many Stars pass them all
+        to Stars.from_populations, which rebins them once.
+
+        This will only work for Stars objects with the same axes.
 
         Args:
             other_stars (parametric.Stars):
                 The other instance of Stars to add to this one.
+
+        Returns:
+            Stars:
+                A Stars holding the populations of both.
         """
-        if np.all(self.log10ages == other_stars.log10ages) and np.all(
-            self.metallicities == other_stars.metallicities
-        ):
-            new_sfzh = self.sfzh + other_stars.sfzh
-
-        else:
-            raise exceptions.InconsistentAddition(
-                "SFZH must be the same shape"
-            )
-
-        # Carry over the attributes both populations share. Differing values
-        # can't be combined into a single population so they are dropped.
-        shared = {}
-        for name in ("fesc", "fesc_ly_alpha", "morphology"):
-            this = getattr(self, name, None)
-            other = getattr(other_stars, name, None)
-            if this is other or (name != "morphology" and this == other):
-                shared[name] = this
-            else:
-                warn(
-                    f"The added Stars have different {name} values, "
-                    f"the combined Stars will use the default {name}."
-                )
-
-        return Stars(
-            self.log10ages,
-            self.metallicities,
-            sfzh=new_sfzh,
-            **shared,
-        )
+        return Stars.from_populations(self, other_stars)
 
     def __radd__(self, other_stars):
         """Add two Stars instances together (reflected addition).
@@ -853,12 +3018,21 @@ class Stars(StarsComponent):
         self.photo_lnu = {}
         self.photo_fnu = {}
 
-        # Apply correction to the SFZH
-        self.sfzh *= conversion
+        # And to the spectra of each population
+        for key in self.particle_spectra:
+            self.particle_spectra[key]._lnu *= conversion
+            if self.particle_spectra[key]._fnu is not None:
+                self.particle_spectra[key]._fnu *= conversion
 
-        # Ensure sf_hist and metal_dist reflect the rescaled sfzh
-        self.sf_hist = np.sum(self.sfzh, axis=1)
-        self.metal_dist = np.sum(self.sfzh, axis=0)
+            # Any photometry of the unscaled spectra is now stale
+            self.particle_spectra[key].photo_lnu = None
+            self.particle_spectra[key].photo_fnu = None
+        self.particle_photo_lnu = {}
+        self.particle_photo_fnu = {}
+
+        # Apply correction to the SFZH
+        self._bin_masses *= np.asarray(conversion)
+        self._set_bins(self._bin_edges, self._bin_masses)
 
     @accepts(flux=nJy)
     def scale_mass_by_flux(self, flux, scale_filter, spectra_type):
@@ -923,12 +3097,21 @@ class Stars(StarsComponent):
         self.photo_lnu = {}
         self.photo_fnu = {}
 
-        # Apply correction to the SFZH
-        self.sfzh *= conversion
+        # And to the spectra of each population
+        for key in self.particle_spectra:
+            self.particle_spectra[key]._lnu *= conversion
+            if self.particle_spectra[key]._fnu is not None:
+                self.particle_spectra[key]._fnu *= conversion
 
-        # Ensure sf_hist and metal_dist reflect the rescaled sfzh
-        self.sf_hist = np.sum(self.sfzh, axis=1)
-        self.metal_dist = np.sum(self.sfzh, axis=0)
+            # Any photometry of the unscaled spectra is now stale
+            self.particle_spectra[key].photo_lnu = None
+            self.particle_spectra[key].photo_fnu = None
+        self.particle_photo_lnu = {}
+        self.particle_photo_fnu = {}
+
+        # Apply correction to the SFZH
+        self._bin_masses *= np.asarray(conversion)
+        self._set_bins(self._bin_edges, self._bin_masses)
 
     @timed("ParametricStars.get_sfzh")
     def get_sfzh(
@@ -940,14 +3123,9 @@ class Stars(StarsComponent):
     ):
         """Get the binned SFZH at the provided axes.
 
-        This method remaps the parametric SFZH onto a new grid defined
-        by log10ages and metallicities. To do so, it first goes through a
-        particle Stars object to perform the remapping using a conservative
-        remap.
-
-        TODO: Along with spectra generation, this should be improved going
-        forward to use a "cookie cutter" approach based on the bins overlaid
-        on the existing grid.
+        The returned Stars holds exactly the same bins as this one, only its
+        axes differ, so its sfzh is these bins mapped onto the new axes with
+        the bin in cell approach and nothing is lost by remapping.
 
         Args:
             log10ages (np.ndarray of float):
@@ -957,50 +3135,21 @@ class Stars(StarsComponent):
                 The metallicities of the desired SFZH (bin centers, strictly
                 monotonic).
             grid_assignment_method (str):
-                The grid assignment method to use when remapping from the
-                particle Stars to the parametric Stars. Options are:
-                    - "cic": Cloud-in-cell assignment.
-                    - "ngp": Nearest grid point assignment.
+                Unused, parametric populations are always mapped with the bin
+                in cell approach. Kept for consistency with particle.Stars.
             nthreads (int):
-                The number of threads to use for the remapping. If -1 all
-                available threads are used.
+                Unused, kept for consistency with particle.Stars.
 
         Returns:
-            Stars: New Stars object on the requested grid.
+            Stars: New Stars object on the requested axes.
         """
-        # If the axes are the same as our existing ones just return our SFZH
-        # (the lengths must be checked first since allclose broadcasts)
-        if (
-            len(log10ages) == len(self.log10ages)
-            and len(metallicities) == len(self.metallicities)
-            and np.allclose(log10ages, self.log10ages)
-            and np.allclose(metallicities, self.metallicities)
-        ):
-            return deepcopy(self)
-
-        # Avoid cyclic imports
-        from synthesizer.particle import Stars as ParticleStars
-
-        # OK, we have different grids so we need to remap. For now, the best
-        # way to do this is use a particle Stars object to do the remapping
-        # for us
-        initial_masses = self.sfzh.flatten() * Msun
-        ages, metals = np.meshgrid(
-            self.ages,
-            self.metallicities,
-            indexing="ij",
-        )
-        part_stars = ParticleStars(
-            initial_masses=initial_masses,
-            ages=ages.flatten(),
-            metallicities=metals.flatten(),
-        )
-
-        return part_stars.get_sfzh(
-            log10ages,
-            metallicities,
-            grid_assignment_method=grid_assignment_method,
-            nthreads=nthreads,
+        return self._from_bins(
+            {axis: edges.copy() for axis, edges in self._bin_edges.items()},
+            self.bin_masses.copy(),
+            log10ages=log10ages,
+            metallicities=metallicities,
+            names=self.population_names,
+            **self._get_population_params(),
         )
 
     def plot_sfzh(
@@ -1211,10 +3360,10 @@ class Stars(StarsComponent):
     def calculate_average_sfr(self, t_range: tuple = (0, 1e8)):
         """Calculate the average SFR over a given age range.
 
-        This method assumes that stars form at discrete time points given by
-        `self.ages`, with the mass in `self.get_sfh()`.
-        To calculate a continuous rate, it treats this mass as having
-        formed uniformly in bins constructed around each age point.
+        This is the mass formed between the two lookback ages divided by the
+        time between them. The mass in each age bin is spread uniformly over
+        it, so a bin straddling either limit contributes the fraction of its
+        mass inside the range.
 
         Args:
             t_range (tuple[float, float]):
@@ -1225,80 +3374,37 @@ class Stars(StarsComponent):
             unyt_quantity:
                 The average SFR over the specified time range in Msun/yr.
         """
-        # --- Input Validation and Setup ---
-        sfh_mass = np.asarray(self.get_sfh())
-        age_points = np.asarray(self.ages)
-
-        if sfh_mass.size != age_points.size:
-            raise ValueError(
-                "Mass array and age points array must have the same size."
-            )
-
-        if age_points.size == 0:
-            return unyt_quantity(0, units="Msun/yr")
-
-        # Support unyt quantities in t_range
-        t_start, t_end = t_range
-        if hasattr(t_start, "to"):
-            t_start = t_start.to("yr").value
-        if hasattr(t_end, "to"):
-            t_end = t_end.to("yr").value
-        # Ensure consistent ordering
-        order = np.argsort(age_points)
-        age_points = age_points[order]
-        sfh_mass = sfh_mass[order]
-
+        # Support unyt quantities in t_range (converting the scalars without
+        # touching the caller's quantities)
+        t_start, t_end = (
+            float(t.ndview) * get_attr_unit_conversion(t.units, yr)
+            if isinstance(t, unyt_quantity)
+            else t
+            for t in t_range
+        )
         if t_start >= t_end:
             raise ValueError("Start of t_range must be less than its end.")
 
-        # --- Construct Bins from Age Points ---
-        if age_points.size == 1:
-            # For a single point, the bin runs from 0 up to that age,
-            # matching the bin used when integrating the SFZH.
-            age_edges = np.array([0, age_points[0]])
-        else:
-            # Bin edges are the midpoints between age points.
-            internal_edges = (age_points[:-1] + age_points[1:]) / 2.0
-            # Extrapolate the first edge to define the lower bound, the last
-            # edge is the oldest age, matching the bin used when integrating
-            # the SFZH.
-            first_edge = age_points[0] - (age_points[1] - age_points[0]) / 2.0
-            last_edge = age_points[-1]
-            age_edges = np.concatenate(
-                ([first_edge], internal_edges, [last_edge])
+        # Get the mass formed in the range
+        mask = self.get_mask("ages", t_start * yr, ">=")
+        mask = self.get_mask("ages", t_end * yr, "<", mask=mask)
+        mass = (
+            np.sum(
+                self._bins_to_axes(
+                    self._bin_edges, self._bin_masses, mask=mask
+                )
             )
+            * Msun
+        ).in_base("galactic")
 
-        # Ensure the first edge isn't negative for lookback time.
-        age_edges[0] = max(0, age_edges[0])
-
-        bin_starts = age_edges[:-1]
-        bin_ends = age_edges[1:]
-        bin_widths = bin_ends - bin_starts
-
-        rates = np.divide(
-            sfh_mass,
-            bin_widths,
-            out=np.zeros_like(sfh_mass, dtype=float),
-            where=(bin_widths > 0),
-        )
-
-        overlap_starts = np.maximum(bin_starts, t_start)
-        overlap_ends = np.minimum(bin_ends, t_end)
-        overlap_durations = np.maximum(0, overlap_ends - overlap_starts)
-
-        total_mass_in_range = unyt_quantity(
-            np.sum(rates * overlap_durations), units="Msun"
-        )
-        range_duration = (t_end - t_start) * yr
-        average_sfr = total_mass_in_range / range_duration
-
-        return average_sfr.to("Msun/yr")
+        return mass / ((t_end - t_start) * yr)
 
     def calculate_surviving_sfzh(self, grid: Grid):
         """Calculate the surviving SFZH of the stellar population.
 
         This is the distribution of surviving stars in age and metallicity
-        given the star formation and metal enrichment history.
+        given the star formation and metal enrichment history, on the grid's
+        axes.
 
         Args:
             grid (Grid):
@@ -1308,9 +3414,36 @@ class Stars(StarsComponent):
         Returns:
             np.ndarray: The surviving SFZH grid in Msun.
         """
-        surviving_sfzh = self.sfzh * grid.stellar_fraction
+        return self._get_surviving_sfzh(
+            grid, self._bin_edges, self._bin_masses
+        )
 
-        return surviving_sfzh
+    def _get_surviving_sfzh(self, grid, edges, masses):
+        """Get the surviving mass of a set of bins on a grid's age and Z.
+
+        The grid's stellar fraction is defined on its age and metallicity
+        axes only (its first two), so the bins are only mapped onto those
+        and no value is needed along any further grid axes (e.g. the
+        ionisation parameter).
+
+        Args:
+            grid (Grid):
+                The grid to map onto, which must have a stellar fraction.
+            edges (dict):
+                The bin edges keyed by axis name.
+            masses (np.ndarray):
+                The bin masses.
+
+        Returns:
+            np.ndarray:
+                The surviving mass (Msun) at each (age, metallicity) point of
+                the grid.
+        """
+        # Weight the mass at each age and metallicity by the fraction of it
+        # still surviving
+        return (
+            self._bins_to_grid(grid, edges, masses, 2) * grid.stellar_fraction
+        )
 
     def calculate_surviving_sfh(self, grid: Grid):
         """Calculate the surviving SFH of the stellar population.
@@ -1371,10 +3504,8 @@ class Stars(StarsComponent):
                 f"The provided grid does not contain {ion} "
                 "ionising luminosities"
             )
-        return np.sum(
-            10 ** grid.log10_specific_ionising_lum[ion] * self.sfzh,
-            axis=(0, 1),
-        )
+        weights = self._bins_to_grid(grid, self._bin_edges, self._bin_masses)
+        return np.sum(10 ** grid.log10_specific_ionising_lum[ion] * weights)
 
     @accepts(age=yr)
     def calculate_initial_mass_at_age(self, age):
@@ -1392,10 +3523,8 @@ class Stars(StarsComponent):
             unyt_quantity:
                 The total initial mass formed prior to this age.
         """
-        # Calculate the normalised SFZH grid and return the total mass.
-        sfzh = self._get_normalised_sfzh(age)
-
-        return unyt_quantity(np.sum(sfzh), units="Msun")
+        _, masses = self._get_bins_at_earlier_time(age)
+        return unyt_quantity(np.sum(masses), units="Msun")
 
     @accepts(age=yr)
     def calculate_surviving_mass_at_age(self, age, grid: Grid):
@@ -1416,10 +3545,7 @@ class Stars(StarsComponent):
             unyt_quantity:
                 The surviving mass formed prior to this age.
         """
-        # Calculate the normalised SFZH grid and return the total
-        # surviving mass.
-        sfzh = self._get_normalised_sfzh(age)
-
+        edges, masses = self._get_bins_at_earlier_time(age)
         return unyt_quantity(
-            np.sum(sfzh * grid.stellar_fraction), units="Msun"
+            np.sum(self._get_surviving_sfzh(grid, edges, masses)), Msun
         )
