@@ -3822,6 +3822,15 @@ class TestGridAxes:
                 lnus.append(emitter.get_spectra(model).lnu.value)
             np.testing.assert_allclose(lnus[0], lnus[1], rtol=1e-10)
 
+        # Extracting again reuses the stored weights (the masses aren't
+        # summed over the missing axis this time) and gives the same answer
+        model = IncidentEmission(test_grid)
+        np.testing.assert_allclose(
+            stars.get_spectra(model).lnu.value,
+            stars.get_spectra(model).lnu.value,
+            rtol=1e-10,
+        )
+
         # A mask on the missing axis still applies, here it only keeps the
         # upper point holding 3/4 of the mass
         unmasked = plain.get_spectra(IncidentEmission(test_grid)).lnu.value
@@ -4921,3 +4930,116 @@ class TestAxisCoverage:
             self._lnu(combined, u_grid),
             self._lnu(low, u_grid) + self._lnu(high, u_grid),
         )
+
+    def test_from_populations_keeps_union_of_axis_points(self, u_grid):
+        """The combined axis points are the union of the populations'.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        # Make two populations with different points, one with a
+        # distribution (so its bin edges are much finer than its points)
+        low = self._stars(
+            u_grid,
+            ionisation_parameter=[1e-4, 1e-3],
+            ionisation_parameter_dist=[1.0, 1.0],
+        )
+        high = self._stars(
+            u_grid,
+            ionisation_parameter=[1e-3, 1e-2],
+            ionisation_parameter_dist=Dist.LogNormal(
+                log10mean=-2.5, sigma=0.1
+            ),
+        )
+        combined = Stars.from_populations(low=low, high=high)
+
+        # We should have the points we gave, not every distinct bin edge
+        np.testing.assert_allclose(
+            combined.ionisation_parameter, [1e-4, 1e-3, 1e-2]
+        )
+
+    @pytest.mark.parametrize("npop", [1, 3])
+    def test_plural_axis_name_matches_grid_axis(self, u_grid, npop):
+        """Bins along the plural of a grid axis' name are the same axis.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+            npop (int):
+                The number of populations (with 3 there is one per point,
+                so the points could be mistaken for a value per population).
+        """
+        # Make the same populations under the singular and plural names
+        points = [1e-4, 1e-3, 1e-2]
+        singular = Stars.from_populations(
+            [
+                self._stars(
+                    u_grid,
+                    ionisation_parameter=points,
+                    ionisation_parameter_dist=[1.0, 0.0, 0.0],
+                )
+                for _ in range(npop)
+            ]
+        )
+        plural = Stars.from_populations(
+            [
+                self._stars(
+                    u_grid,
+                    ionisation_parameters=points,
+                    ionisation_parameters_dist=[1.0, 0.0, 0.0],
+                )
+                for _ in range(npop)
+            ]
+        )
+
+        # They should emit exactly the same
+        np.testing.assert_allclose(
+            self._lnu(plural, u_grid), self._lnu(singular, u_grid)
+        )
+
+    def test_distribution_outside_axis_warns(self, test_grid):
+        """A distribution with weight beyond the axis points warns.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Half of this distribution is below the first point
+        with pytest.warns(RuntimeWarning, match="outside the range"):
+            self._stars(
+                test_grid,
+                slope=[-3.0, -2.0, -1.0],
+                slope_dist=Dist.Normal(-3.0, 0.3),
+            )
+
+
+def test_scale_mass_clears_stale_photometry(test_grid, filters_UVJ):
+    """Rescaling the mass drops the photometry of the unscaled spectra.
+
+    Args:
+        test_grid (Grid):
+            The test grid fixture.
+        filters_UVJ (FilterCollection):
+            The UVJ filters fixture.
+    """
+    # Make some stars with spectra and photometry (from a single label)
+    stars = Stars(
+        test_grid.log10ages,
+        test_grid.metallicities,
+        sf_hist=SFH.Constant(max_age=100 * Myr),
+        metal_dist=ZDist.DeltaConstant(metallicity=0.01),
+        initial_mass=1e9 * Msun,
+    )
+    model = IncidentEmission(test_grid)
+    stars.get_spectra(model)
+    stars.get_photo_lnu(filters_UVJ, limit_to=model.label)
+    assert model.label in stars.photo_lnu
+
+    # Scale the mass to double the luminosity in the V band
+    lum = stars.photo_lnu[model.label]["V"]
+    stars.scale_mass_by_luminosity(2 * lum, filters_UVJ["V"], model.label)
+
+    # The photometry of the unscaled spectra is gone
+    assert stars.photo_lnu == {}
+    assert stars.spectra[model.label].photo_lnu is None

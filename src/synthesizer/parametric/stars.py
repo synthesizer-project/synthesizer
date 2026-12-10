@@ -42,7 +42,7 @@ from synthesizer.parametric.morphology import (
 from synthesizer.parametric.sf_hist import Common as SFHCommon
 from synthesizer.synth_warnings import warn
 from synthesizer.units import Quantity, accepts, convert_in_place
-from synthesizer.utils import pluralize
+from synthesizer.utils import depluralize, pluralize
 from synthesizer.utils.operation_timers import timed
 from synthesizer.utils.plt import single_histxy
 from synthesizer.utils.stats import weighted_mean, weighted_median
@@ -553,7 +553,7 @@ class Stars(StarsComponent):
             masses *= self.sfzh_normalisation
 
             # now calculate the initial mass
-            self.initial_mass = np.sum(masses) * Msun
+            self.initial_mass = unyt_quantity(np.sum(masses), units="Msun")
 
         elif self.initial_mass is not None:
             self.sfzh_normalisation = self._initial_mass / np.sum(masses)
@@ -562,7 +562,7 @@ class Stars(StarsComponent):
         else:
             # Otherwise calculate the total initial mass by just summing the
             # masses
-            self.initial_mass = np.sum(masses) * Msun
+            self.initial_mass = unyt_quantity(np.sum(masses), units="Msun")
 
         # Store the points defining any further axes, as the ages and
         # metallicities are stored
@@ -607,7 +607,8 @@ class Stars(StarsComponent):
         Each interval between nodes is split into SFZH_SUBDIVISIONS pieces
         (log spaced when the nodes are positive), below the first node there
         is a single bin from zero, and any breakpoints inside the range are
-        added as edges so no bin straddles one.
+        added as edges so no bin straddles one. If the first node is negative
+        there is no bin below it, the edges then span the nodes alone.
 
         NOTE: Mass is spread uniformly within each bin, so the subdivisions
         only need to resolve how the SFH (or metallicity distribution) varies
@@ -644,8 +645,9 @@ class Stars(StarsComponent):
         ]
 
         # Combine everything into sorted, unique edges starting at zero
-        # (unless the nodes are all negative, which start at the first node)
-        # and ending at the last node
+        # (unless the first node is negative, we then start there and zero
+        # is just another edge if the nodes straddle it) and ending at the
+        # last node
         zero = [0.0] if nodes[-1] > 0 else []
         return np.unique(
             np.concatenate((zero, fine.ravel(), [nodes[-1]], breakpoints))
@@ -1218,6 +1220,18 @@ class Stars(StarsComponent):
             if hasattr(dist, "get_bin_weights"):
                 axis_edges = cls._get_fine_edges(points)
                 weights = dist.get_bin_weights(axis_edges)
+
+                # Are we losing much of the distribution beyond the edges?
+                # (whatever is left gets renormalised below)
+                lost = 1 - np.sum(weights)
+                if lost > 0.01:
+                    warn(
+                        f"{100 * lost:.1f}% of the {axis} distribution lies "
+                        f"outside the range the axis covers "
+                        f"({axis_edges[0]:g} -> {axis_edges[-1]:g}). This "
+                        "weight is dropped and the rest renormalised. Are "
+                        f"you sure the {axis} points span the distribution?"
+                    )
             else:
                 try:
                     weights = np.atleast_1d(np.asarray(dist, dtype=np.float64))
@@ -1276,8 +1290,9 @@ class Stars(StarsComponent):
         # Bins are always linear
         if axis.startswith("log10"):
             raise exceptions.InconsistentArguments(
-                f"Give {axis} as the linear {axis[5:]}, bins are matched to "
-                "the grid's log10 axes by their linear name."
+                f"Give {axis} as the linear {get_linear_axis_name(axis)}, "
+                "bins are matched to the grid's log10 axes by their linear "
+                "name."
             )
 
         # An axis can only be binned once (under either its singular or
@@ -1627,8 +1642,16 @@ class Stars(StarsComponent):
                 If neither the model nor this object has a value for a grid
                 axis without bins.
         """
-        # Get the bin axis behind each grid axis
-        grid_bin_axes = [get_linear_axis_name(a) for a in axis_names]
+        # Get the bin axis behind each grid axis (we may have bins along the
+        # singular or plural form of its name, these are the same axis just
+        # as they are for masks and get_param)
+        grid_bin_axes = []
+        for axis_name in axis_names:
+            bin_axis = get_linear_axis_name(axis_name)
+            for alias in (pluralize(bin_axis), depluralize(bin_axis)):
+                if bin_axis not in edges and alias in edges:
+                    bin_axis = alias
+            grid_bin_axes.append(bin_axis)
         axes = list(edges)
 
         # Set up lists for the edges along each grid axis, the bin axis
@@ -2168,7 +2191,7 @@ class Stars(StarsComponent):
 
         # Otherwise, is this a condition on a bin axis? (accepting the
         # singular axis name, e.g. "metallicity", as get_param does)
-        axis = attr[5:] if attr.startswith("log10") else attr
+        axis = get_linear_axis_name(attr)
         if pluralize(axis) in self.bin_axes:
             axis = pluralize(axis)
         if override is None and axis in self.bin_axes:
@@ -2762,9 +2785,29 @@ class Stars(StarsComponent):
                 )
             names = None
 
-        return first._from_bins(
+        combined = first._from_bins(
             edges, np.concatenate(all_masses, axis=0), names=names, **params
         )
+
+        # The points defining any further axis are the union of every
+        # population's points (if they don't share units we leave the
+        # default, the distinct bin edges)
+        for axis in edges:
+            if axis in ("ages", "metallicities"):
+                continue
+            points = [getattr(stars, axis) for stars in populations]
+            units = getattr(points[0], "units", None)
+            if any(getattr(p, "units", None) != units for p in points):
+                continue
+            union = np.unique(np.concatenate([np.ravel(p) for p in points]))
+            combined._set_axis(
+                axis,
+                union
+                if units is None
+                else unyt_array(union, units, bypass_validation=True),
+            )
+
+        return combined
 
     def _check_morphology(self):
         """Check a population morphology describes every population.
@@ -3026,6 +3069,14 @@ class Stars(StarsComponent):
             if self.spectra[key]._fnu is not None:
                 self.spectra[key]._fnu *= conversion
 
+            # Any photometry of the unscaled spectra is now stale
+            self.spectra[key].photo_lnu = None
+            self.spectra[key].photo_fnu = None
+
+        # The same goes for the photometry held on the component itself
+        self.photo_lnu = {}
+        self.photo_fnu = {}
+
         # And to the spectra of each population
         for key in self.particle_spectra:
             self.particle_spectra[key]._lnu *= conversion
@@ -3096,6 +3147,14 @@ class Stars(StarsComponent):
             self.spectra[key]._lnu *= conversion
             if self.spectra[key]._fnu is not None:
                 self.spectra[key]._fnu *= conversion
+
+            # Any photometry of the unscaled spectra is now stale
+            self.spectra[key].photo_lnu = None
+            self.spectra[key].photo_fnu = None
+
+        # The same goes for the photometry held on the component itself
+        self.photo_lnu = {}
+        self.photo_fnu = {}
 
         # And to the spectra of each population
         for key in self.particle_spectra:
@@ -3479,7 +3538,7 @@ class Stars(StarsComponent):
         """
         surviving_mass = np.sum(self.calculate_surviving_sfzh(grid))
 
-        return surviving_mass * Msun
+        return unyt_quantity(surviving_mass, units="Msun")
 
     def get_ionising_photon_luminosity(
         self,
@@ -3524,7 +3583,7 @@ class Stars(StarsComponent):
                 The total initial mass formed prior to this age.
         """
         _, masses = self._get_bins_at_earlier_time(age)
-        return np.sum(masses) * Msun
+        return unyt_quantity(np.sum(masses), units="Msun")
 
     @accepts(age=yr)
     def calculate_surviving_mass_at_age(self, age, grid: Grid):

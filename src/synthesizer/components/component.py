@@ -334,7 +334,8 @@ class Component(ABC):
             photo_lnu (dict):
                 A dictionary of rest frame broadband luminosities.
         """
-        # Get the labels
+        # Get the labels (a single label is a list of one)
+        limit_to = [limit_to] if isinstance(limit_to, str) else limit_to
         labels = self.spectra.keys() if limit_to is None else limit_to
 
         # Loop over spectra in the component
@@ -378,7 +379,8 @@ class Component(ABC):
             dict:
                 A dictionary of fluxes in each filter in filters.
         """
-        # Get the labels
+        # Get the labels (a single label is a list of one)
+        limit_to = [limit_to] if isinstance(limit_to, str) else limit_to
         labels = self.spectra.keys() if limit_to is None else limit_to
 
         # Loop over spectra in the component
@@ -1838,7 +1840,8 @@ class Component(ABC):
                 instrument.label, None
             )
 
-        # Get the labels
+        # Get the labels (a single label is a list of one)
+        limit_to = [limit_to] if isinstance(limit_to, str) else limit_to
         labels = self.spectra.keys() if limit_to is None else limit_to
 
         # Loop over the spectra in the component and apply the instrument
