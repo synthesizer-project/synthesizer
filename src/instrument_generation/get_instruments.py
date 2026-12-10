@@ -193,6 +193,9 @@ def make_and_write_jwst_niriss():
     for niriss_filt in JWSTNIRISS.available_filters:
         print(f"Generating PSF for {niriss_filt}")
         niriss.filter = niriss_filt.split(".")[-1]
+
+        # Sample the PSF on the pixel scale of the premade instrument
+        niriss.pixelscale = 0.066
         psf = niriss.calc_psf(oversample=2)
         psfs[niriss_filt] = psf[0].data
 
@@ -218,6 +221,9 @@ def make_and_write_roman_wfi():
     for wfi_filt in RomanWFI.available_filters:
         print(f"Generating PSF for {wfi_filt}")
         wfi.filter = wfi_filt.split(".")[-1]
+
+        # Sample the PSF on the pixel scale of the premade instrument
+        wfi.pixelscale = 0.11
         psf = wfi.calc_psf(oversample=2)
         psfs[wfi_filt] = psf[0].data
 
