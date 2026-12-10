@@ -268,7 +268,7 @@ class JWSTNIRCamWide(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRCam_Wide.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRCamWide.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -384,7 +384,7 @@ class JWSTNIRCamMedium(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRCam_Medium.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRCamMedium.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -502,7 +502,7 @@ class JWSTNIRCamNarrow(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRCam_Narrow.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRCamNarrow.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -904,7 +904,7 @@ class HSTWFC3UVISWide(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_UVIS_Wide.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_UVISWide.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -1016,9 +1016,7 @@ class HSTWFC3UVISMedium(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = (
-        f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_UVIS_Medium.hdf5"
-    )
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_UVISMedium.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -1152,9 +1150,7 @@ class HSTWFC3UVISNarrow(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = (
-        f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_UVIS_Narrow.hdf5"
-    )
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_UVISNarrow.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -1495,7 +1491,7 @@ class HSTWFC3IRWide(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_IR_Wide.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_IRWide.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -1595,7 +1591,7 @@ class HSTWFC3IRMedium(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_IR_Medium.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_IRMedium.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -1696,7 +1692,7 @@ class HSTWFC3IRNarrow(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_IR_Narrow.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_IRNarrow.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -1922,7 +1918,7 @@ class HSTACSWFCWide(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_ACS_WFC_Wide.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_ACS_WFCWide.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -2022,7 +2018,7 @@ class HSTACSWFCMedium(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_ACS_WFC_Medium.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_ACS_WFCMedium.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -2117,7 +2113,7 @@ class HSTACSWFCNarrow(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_ACS_WFC_Narrow.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_ACS_WFCNarrow.hdf5"
 
     # Define the available filters
     available_filters = [
