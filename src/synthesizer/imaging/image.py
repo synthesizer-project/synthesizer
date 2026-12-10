@@ -13,7 +13,7 @@ Example Usage:
 
         # Parametric case
         img = Image(resolution=0.1 * kpc, fov=1.0 * kpc)
-        img.get_img(signal, density_grid)
+        img.generate_img_smoothed(signal, morphology=morphology)
 """
 
 import matplotlib.pyplot as plt
@@ -457,7 +457,7 @@ class Image(ImagingBase):
         smoothing_lengths=None,
         kernel=None,
         kernel_threshold=1,
-        density_grid=None,
+        morphology=None,
         normalisation=None,
         nthreads=1,
     ):
@@ -468,8 +468,9 @@ class Image(ImagingBase):
         calculate the image for each particle efficiently. Images can
         optionally be normalised by a secondary property.
 
-        In the parametric case the signal is smoothed over a density grid. This
-        density grid is an array defining the weight in each pixel.
+        In the parametric case the signal of each population is spread over
+        its morphology. This uses C extensions to integrate each population's
+        profile over each pixel efficiently.
 
         Args:
             signal (array_like, float):
@@ -483,15 +484,14 @@ class Image(ImagingBase):
                 the lookup table from. (particle case only)
             kernel_threshold (float):
                 The threshold for the kernel. (particle case only)
-            density_grid (array_like, float):
-                The density grid to smooth over. (parametric case only)
+            morphology (MorphologyBase):
+                The morphology of the populations. (parametric case only)
             normalisation (array_like, float):
                 The normalisation property to be used for the signal. This is
                 multiplied by the signal before smoothing, then normalised out.
                 (particle case only).
             nthreads (int):
-                The number of threads to use for the C extension. (particle
-                case only)
+                The number of threads to use for the C extension.
 
         Returns:
             img : array_like (float):
@@ -504,13 +504,13 @@ class Image(ImagingBase):
                 or any arguments are missing an error is raised.
         """
         # Call the correct image generation function (particle or parametric)
-        if density_grid is not None and signal is not None:
+        if morphology is not None and signal is not None:
             # Generate the images for the parametric case
             return _generate_image_parametric_smoothed(
                 self,
-                density_grid=density_grid,
-                signal=signal,
-                normalisation=normalisation,
+                signal,
+                morphology=morphology,
+                nthreads=nthreads,
             )
         elif (
             coordinates is not None
@@ -533,8 +533,8 @@ class Image(ImagingBase):
         else:
             raise exceptions.InconsistentArguments(
                 "Didn't find a valid set of arguments to generate images. "
-                "Please provide either a density grid and a signal for "
-                f"parametric imaging (found density_grid={type(density_grid)} "
+                "Please provide either a morphology and a signal for "
+                f"parametric imaging (found morphology={type(morphology)} "
                 f"signal={type(signal)}) or coordinates, smoothing "
                 f"lengths, kernel, and kernel_threshold for particle imaging "
                 f"(found coordinates={type(coordinates)}, "
@@ -555,7 +555,7 @@ class Image(ImagingBase):
         smoothing_lengths=None,
         kernel=None,
         kernel_threshold=1,
-        density_grid=None,
+        morphology=None,
         normalisation=None,
         nthreads=1,
     ):
@@ -567,7 +567,7 @@ class Image(ImagingBase):
             smoothing_lengths=smoothing_lengths,
             kernel=kernel,
             kernel_threshold=kernel_threshold,
-            density_grid=density_grid,
+            morphology=morphology,
             normalisation=normalisation,
             nthreads=nthreads,
         )

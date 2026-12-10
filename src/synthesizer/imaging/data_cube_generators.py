@@ -387,15 +387,15 @@ def _generate_ifu_particle_smoothed(
     return ifu
 
 
-@timed("_generate_ifu_population_smoothed")
-def _generate_ifu_population_smoothed(
+@timed("_generate_ifu_parametric_smoothed")
+def _generate_ifu_parametric_smoothed(
     ifu,
     sed,
     quantity,
     morphology,
     nthreads,
 ):
-    """Generate a smoothed IFU for the populations of a parametric emitter.
+    """Generate a smoothed IFU for a parametric emitter.
 
     This is the parametric parallel of _generate_ifu_particle_smoothed, with
     the profile of each population standing in for the coordinates and
@@ -422,7 +422,7 @@ def _generate_ifu_population_smoothed(
     Returns:
         SpectralCube: The smoothed IFU.
     """
-    with timer("_generate_ifu_population_smoothed.setup"):
+    with timer("_generate_ifu_parametric_smoothed.setup"):
         # Sample the spectra onto the wavelength grid
         sed = _resample_sed_onto_ifu(sed, ifu, quantity)
 
@@ -473,12 +473,14 @@ def _generate_ifu_population_smoothed(
     # Generate the smoothed IFU from the prepared population inputs
     if profiles is not None:
         ifu.arr = make_parametric_images(
-            np.ascontiguousarray(profiles, dtype=np.float64),
             spectra,
+            np.ascontiguousarray(profiles, dtype=np.float64),
             res,
             ifu.npix[0],
             ifu.npix[1],
+            npop,
             IMAGE_TOLERANCE,
+            sed.nlam,
             nthreads,
         )
     else:
@@ -486,64 +488,6 @@ def _generate_ifu_population_smoothed(
         ifu.arr = morphology.get_weighted_density_grid(
             ifu.resolution, ifu.npix, spectra, nthreads=nthreads
         )
-
-    return ifu
-
-
-@timed("_generate_ifu_parametric_smoothed")
-def _generate_ifu_parametric_smoothed(
-    ifu,
-    sed,
-    quantity,
-    density_grid,
-):
-    """Generate a smoothed IFU for a parametric emitter.
-
-    Args:
-        ifu (SpectralCube):
-            The SpectralCube object to populate with the ifu.
-        sed (Sed):
-            The Sed containing the spectra to sort into the IFU. For a
-            parametric emitter this should be a single integrated spectrum.
-        quantity (str):
-            The quantity to use for the spectra. This can be any valid
-            spectra quantity on an Sed object, e.g. 'lnu', 'fnu', 'luminosity',
-            'flux', etc.
-        density_grid (unyt_array of float):
-            The density grid to be smoothed over.
-    """
-    # Sample the spectra onto the wavelength grid if we need to
-    sed = _resample_sed_onto_ifu(sed, ifu, quantity)
-
-    # Store the Sed and quantity
-    ifu.sed = sed
-    ifu.quantity = quantity
-
-    # Get the spectra we will be sorting into the spectral cube
-    spectra = getattr(sed, quantity, None)
-
-    # Stop early if the requested spectral quantity is unavailable
-    if spectra is None:
-        raise exceptions.MissingSpectraType(
-            f"Can't make an image for {quantity},"
-            " it does not exist in the Sed."
-        )
-
-    # Strip off and store the units on the spectra for later
-    ifu.units = spectra.units
-    spectra = spectra.value
-
-    # Ensure the spectra is integrated, i.e. 1D
-
-    # Reject per-particle spectra on the parametric IFU path
-    if spectra.ndim != 1:
-        raise exceptions.InconsistentArguments(
-            "Spectra must be a 1D array for a parametric IFU"
-            f" (got {spectra.ndim})."
-        )
-
-    # Multiply the density grid by the sed to get the IFU
-    ifu.arr = density_grid[:, :, None] * spectra
 
     return ifu
 
@@ -710,8 +654,8 @@ def _generate_ifu_generic(
         )
 
     elif img_type == "smoothed":
-        # Route parametric cubes through the shared population IFU backend
-        return _generate_ifu_population_smoothed(
+        # Route smoothed parametric cubes through the shared IFU backend
+        return _generate_ifu_parametric_smoothed(
             ifu,
             sed=sed,
             quantity=quantity,

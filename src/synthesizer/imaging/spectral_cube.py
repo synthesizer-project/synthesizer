@@ -456,7 +456,7 @@ class SpectralCube(ImagingBase):
         smoothing_lengths=None,
         kernel=None,
         kernel_threshold=1,
-        density_grid=None,
+        morphology=None,
         quantity="lnu",
         nthreads=1,
     ):
@@ -466,8 +466,9 @@ class SpectralCube(ImagingBase):
         kernel defined by their smoothing length. This uses C extensions to
         calculate the image for each particle efficiently.
 
-        In the parametric case the signal is smoothed over a density grid. This
-        density grid is an array defining the weight in each pixel.
+        In the parametric case the spectrum of each population is spread over
+        its morphology. This uses C extensions to integrate each population's
+        profile over each pixel efficiently.
 
         Args:
             sed (Sed):
@@ -482,14 +483,13 @@ class SpectralCube(ImagingBase):
                 the lookup table from. (particle case only)
             kernel_threshold (float):
                 The threshold for the kernel. (particle case only)
-            density_grid (array_like, float):
-                The density grid to smooth over. (parametric case only)
+            morphology (MorphologyBase):
+                The morphology of the populations. (parametric case only)
             quantity (str):
                 The Sed attribute/quantity to sort into the data cube, i.e.
                 "lnu", "llam", "luminosity", "fnu", "flam" or "flux".
             nthreads (int):
-                The number of threads to use for the C extensions. (particle
-                case only).
+                The number of threads to use for the C extensions.
 
         Returns:
             array_like (float):
@@ -501,7 +501,7 @@ class SpectralCube(ImagingBase):
                 If conflicting particle and parametric arguments are passed
                 or any arguments are missing an error is raised.
         """
-        if density_grid is not None and any(
+        if morphology is not None and any(
             value is not None
             for value in (
                 coordinates,
@@ -510,17 +510,18 @@ class SpectralCube(ImagingBase):
             )
         ):
             raise exceptions.InconsistentArguments(
-                "Cannot pass density_grid together with particle cube inputs "
+                "Cannot pass a morphology together with particle cube inputs "
                 "(coordinates, smoothing_lengths, kernel, kernel_threshold)."
             )
 
         # Call the correct generation function (particle or parametric)
-        if density_grid is not None and sed is not None:
+        if morphology is not None and sed is not None:
             return _generate_ifu_parametric_smoothed(
-                self,
-                sed,
-                quantity,
-                density_grid,
+                ifu=self,
+                sed=sed,
+                quantity=quantity,
+                morphology=morphology,
+                nthreads=nthreads,
             )
         elif (
             coordinates is not None
@@ -543,8 +544,8 @@ class SpectralCube(ImagingBase):
         else:
             raise exceptions.InconsistentArguments(
                 "Didn't find a valid set of arguments to generate images. "
-                "Please provide either a density grid and photometry for "
-                f"parametric imaging (found density_grid={type(density_grid)} "
+                "Please provide either a morphology and an Sed for "
+                f"parametric imaging (found morphology={type(morphology)} "
                 f"sed={type(sed)}) or coordinates, smoothing "
                 f"lengths, kernel, and kernel_threshold for particle imaging "
                 f"(found coordinates={type(coordinates)}, "
@@ -561,7 +562,7 @@ class SpectralCube(ImagingBase):
         smoothing_lengths=None,
         kernel=None,
         kernel_threshold=1,
-        density_grid=None,
+        morphology=None,
         quantity="lnu",
         nthreads=1,
     ):
@@ -579,7 +580,7 @@ class SpectralCube(ImagingBase):
             smoothing_lengths=smoothing_lengths,
             kernel=kernel,
             kernel_threshold=kernel_threshold,
-            density_grid=density_grid,
+            morphology=morphology,
             quantity=quantity,
             nthreads=nthreads,
         )

@@ -929,13 +929,15 @@ static int populate_parametric_images(const double *profiles,
  * pixel is found it is added to each image multiplied by the population's
  * signal in that image.
  *
- * @param np_profiles: The (npop, NPARAMS) profile parameters (float64).
  * @param np_signals: The (npop, nimgs) signal of each population (float32
  *                    or float64, which sets the image dtype).
+ * @param np_profiles: The (npop, NPARAMS) profile parameters (float64).
  * @param res: The pixel resolution.
  * @param npix_x: The number of pixels along the x axis.
  * @param npix_y: The number of pixels along the y axis.
+ * @param npop: The number of populations.
  * @param tol: The relative tolerance of each pixel's integral.
+ * @param nimgs: The number of images to populate.
  * @param nthreads: The number of threads to use.
  * @return The (npix_y, npix_x, nimgs) images.
  */
@@ -950,17 +952,17 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
   (void)self;
 
   double res, tol;
-  int npix_x, npix_y, nthreads;
-  PyArrayObject *np_profiles, *np_signals;
+  int npix_x, npix_y, npop, nthreads, nimgs;
+  PyArrayObject *np_signals, *np_profiles;
 
-  if (!PyArg_ParseTuple(args, "OOdiidi", &np_profiles, &np_signals, &res,
-                        &npix_x, &npix_y, &tol, &nthreads))
+  if (!PyArg_ParseTuple(args, "OOdiiidii", &np_signals, &np_profiles, &res,
+                        &npix_x, &npix_y, &npop, &tol, &nimgs, &nthreads))
     return NULL;
 
   /* We need a row of parameters for each population... */
   if (PyArray_TYPE(np_profiles) != NPY_FLOAT64 ||
       !is_c_contiguous(np_profiles, "profiles") ||
-      PyArray_NDIM(np_profiles) != 2 ||
+      PyArray_NDIM(np_profiles) != 2 || PyArray_DIM(np_profiles, 0) != npop ||
       PyArray_DIM(np_profiles, 1) != NPARAMS) {
     PyErr_SetString(PyExc_ValueError,
                     "profiles must be a C contiguous float64 array of shape "
@@ -971,8 +973,8 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
   /* ... a row of signals for each population... */
   if (!is_float32_or_float64(np_signals, "signals") ||
       !is_c_contiguous(np_signals, "signals") ||
-      PyArray_NDIM(np_signals) != 2 ||
-      PyArray_DIM(np_signals, 0) != PyArray_DIM(np_profiles, 0)) {
+      PyArray_NDIM(np_signals) != 2 || PyArray_DIM(np_signals, 0) != npop ||
+      PyArray_DIM(np_signals, 1) != nimgs) {
     PyErr_SetString(PyExc_ValueError,
                     "signals must be a C contiguous float array of shape "
                     "(npop, nimgs).");
@@ -988,9 +990,7 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
     return NULL;
   }
 
-  /* Get the shapes and the profile parameters. */
-  const int npop = (int)PyArray_DIM(np_profiles, 0);
-  const int nimgs = (int)PyArray_DIM(np_signals, 1);
+  /* Get the profile parameters and the signal dtype. */
   const double *profiles = data_ptr<const double>(np_profiles);
   const int sig_typenum = PyArray_TYPE(np_signals);
 

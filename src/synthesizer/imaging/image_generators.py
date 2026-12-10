@@ -250,12 +250,14 @@ def _make_parametric_images(rows, signals, resolution, npix, nthreads=1):
 
     # Make every image at once
     return make_parametric_images(
-        np.ascontiguousarray(rows, dtype=np.float64),
         np.ascontiguousarray(signals),
+        np.ascontiguousarray(rows, dtype=np.float64),
         float(resolution.value),
         int(npix[0]),
         int(npix[1]),
+        len(rows),
         IMAGE_TOLERANCE,
+        signals.shape[1],
         nthreads,
     ).reshape(shape)
 
@@ -1062,75 +1064,95 @@ def _generate_images_particle_smoothed(
 @timed("_generate_image_parametric_smoothed")
 def _generate_image_parametric_smoothed(
     img,
-    density_grid,
     signal,
+    morphology,
+    nthreads,
 ):
     """Generate a smoothed image for a parametric emitter.
 
+    This is the parametric parallel of _generate_image_particle_smoothed,
+    with the profile of each population standing in for the coordinates and
+    smoothing lengths of each particle.
+
     Args:
         img (Image):
-            The image to create.
-        density_grid (unyt_array of float):
-            The density grid to be smoothed over.
+            The image object to populate with the image.
         signal (unyt_array of float):
-            The signal to be sorted into pixels.
+            The signal of each population to be sorted into pixels (a single
+            value for a single population).
+        morphology (MorphologyBase):
+            The morphology of the populations. These will be converted to
+            the image resolution units.
+        nthreads (int):
+            The number of threads to use when smoothing the image.
 
     Returns:
-        ImageCollection: An image collection containing the smoothed images.
+        Image: The smoothed image.
     """
-    # Multiply the density grid by the sed to get the image
-    img.arr = density_grid[:, :] * signal.value
-    img.units = signal.units
+    with timer("_generate_image_parametric_smoothed.setup"):
+        # Get the profile of each population in the image's units (None if
+        # the extension doesn't know one of them, e.g. a user's own profile)
+        profiles = _get_image_rows(morphology, img.resolution)
+        npop = (
+            len(profiles)
+            if profiles is not None
+            else getattr(morphology, "npop", 1)
+        )
+
+        # Ensure the signal is a 1D array with an entry for each population
+        signal = signal.reshape(-1)
+        if signal.size != npop:
+            raise exceptions.InconsistentArguments(
+                "Signal and morphology must describe the same number of "
+                f"populations for a smoothed image (got {signal.size} "
+                f"and {npop})."
+            )
+
+        # Unpack the image properties we need
+        res = img.resolution.value
+
+    # Get the (npix_y, npix_x, Nimg) array of images
+    if profiles is not None:
+        imgs_arr = make_parametric_images(
+            np.ascontiguousarray(signal.reshape(npop, 1)),
+            np.ascontiguousarray(profiles, dtype=np.float64),
+            res,
+            img.npix[0],
+            img.npix[1],
+            npop,
+            IMAGE_TOLERANCE,
+            1,
+            nthreads,
+        )
+    else:
+        # Profiles the extension doesn't know are sampled by the morphology
+        imgs_arr = morphology.get_weighted_density_grid(
+            img.resolution,
+            img.npix,
+            np.asarray(signal).reshape(npop, 1),
+            nthreads=nthreads,
+        )
+
+    # Store the image array into the image object
+    img.arr = imgs_arr[:, :, 0]
+    img.units = (
+        signal.units
+        if isinstance(signal, (unyt_quantity, unyt_array))
+        else None
+    )
 
     return img
 
 
+@timed("_generate_images_parametric_smoothed")
 def _generate_images_parametric_smoothed(
-    imgs,
-    density_grid,
-    signals,
-):
-    """Generate smoothed images for a parametric emitter.
-
-    Args:
-        imgs (ImageCollection):
-            The image collection to populate with the images.
-        density_grid (unyt_array of float):
-            The density grid to be smoothed over.
-        signals (dict/PhotometryCollection):
-            The signals to be sorted into pixels. Each entry in the dict should
-            be a single "integrated" signal to smooth over the density grid.
-
-    Returns:
-        ImageCollection: An image collection containing the smoothed images.
-    """
-    # Avoid cyclic imports
-    from synthesizer.imaging import Image
-
-    # Loop over the signals and create the images
-    for key, signal in signals.items():
-        # Create an Image object for this filter
-        img = Image(imgs.resolution, imgs.fov)
-
-        # Get the image for this filter
-        imgs[key] = _generate_image_parametric_smoothed(
-            img,
-            density_grid=density_grid,
-            signal=signal,
-        )
-
-    return imgs
-
-
-@timed("_generate_images_population_smoothed")
-def _generate_images_population_smoothed(
     imgs,
     signals,
     morphology,
     labels,
     nthreads,
 ):
-    """Generate smoothed images for the populations of a parametric emitter.
+    """Generate smoothed images for a parametric emitter.
 
     This is the parametric parallel of _generate_images_particle_smoothed,
     with the profile of each population standing in for the coordinates and
@@ -1154,7 +1176,7 @@ def _generate_images_population_smoothed(
     Returns:
         ImageCollection: An image collection containing the smoothed images.
     """
-    with timer("_generate_images_population_smoothed.setup"):
+    with timer("_generate_images_parametric_smoothed.setup"):
         # Get the profile of each population in the image's units (None if
         # the extension doesn't know one of them, e.g. a user's own profile)
         profiles = _get_image_rows(morphology, imgs.resolution)
@@ -1188,12 +1210,14 @@ def _generate_images_population_smoothed(
     # Get the (npix_y, npix_x, Nimg) array of images
     if profiles is not None:
         imgs_arr = make_parametric_images(
-            np.ascontiguousarray(profiles, dtype=np.float64),
             np.ascontiguousarray(signals),
+            np.ascontiguousarray(profiles, dtype=np.float64),
             res,
             imgs.npix[0],
             imgs.npix[1],
+            npop,
             IMAGE_TOLERANCE,
+            signals.shape[1],
             nthreads,
         )
     else:
@@ -1207,7 +1231,7 @@ def _generate_images_population_smoothed(
 
     # Apply units if needs be
     if isinstance(signals, (unyt_quantity, unyt_array)):
-        with timer("_generate_images_population_smoothed.apply_units"):
+        with timer("_generate_images_parametric_smoothed.apply_units"):
             imgs_arr = unyt_array(
                 imgs_arr,
                 units=signals.units,
@@ -1215,7 +1239,7 @@ def _generate_images_population_smoothed(
 
     # Store the image arrays on the image collection (this will
     # automatically convert them to Image objects)
-    with timer("_generate_images_population_smoothed.unpack"):
+    with timer("_generate_images_parametric_smoothed.unpack"):
         for ind, key in enumerate(labels):
             imgs[key] = imgs_arr[:, :, ind]
 
@@ -1348,7 +1372,7 @@ def _generate_image_collection_generic(
     elif img_type == "smoothed":
         # FYI, the parametric imaging handles the angular vs cartesian
         # image properties internally so we don't need to worry about it here
-        return _generate_images_population_smoothed(
+        return _generate_images_parametric_smoothed(
             imgs=imgs,
             signals=photometry.photometry,
             morphology=emitter.morphology,
@@ -1509,7 +1533,7 @@ def _generate_line_map_collection_generic(
     elif img_type == "smoothed":
         # The C++ backend expects the signal axis first, (Nlines, Npop),
         # whereas LineCollection stores it with the line axis last.
-        return _generate_images_population_smoothed(
+        return _generate_images_parametric_smoothed(
             imgs=imgs,
             signals=signal.T,
             morphology=emitter.morphology,

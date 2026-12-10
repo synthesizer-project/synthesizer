@@ -16,9 +16,6 @@ from unyt import angstrom, arcsecond, kpc, unyt_array, unyt_quantity
 
 from synthesizer import exceptions
 from synthesizer.imaging import SpectralCube
-from synthesizer.imaging.data_cube_generators import (
-    _generate_ifu_population_smoothed,
-)
 from synthesizer.imaging.image_generators import _standardize_imaging_units
 from synthesizer.instruments.instrument_base import _hashable_state
 from synthesizer.instruments.spectroscopic_instrument import (
@@ -555,13 +552,13 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
             SpectralCube: Generated spectral data cube for the component.
         """
         cube = SpectralCube(resolution=self.resolution, fov=fov, lam=lam)
-        return _generate_ifu_population_smoothed(
-            cube,
+        cube.generate_data_cube_smoothed(
             sed=sed,
-            quantity=quantity,
             morphology=component.morphology,
+            quantity=quantity,
             nthreads=nthreads,
         )
+        return cube
 
     @timed("IntegratedFieldUnit.apply_psf_to_cube")
     def apply_psf_to_cube(self, cube, inplace=False):

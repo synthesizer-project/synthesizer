@@ -16,10 +16,11 @@ import numpy as np
 import pytest
 from astropy.cosmology import FlatLambdaCDM
 from astropy.modeling import models as astropy_models
-from unyt import Msun, angstrom, kpc, mas, unyt_array, yr
+from unyt import Msun, angstrom, kpc, mas, unyt_array, unyt_quantity, yr
 
 from synthesizer import exceptions
 from synthesizer.emission_models import IncidentEmission
+from synthesizer.imaging import Image
 from synthesizer.instruments import FilterCollection, Instrument
 from synthesizer.parametric import Stars
 from synthesizer.parametric.morphology import (
@@ -1410,6 +1411,46 @@ class TestImagingExtension:
             )
             np.testing.assert_allclose(
                 one, many, rtol=1e-5 if dtype == np.float32 else 1e-12
+            )
+
+    def test_image_from_morphology(self):
+        """An Image can be made straight from a morphology and a signal.
+
+        This must hold for a single population and for several, each with
+        their own signal.
+        """
+        # A single population's image is its density grid times its signal
+        sersic = Sersic2D(r_eff=1 * kpc, sersic_index=2, ellipticity=0.3)
+        img = Image(resolution=0.1 * kpc, fov=(4, 3) * kpc)
+        img.generate_img_smoothed(
+            unyt_quantity(2.0, units="Msun"), morphology=sersic
+        )
+        np.testing.assert_allclose(
+            img.arr,
+            2.0 * sersic.get_density_grid(img.resolution, img.npix),
+            rtol=1e-12,
+        )
+        assert str(img.units) == "Msun"
+
+        # Several populations each spread their own signal
+        morph = PerPopulation(
+            [sersic, Gaussian2D(0 * kpc, 0 * kpc, 1 * kpc, 2 * kpc)]
+        )
+        signal = unyt_array([2.0, 3.0], Msun)
+        img = Image(resolution=0.1 * kpc, fov=(4, 3) * kpc)
+        img.generate_img_smoothed(signal, morphology=morph)
+        np.testing.assert_allclose(
+            img.arr,
+            morph.get_weighted_density_grid(
+                img.resolution, img.npix, signal.ndview
+            ),
+            rtol=1e-12,
+        )
+
+        # We need a signal for each population
+        with pytest.raises(exceptions.InconsistentArguments):
+            img.generate_img_smoothed(
+                unyt_quantity(2.0, units="Msun"), morphology=morph
             )
 
     def test_signal_precision_sets_image_precision(self):
