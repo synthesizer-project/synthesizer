@@ -472,13 +472,16 @@ class LineCollection:
         """Allow iteration over the LineCollection object.
 
         Overload iteration to allow simple looping over Line objects,
-        combined with __next__ this enables for l in LineCollection syntax
+        combined with __next__ this enables for l in LineCollection syntax.
+        Each call gets its own iterator (rather than sharing a cursor on the
+        collection) so the collection can be looped over concurrently, e.g.
+        by the Pipeline's galaxy threads, or in nested loops.
 
         Returns:
-            self (LineCollection)
-                The LineCollection object.
+            iterator:
+                Iterator over the Line objects in line ID order.
         """
-        return self
+        return (self[line_id] for line_id in self.line_ids)
 
     def __next__(self):
         """Return the next line ID in the LineCollection object.
