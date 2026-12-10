@@ -433,10 +433,23 @@ class Component(ABC):
             values = grid._extract_axes_values[axis_name]
             lo, hi = values.min(), values.max()
 
-            # Get the component's values along this axis
-            value = get_param(
-                axis_name, model, None, self, preserve_units=True
-            )
+            # Get the component's values along this axis. For a logged axis
+            # we haven't got directly (or the model overrides unlogged) we
+            # log the unlogged values ourselves, since get_param would store
+            # them on the component, where they would outlive the query
+            fixed = model.fixed_parameters if model is not None else {}
+            if (
+                log
+                and axis_name not in fixed
+                and (axis in fixed or not hasattr(self, axis_name))
+            ):
+                value = np.log10(
+                    get_param(axis, model, None, self, preserve_units=True)
+                )
+            else:
+                value = get_param(
+                    axis_name, model, None, self, preserve_units=True
+                )
 
             # Compare in the value's own units, converting the grid's range
             # rather than the values

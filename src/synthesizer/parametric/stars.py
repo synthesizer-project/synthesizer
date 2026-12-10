@@ -753,6 +753,13 @@ class Stars(StarsComponent):
         if total == 0.0:
             return 0.0
 
+        # We can only compare to grids with age and metallicity axes
+        if "ages" not in grid.axes or "metallicities" not in grid.axes:
+            raise exceptions.MissingAttribute(
+                f"Grid {grid.grid_name} has no age and metallicity axes "
+                f"to compare the SFZH to (axes: {grid.axes})."
+            )
+
         # Flag the ages and metallicities inside the grid's range
         ages_inside = (self.log10ages >= grid.log10ages.min()) & (
             self.log10ages <= grid.log10ages.max()

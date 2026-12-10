@@ -16,7 +16,7 @@ from synthesizer.emission_models.extractors.extractor import (
     ParticleExtractor,
 )
 from synthesizer.emissions import Sed
-from synthesizer.exceptions import InconsistentArguments
+from synthesizer.exceptions import InconsistentArguments, MissingAttribute
 from synthesizer.parametric import Stars as ParametricStars
 from synthesizer.particle import Stars as ParticleStars
 
@@ -649,6 +649,46 @@ class TestGridCheck:
         sfzh[-1, 0] = 1.0
         stars = ParametricStars(log10ages, test_grid.metallicities, sfzh=sfzh)
         assert np.isclose(stars.get_fraction_outside_grid(test_grid), 0.25)
+
+    def test_parametric_needs_stellar_axes(self):
+        """Parametric stars can't be compared to a grid without their axes.
+
+        The galaxy relies on the MissingAttribute to skip the component.
+        """
+        stars = ParametricStars(
+            np.array([7.0, 8.0]),
+            np.array([0.01]),
+            sfzh=np.ones((2, 1)),
+        )
+        grid = MagicMock(axes=["mass", "accretion_rates"], grid_name="agn")
+        with pytest.raises(MissingAttribute):
+            stars.get_fraction_outside_grid(grid)
+
+    def test_model_override_not_stored(self, test_grid):
+        """A model's unlogged override is used but not left on the stars.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = ParticleStars(
+            initial_masses=np.full(2, 1e6) * Msun,
+            ages=np.array([1e7, 1e8]) * yr,
+            metallicities=np.full(2, 0.01),
+        )
+        log10ages = stars.log10ages.copy()
+
+        # A model overriding the ages, putting one particle beyond the grid
+        model = MagicMock(
+            fixed_parameters={"ages": np.array([1e7, 1e12]) * yr}
+        )
+        assert np.isclose(
+            stars.get_fraction_outside_grid(test_grid, model), 0.5
+        )
+
+        # The logged ages derived from the model aren't stored on the stars
+        assert np.array_equal(stars.log10ages, log10ages)
+        assert stars.get_fraction_outside_grid(test_grid) == 0.0
 
     def test_galaxy_components(self, test_grid):
         """A galaxy reports each component with the grid's axes.
