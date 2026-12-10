@@ -11,6 +11,7 @@ The premade instruments are:
     - JWST/NIRCam.Narrow
     - JWST/NIRCam
     - JWST/MIRI
+    - JWST/NIRISS
     - HST/WFC3.UVIS.Wide
     - HST/WFC3.UVIS.Medium
     - HST/WFC3.UVIS.Narrow
@@ -25,6 +26,7 @@ The premade instruments are:
     - HST/ACS_WFC
     - Euclid/NISP
     - Euclid/VIS
+    - Roman/WFI
 
 Example usage:
 
@@ -74,6 +76,7 @@ __all__ = [
     "JWSTNIRCamNarrow",
     "JWSTNIRCam",
     "JWSTMIRI",
+    "JWSTNIRISS",
     "JWSTNIRSpec",
     "JWST",
     "HSTWFC3UVISWide",
@@ -92,6 +95,7 @@ __all__ = [
     "EuclidNISP",
     "EuclidVIS",
     "Euclid",
+    "RomanWFI",
     "GALEX",
 ]
 
@@ -867,6 +871,125 @@ class JWSTMIRI(PhotometricImager):
             label=label,
             filters=filters,
             resolution=0.11 * arcsecond,
+            depth=depth,
+            depth_app_radius=depth_app_radius,
+            snrs=snrs,
+            psfs=psfs,
+            noise_maps=noise_maps,
+            **kwargs,
+        )
+
+
+class JWSTNIRISS(PhotometricImager):
+    """A class containing JWST's NIRISS instrument.
+
+    Default label: "JWST.NIRISS"
+
+    Resolution: 0.066"
+
+    Available filters:
+        - F090W
+        - F115W
+        - F140M
+        - F150W
+        - F158M
+        - F200W
+        - F277W
+        - F356W
+        - F380M
+        - F430M
+        - F444W
+        - F480M
+
+
+    If this class is loaded from a file then it will also include PSFs for each
+    filter, derived using WebbPSF (using the defaults arguments).
+
+    For further details see :class:`PhotometricImager`.
+    """
+
+    # Define the filepath to the instrument cache file (it will be here
+    # after downloading)
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRISS.hdf5"
+
+    # Define the available filters
+    available_filters = [
+        "JWST/NIRISS.F090W",
+        "JWST/NIRISS.F115W",
+        "JWST/NIRISS.F140M",
+        "JWST/NIRISS.F150W",
+        "JWST/NIRISS.F158M",
+        "JWST/NIRISS.F200W",
+        "JWST/NIRISS.F277W",
+        "JWST/NIRISS.F356W",
+        "JWST/NIRISS.F380M",
+        "JWST/NIRISS.F430M",
+        "JWST/NIRISS.F444W",
+        "JWST/NIRISS.F480M",
+    ]
+
+    def __init__(
+        self,
+        label="JWST.NIRISS",
+        filter_lams=None,
+        depth=None,
+        depth_app_radius=None,
+        snrs=None,
+        psfs=None,
+        noise_maps=None,
+        filter_subset=(),
+        **kwargs,
+    ):
+        """Initialise the JWST NIRISS instrument.
+
+        Args:
+            label (str):
+                The label of the instrument. Default is "JWST.NIRISS".
+            filter_lams (unyt_array):
+                An optional wavelength array to resample the filter
+                transmission curves to. This should be a unyt array. Default
+                is None.
+            depth (dict/float):
+                The depth of the instrument in apparent mags. If filters are
+                passed depth must be a dictionary of depths with an entry
+                per filter. Default is None.
+            depth_app_radius (unyt_quantity):
+                The depth aperture radius of the instrument (with units). If
+                this is omitted but SNRs and depths are provided, it is assumed
+                that the depth is a point source depth. Default is None.
+            snrs (unyt_array):
+                The signal-to-noise ratios of the instrument. Default is None.
+            psfs (unyt_array):
+                The PSFs of the instrument. If doing imaging this should be a
+                dictionary of PSFs with an entry for each filter. If doing
+                resolved spectroscopy this should be an array. Default is None.
+            noise_maps (unyt_array):
+                The noise maps of the instrument. If doing imaging this should
+                be a dictionary of noise maps with an entry for each filter.
+                If doing resolved spectroscopy this should be an array with
+                noise as a function of wavelength. Default is None.
+            filter_subset (list/tuple):
+                A list of filters defining a subset of the filters to include
+                in the instrument. This should be a list of strings with the
+                filter names. If this is not provided, all filters defined in
+                this class will be included.
+            **kwargs: Keyword arguments to pass to the Instrument class.
+        """
+        # Create the list of SVO filters to get
+        filter_codes = filter_subset or self.available_filters
+
+        # Get the filters from SVO
+        filters = FilterCollection(
+            filter_codes=filter_codes,
+            new_lam=filter_lams,
+        )
+
+        # Call the parent constructor with the appropriate parameters
+        PhotometricImager.__init__(
+            self,
+            label=label,
+            filters=filters,
+            resolution=0.066 * arcsecond,
             depth=depth,
             depth_app_radius=depth_app_radius,
             snrs=snrs,
@@ -2495,6 +2618,110 @@ class EuclidVIS(PhotometricImager):
         )
 
 
+class RomanWFI(PhotometricImager):
+    """A class containing the properties of Roman's Wide Field Instrument.
+
+    Default label: "Roman.WFI"
+
+    Resolution: 0.11"
+
+    Available filters:
+        - F062
+        - F087
+        - F106
+        - F129
+        - F146
+        - F158
+        - F184
+        - F213
+
+    For further details see :class:`PhotometricImager`.
+    """
+
+    # Define the filepath to the instrument cache file (it will be here
+    # after downloading)
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/Roman_WFI.hdf5"
+
+    # Define the available filters
+    available_filters = [
+        "Roman/WFI.F062",
+        "Roman/WFI.F087",
+        "Roman/WFI.F106",
+        "Roman/WFI.F129",
+        "Roman/WFI.F146",
+        "Roman/WFI.F158",
+        "Roman/WFI.F184",
+        "Roman/WFI.F213",
+    ]
+
+    def __init__(
+        self,
+        label="Roman.WFI",
+        filter_lams=None,
+        depth=None,
+        depth_app_radius=None,
+        snrs=None,
+        psfs=None,
+        noise_maps=None,
+        filter_subset=(),
+        **kwargs,
+    ):
+        """Initialise the Roman WFI instrument.
+
+        Args:
+            label (str):
+                The label of the instrument. Default is "Roman.WFI".
+            filter_lams (unyt_array):
+                An optional wavelength array to resample the filter
+                transmission curves to. This should be a unyt array. Default
+                is None.
+            depth (dict/float):
+                The depth of the instrument in apparent mags. If filters are
+                passed depth must be a dictionary of depths with an entry
+                per filter. Default is None.
+            depth_app_radius (unyt_quantity):
+                The depth aperture radius of the instrument (with units). If
+                this is omitted but SNRs and depths are provided, it is assumed
+                that the depth is a point source depth. Default is None.
+            snrs (unyt_array):
+                The signal-to-noise ratios of the instrument. Default is None.
+            psfs (dict):
+                The PSFs of the instrument. This should be a dictionary of PSFs
+                with an entry for each filter. Default is None.
+            noise_maps (dict):
+                The noise maps of the instrument. This should be a dictionary
+                of noise maps with an entry for each filter. Default is None.
+            filter_subset (list/tuple):
+                A list of filters defining a subset of the filters to include
+                in the instrument. This should be a list of strings with the
+                filter names. If this is not provided, all filters defined in
+                this class will be included.
+            **kwargs: Keyword arguments to pass to the Instrument class.
+        """
+        # Create the list of SVO filters to get
+        filter_codes = filter_subset or self.available_filters
+
+        # Get the filters from SVO
+        filters = FilterCollection(
+            filter_codes=filter_codes,
+            new_lam=filter_lams,
+        )
+
+        # Call the parent constructor with the appropriate parameters
+        PhotometricImager.__init__(
+            self,
+            label=label,
+            filters=filters,
+            resolution=0.11 * arcsecond,
+            depth=depth,
+            depth_app_radius=depth_app_radius,
+            snrs=snrs,
+            psfs=psfs,
+            noise_maps=noise_maps,
+            **kwargs,
+        )
+
+
 class GALEXFUV(PhotometricImager):
     """A class containing the properties of the GALEX instrument.
 
@@ -2891,6 +3118,7 @@ for _cached_premade_class in (
     JWSTNIRCamNarrow,
     JWSTNIRCam,
     JWSTMIRI,
+    JWSTNIRISS,
     HSTWFC3UVISWide,
     HSTWFC3UVISMedium,
     HSTWFC3UVISNarrow,
@@ -2905,5 +3133,6 @@ for _cached_premade_class in (
     HSTACSWFC,
     EuclidNISP,
     EuclidVIS,
+    RomanWFI,
 ):
     _cached_premade_class.load = classmethod(_load_cached_premade_imager)

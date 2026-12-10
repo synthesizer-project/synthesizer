@@ -8,7 +8,7 @@ Note that this script requires extra dependencies not installed by default
 in Synthesizer (nor listed as optional dependencies since they are
 telescope specific). These include:
 
-    - stpsf (For JWST PSFs)
+    - stpsf (For JWST and Roman PSFs)
 
 Example usage:
     python get_instruments.py
@@ -24,6 +24,7 @@ from synthesizer.instruments import (
     HSTWFC3IR,
     HSTWFC3UVIS,
     JWSTMIRI,
+    JWSTNIRISS,
     EuclidNISP,
     EuclidVIS,
     HSTACSWFCMedium,
@@ -39,6 +40,7 @@ from synthesizer.instruments import (
     JWSTNIRCamMedium,
     JWSTNIRCamNarrow,
     JWSTNIRCamWide,
+    RomanWFI,
 )
 
 # Get the cache file location
@@ -81,11 +83,15 @@ def make_and_write_jwst_nircam():
     for nc_filt in JWSTNIRCam.available_filters:
         print(f"Generating PSF for {nc_filt}")
         nc.filter = nc_filt.split(".")[-1]
+
+        # Every filter shares the short wavelength pixel scale in the
+        # premade instrument, so the long wavelength PSFs must too
+        nc.pixelscale = 0.031
         psf = nc.calc_psf(oversample=2)
         psfs[nc_filt] = psf[0].data
 
     # Now create the NIRCam instrument with the PSFs
-    nircam = JWSTNIRCam(psfs=psfs)
+    nircam = JWSTNIRCam(psfs=psfs, psf_resample_factor=2)
 
     # Now we can extract the psfs we need for each of the subset instruments
     # (there's no point paying the cost of generating them again)
@@ -99,9 +105,9 @@ def make_and_write_jwst_nircam():
 
     # Now we can create the NIRCamWide, NIRCamMedium and
     # NIRCamNarrow instruments
-    nircam_wide = JWSTNIRCamWide(psfs=psfs_wide)
-    nircam_medium = JWSTNIRCamMedium(psfs=psfs_medium)
-    nircam_narrow = JWSTNIRCamNarrow(psfs=psfs_narrow)
+    nircam_wide = JWSTNIRCamWide(psfs=psfs_wide, psf_resample_factor=2)
+    nircam_medium = JWSTNIRCamMedium(psfs=psfs_medium, psf_resample_factor=2)
+    nircam_narrow = JWSTNIRCamNarrow(psfs=psfs_narrow, psf_resample_factor=2)
 
     # Finally we can write each instrument to disk.
     _write_cached_instrument(nircam, JWSTNIRCam)
@@ -128,10 +134,59 @@ def make_and_write_jwst_miri():
         psfs[miri_filt] = psf[0].data
 
     # Now create the MIRI instrument with the PSFs
-    miri_inst = JWSTMIRI(psfs=psfs)
+    miri_inst = JWSTMIRI(psfs=psfs, psf_resample_factor=2)
 
     # Finally we can write the instrument to disk.
     _write_cached_instrument(miri_inst, JWSTMIRI)
+
+
+def make_and_write_jwst_niriss():
+    """Generate the JWST NIRISS instrument cache file.
+
+    This will generate the NIRISS instrument cache file with all filters and
+    PSFs.
+
+    Note that we oversample the PSFs by a factor of 2.
+    """
+    # First create the PSFs for all the NIRISS filters
+    psfs = {}
+    niriss = stpsf.NIRISS()
+    for niriss_filt in JWSTNIRISS.available_filters:
+        print(f"Generating PSF for {niriss_filt}")
+        niriss.filter = niriss_filt.split(".")[-1]
+        psf = niriss.calc_psf(oversample=2)
+        psfs[niriss_filt] = psf[0].data
+
+    # Now create the NIRISS instrument with the PSFs
+    niriss_inst = JWSTNIRISS(psfs=psfs, psf_resample_factor=2)
+
+    # Finally we can write the instrument to disk.
+    _write_cached_instrument(niriss_inst, JWSTNIRISS)
+
+
+def make_and_write_roman_wfi():
+    """Generate the Roman WFI instrument cache file.
+
+    This will generate the WFI instrument cache file with all filters and
+    PSFs.
+
+    Note that we oversample the PSFs by a factor of 2 and use the PSF at the
+    centre of the default detector (WFI01).
+    """
+    # First create the PSFs for all the WFI filters
+    psfs = {}
+    wfi = stpsf.WFI()
+    for wfi_filt in RomanWFI.available_filters:
+        print(f"Generating PSF for {wfi_filt}")
+        wfi.filter = wfi_filt.split(".")[-1]
+        psf = wfi.calc_psf(oversample=2)
+        psfs[wfi_filt] = psf[0].data
+
+    # Now create the WFI instrument with the PSFs
+    wfi_inst = RomanWFI(psfs=psfs, psf_resample_factor=2)
+
+    # Finally we can write the instrument to disk.
+    _write_cached_instrument(wfi_inst, RomanWFI)
 
 
 def make_and_write_hst_wfc3_uv():
@@ -225,6 +280,8 @@ if __name__ == "__main__":
     # Generate the instruments.
     make_and_write_jwst_nircam()
     make_and_write_jwst_miri()
+    make_and_write_jwst_niriss()
+    make_and_write_roman_wfi()
     make_and_write_hst_wfc3_uv()
     make_and_write_hst_wfc3_ir()
     make_and_write_hst_acswfc()
