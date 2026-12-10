@@ -1213,8 +1213,10 @@ class TestPopulationMorphologies:
         np.testing.assert_allclose(single.radii.value, [1.0, 2.0])
 
     def test_population_morphology_needs_signals(self):
-        """A population morphology has no single density grid."""
-        morph = PerPopulation([Sersic2D(r_eff=1 * kpc)])
+        """A morphology of several populations has no single density grid."""
+        morph = PerPopulation(
+            [Sersic2D(r_eff=1 * kpc), Sersic2D(r_eff=2 * kpc)]
+        )
         with pytest.raises(exceptions.InconsistentArguments):
             morph.get_density_grid(RESOLUTION, NPIX)
 
@@ -1473,11 +1475,80 @@ class TestImagingExtension:
 
         # An annulus the profile has no light in at all
         annuli = Annuli(gauss, unyt_array([0.0, 45.0, 60.0], kpc))
-        with pytest.warns(RuntimeWarning, match="no light within"):
+        with pytest.warns(RuntimeWarning, match="no light to image"):
             grids = annuli.get_weighted_density_grid(
                 1 * kpc, (130, 130), np.eye(2)
             )
         assert np.all(grids[..., 1] == 0)
+
+    def test_signal_first_layout(self):
+        """The signal axis can come before the image axes.
+
+        This must hold for profiles the extension images and for those
+        sampled in Python.
+        """
+
+        class Custom(Sersic2D):
+            """A Sersic profile the extension won't image."""
+
+            def compute_density_grid(self, x, y):
+                """Compute the density grid.
+
+                Args:
+                    x (unyt_array): x values on a 2D grid.
+                    y (unyt_array): y values on a 2D grid.
+
+                Returns:
+                    tuple: The density grid and its normalisation.
+                """
+                return super().compute_density_grid(x, y)
+
+        # Give three populations a different signal in each of two images
+        signals = np.array([[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]])
+        radii = unyt_array([0.0, 1.0, np.inf], kpc)
+        npix = (40, 30)
+        for profile in (Sersic2D(r_eff=1 * kpc), Custom(r_eff=1 * kpc)):
+            morph = PerPopulation(
+                [Gaussian2D(0 * kpc, 0 * kpc, 1 * kpc, 2 * kpc), profile]
+            )
+            for morphology, sigs in (
+                (PerPopulation([morph, profile]), signals),
+                (Annuli(profile, radii), signals[:2]),
+            ):
+                # The two layouts should hold the same images
+                last = morphology.get_weighted_density_grid(
+                    RESOLUTION, npix, sigs
+                )
+                first = morphology.get_weighted_density_grid(
+                    RESOLUTION, npix, sigs, signal_first=True
+                )
+                assert last.shape == (30, 40, 2)
+                assert first.shape == (2, 30, 40)
+                assert first.flags.c_contiguous
+                np.testing.assert_allclose(
+                    first, np.moveaxis(last, -1, 0), rtol=1e-12
+                )
+
+    def test_single_population_density_grid(self):
+        """Only a morphology of one population has its own density grid."""
+        # One annulus is just the profile's light within it
+        annuli = Annuli(
+            Sersic2D(r_eff=1 * kpc), unyt_array([0.0, 1.0, np.inf], kpc)
+        )
+        grid = annuli.get_population_morphology(0).get_density_grid(
+            RESOLUTION, NPIX
+        )
+        np.testing.assert_allclose(
+            grid,
+            annuli.get_weighted_density_grid(
+                RESOLUTION, NPIX, np.array([1.0, 0.0])
+            ),
+            rtol=1e-12,
+        )
+
+        # With two we need to know how much each emits
+        with pytest.raises(exceptions.InconsistentArguments):
+            annuli.get_density_grid(RESOLUTION, NPIX)
 
     def test_sampled_populations_need_a_signal_each(self):
         """Sampled population morphologies reject the wrong signal count.

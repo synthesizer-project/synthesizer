@@ -363,7 +363,9 @@ static double integrate_pixel_shells(const Profile &prof, double xl, double xh,
                (int)std::min(std::ceil((rmax - rmin) / res * SHELLS_PER_PIXEL),
                              (double)MAX_LINEAR_SHELLS));
   const double step = (rmax - rmin) / nlinear;
-  for (int i = 0; i <= nlinear; i++) edges.push_back(rmin + i * step);
+  for (int i = 0; i <= nlinear; i++) {
+    edges.push_back(rmin + i * step);
+  }
   if (rmin == 0.0 || rmin <= prof.rlo) {
     /* Resolve a cusp with log spaced shells below the first. */
     const double top = rmin + step;
@@ -373,7 +375,9 @@ static double integrate_pixel_shells(const Profile &prof, double xl, double xh,
           rmin + bottom * std::pow(top / bottom, (double)i / CENTRAL_SHELLS));
     }
   }
-  for (int i = 0; i < 4; i++) edges.push_back(corners[i]);
+  for (int i = 0; i < 4; i++) {
+    edges.push_back(corners[i]);
+  }
   const double tangents[4] = {
       std::fabs(xl - prof.x0) / xamp, std::fabs(xh - prof.x0) / xamp,
       std::fabs(yl - prof.y0) / yamp, std::fabs(yh - prof.y0) / yamp};
@@ -633,18 +637,21 @@ static bool population_weights(const Profile &prof, double res, int npix_x,
  * @param npix_x, npix_y: The number of pixels along x and y.
  * @param tol: The relative tolerance of each pixel's integral.
  * @param nthreads: The number of threads.
- * @return The (npix_y, npix_x, nsignal) images.
+ * @param signal_first: Whether the images are laid out signal by signal,
+ *                      (nsignal, npix_y, npix_x), rather than pixel by
+ *                      pixel, (npix_y, npix_x, nsignal).
+ * @return The (npix_y, npix_x, nsignal) images, or (nsignal, npix_y,
+ *         npix_x) if signal_first.
  */
 PyObject *make_parametric_images(PyObject *self, PyObject *args) {
   (void)self;
-  tic("make_parametric_images");
 
   /* Unpack the arguments. */
   PyArrayObject *np_profiles, *np_signals;
   double res, tol;
-  int npix_x, npix_y, nthreads;
-  if (!PyArg_ParseTuple(args, "OOdiidi", &np_profiles, &np_signals, &res,
-                        &npix_x, &npix_y, &tol, &nthreads)) {
+  int npix_x, npix_y, nthreads, signal_first;
+  if (!PyArg_ParseTuple(args, "OOdiidii", &np_profiles, &np_signals, &res,
+                        &npix_x, &npix_y, &tol, &nthreads, &signal_first)) {
     return NULL;
   }
 
@@ -684,11 +691,19 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
   const int sig_typenum = PyArray_TYPE(np_signals);
   const size_t npix = (size_t)npix_x * npix_y;
 
-  /* Allocate the images (at the precision of the signals). */
+  /* Allocate the images (at the precision of the signals), with the signal
+   * axis first or last. */
   npy_intp dims[3] = {npix_y, npix_x, nsig};
+  if (signal_first) {
+    dims[0] = nsig;
+    dims[1] = npix_y;
+    dims[2] = npix_x;
+  }
   PyArrayObject *np_img =
       (PyArrayObject *)PyArray_ZEROS(3, dims, sig_typenum, 0);
   if (np_img == NULL) return NULL;
+
+  tic("make_parametric_images");
 
   /* The number of populations emitting something whose profile has no light
    * within their annulus. */
@@ -720,7 +735,20 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
         continue;
       }
 
-      /* Add this population's light times its signal to every image. */
+      /* Add this population's light times its signal to every image, one
+       * image at a time if they are laid out signal by signal. */
+      if (signal_first) {
+        for (int s_i = 0; s_i < nsig; s_i++) {
+          SigReal *out = img + (size_t)s_i * npix;
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+          for (long long k = 0; k < (long long)npix; k++) {
+            out[k] += static_cast<SigReal>(weights[k] * sig[s_i]);
+          }
+        }
+        continue;
+      }
+
+      /* Otherwise every signal of a pixel sits together. */
 #pragma omp parallel for num_threads(nthreads) schedule(static)
       for (long long k = 0; k < (long long)npix; k++) {
         const double w = weights[k];
@@ -734,18 +762,20 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
     Py_END_ALLOW_THREADS;
   });
 
+  toc("make_parametric_images");
+
   /* Tell the user if anything went missing. */
   if (nlost > 0 &&
       PyErr_WarnFormat(PyExc_RuntimeWarning, 1,
-                       "The profile of %d populations has no light within "
-                       "their annuli, their emission will be missing from "
-                       "the image.",
+                       "%d populations have no light to image, their "
+                       "emission will be missing from the image. Either "
+                       "their annulus holds none of their profile's light "
+                       "or their profile has no width along one of its "
+                       "axes (e.g. an ellipticity of 1).",
                        nlost) < 0) {
     Py_DECREF(np_img);
     return NULL;
   }
-
-  toc("make_parametric_images");
   return Py_BuildValue("N", np_img);
 }
 

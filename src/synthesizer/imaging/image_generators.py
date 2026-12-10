@@ -34,18 +34,23 @@ _CENTERING_TOLERANCE = 1e-6
 def _has_population_morphology(emitter):
     """Does a parametric emitter give each population its own morphology?
 
+    An emitter holding a single population (e.g. one annulus taken from an
+    Annuli) is imaged like any other single morphology.
+
     Args:
         emitter (Component):
             The emitter.
 
     Returns:
         bool:
-            Whether the emitter's morphology describes several populations.
+            Whether the emitter holds several populations and its morphology
+            describes each of them.
     """
     from synthesizer.parametric.morphology import PopulationMorphology
 
-    return isinstance(
-        getattr(emitter, "morphology", None), PopulationMorphology
+    return (
+        isinstance(getattr(emitter, "morphology", None), PopulationMorphology)
+        and getattr(emitter, "npop", 1) > 1
     )
 
 
@@ -938,18 +943,20 @@ def _generate_images_population_smoothed(
     # Avoid cyclic imports
     from synthesizer.imaging import Image
 
-    # Make every image at once (one trailing axis per signal) so the
-    # populations' density grids are only computed once
+    # Make every image at once so the populations' density grids are only
+    # computed once (with the signal axis first, so each image is a
+    # contiguous view and nothing needs copying out)
     keys = list(signals.keys())
     grids = morphology.get_weighted_density_grid(
         imgs.resolution,
         imgs.npix,
         np.stack([signals[key].ndview for key in keys], axis=-1),
         nthreads=nthreads,
+        signal_first=True,
     )
     for index, key in enumerate(keys):
         img = Image(imgs.resolution, imgs.fov)
-        img.arr = np.ascontiguousarray(grids[..., index])
+        img.arr = grids[index]
         img.units = signals[key].units
         imgs[key] = img
 
