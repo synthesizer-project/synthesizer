@@ -677,35 +677,19 @@ static void integrate_pixel_row(const Profile &prof, const int j,
  * @param sig: The population's signal in each image.
  * @param j: The row of pixels.
  * @param npix_x: The number of pixels along the x axis.
- * @param npix_y: The number of pixels along the y axis.
  * @param img: The images to be populated.
  * @param nimgs: The number of images to populate.
- * @param signal_first: Whether the images are laid out signal by signal
- *                      rather than pixel by pixel.
  */
 template <typename SigReal>
 static void add_pixel_row(const std::vector<double> &weights,
                           const SigReal *sig, const int j, const int npix_x,
-                          const int npix_y, SigReal *img, const int nimgs,
-                          const bool signal_first) {
+                          SigReal *img, const int nimgs) {
 
   /* Get this row's weights. */
   const double *row = weights.data() + (size_t)j * npix_x;
 
-  /* Are the images laid out signal by signal? If so we add the row to one
-   * image at a time. */
-  if (signal_first) {
-    const size_t npix = (size_t)npix_x * npix_y;
-    for (int nimg = 0; nimg < nimgs; nimg++) {
-      SigReal *out = img + (size_t)nimg * npix + (size_t)j * npix_x;
-      for (int i = 0; i < npix_x; i++) {
-        out[i] += static_cast<SigReal>(row[i] * sig[nimg]);
-      }
-    }
-    return;
-  }
-
-  /* Otherwise every signal of a pixel sits together. */
+  /* Add each pixel's light to every image (every signal of a pixel sits
+   * together). */
   for (int i = 0; i < npix_x; i++) {
     const double w = row[i];
     if (w == 0.0) continue;
@@ -735,8 +719,6 @@ static void add_pixel_row(const std::vector<double> &weights,
  * @param tol: The relative tolerance of each pixel's integral.
  * @param img: The images to be populated.
  * @param nimgs: The number of images to populate.
- * @param signal_first: Whether the images are laid out signal by signal
- *                      rather than pixel by pixel.
  * @param nthreads: The number of threads to use.
  * @return The number of populations emitting something with no light to
  *         image.
@@ -746,8 +728,7 @@ template <typename SigReal>
 static int populate_parametric_images_parallel(
     const double *profiles, const SigReal *signals, const double res,
     const int npix_x, const int npix_y, const int npop, const double tol,
-    SigReal *img, const int nimgs, const bool signal_first,
-    const int nthreads) {
+    SigReal *img, const int nimgs, const int nthreads) {
 
   /* Scratch space shared by every population. */
   std::vector<double> centres((size_t)(npix_x + 4) * (npix_y + 4));
@@ -795,7 +776,7 @@ static int populate_parametric_images_parallel(
     /* Add this population's light times its signal to every image. */
 #pragma omp parallel for num_threads(nthreads) schedule(static)
     for (int j = 0; j < npix_y; j++) {
-      add_pixel_row(weights, sig, j, npix_x, npix_y, img, nimgs, signal_first);
+      add_pixel_row(weights, sig, j, npix_x, img, nimgs);
     }
   }
 
@@ -821,8 +802,6 @@ static int populate_parametric_images_parallel(
  * @param tol: The relative tolerance of each pixel's integral.
  * @param img: The images to be populated.
  * @param nimgs: The number of images to populate.
- * @param signal_first: Whether the images are laid out signal by signal
- *                      rather than pixel by pixel.
  * @return The number of populations emitting something with no light to
  *         image.
  */
@@ -830,7 +809,7 @@ template <typename SigReal>
 static int populate_parametric_images_serial(
     const double *profiles, const SigReal *signals, const double res,
     const int npix_x, const int npix_y, const int npop, const double tol,
-    SigReal *img, const int nimgs, const bool signal_first) {
+    SigReal *img, const int nimgs) {
 
   /* Scratch space shared by every population. */
   std::vector<double> centres((size_t)(npix_x + 4) * (npix_y + 4));
@@ -874,7 +853,7 @@ static int populate_parametric_images_serial(
 
     /* Add this population's light times its signal to every image. */
     for (int j = 0; j < npix_y; j++) {
-      add_pixel_row(weights, sig, j, npix_x, npix_y, img, nimgs, signal_first);
+      add_pixel_row(weights, sig, j, npix_x, img, nimgs);
     }
   }
 
@@ -899,8 +878,6 @@ static int populate_parametric_images_serial(
  * @param tol: The relative tolerance of each pixel's integral.
  * @param img: The images to be populated.
  * @param nimgs: The number of images to populate.
- * @param signal_first: Whether the images are laid out signal by signal
- *                      rather than pixel by pixel.
  * @param nthreads: The number of threads to use.
  * @return The number of populations emitting something with no light to
  *         image.
@@ -911,7 +888,6 @@ static int populate_parametric_images(const double *profiles,
                                       const int npix_x, const int npix_y,
                                       const int npop, const double tol,
                                       SigReal *img, const int nimgs,
-                                      const bool signal_first,
                                       const int nthreads) {
   tic("populate_parametric_images");
 
@@ -924,22 +900,20 @@ static int populate_parametric_images(const double *profiles,
     /* Populate the images in parallel. */
     nlost = populate_parametric_images_parallel(profiles, signals, res, npix_x,
                                                 npix_y, npop, tol, img, nimgs,
-                                                signal_first, nthreads);
+                                                nthreads);
 
   } else {
 
     /* With a single thread call the serial version. */
     nlost = populate_parametric_images_serial(profiles, signals, res, npix_x,
-                                              npix_y, npop, tol, img, nimgs,
-                                              signal_first);
+                                              npix_y, npop, tol, img, nimgs);
   }
 #else
   (void)nthreads;
 
   /* If we don't have OpenMP call the serial version. */
-  nlost =
-      populate_parametric_images_serial(profiles, signals, res, npix_x, npix_y,
-                                        npop, tol, img, nimgs, signal_first);
+  nlost = populate_parametric_images_serial(profiles, signals, res, npix_x,
+                                            npix_y, npop, tol, img, nimgs);
 #endif
 
   toc("populate_parametric_images");
@@ -963,11 +937,7 @@ static int populate_parametric_images(const double *profiles,
  * @param npix_y: The number of pixels along the y axis.
  * @param tol: The relative tolerance of each pixel's integral.
  * @param nthreads: The number of threads to use.
- * @param signal_first: Whether the images are laid out signal by signal,
- *                      (nimgs, npix_y, npix_x), rather than pixel by
- *                      pixel, (npix_y, npix_x, nimgs).
- * @return The (npix_y, npix_x, nimgs) images, or (nimgs, npix_y, npix_x) if
- *         signal_first.
+ * @return The (npix_y, npix_x, nimgs) images.
  */
 PyObject *make_parametric_images(PyObject *self, PyObject *args) {
 
@@ -980,11 +950,11 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
   (void)self;
 
   double res, tol;
-  int npix_x, npix_y, nthreads, signal_first;
+  int npix_x, npix_y, nthreads;
   PyArrayObject *np_profiles, *np_signals;
 
-  if (!PyArg_ParseTuple(args, "OOdiidii", &np_profiles, &np_signals, &res,
-                        &npix_x, &npix_y, &tol, &nthreads, &signal_first))
+  if (!PyArg_ParseTuple(args, "OOdiidi", &np_profiles, &np_signals, &res,
+                        &npix_x, &npix_y, &tol, &nthreads))
     return NULL;
 
   /* We need a row of parameters for each population... */
@@ -1009,10 +979,12 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
     return NULL;
   }
 
-  /* ... and an image with some pixels. */
-  if (npix_x <= 0 || npix_y <= 0 || !(res > 0.0)) {
+  /* ... and an image (with no pixels it is just left empty, e.g. a field
+   * of view smaller than a pixel). */
+  if (npix_x < 0 || npix_y < 0 || !(res > 0.0)) {
     PyErr_SetString(PyExc_ValueError,
-                    "The image needs a positive resolution and size.");
+                    "The image needs a positive resolution and can't have a "
+                    "negative size.");
     return NULL;
   }
 
@@ -1024,16 +996,9 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
 
   toc("make_parametric_images.extract_python_data");
 
-  /* The images are laid out with the signal axis first or last. */
-  npy_intp np_img_dims[3] = {npix_y, npix_x, nimgs};
-  if (signal_first) {
-    np_img_dims[0] = nimgs;
-    np_img_dims[1] = npix_y;
-    np_img_dims[2] = npix_x;
-  }
-
   /* Allocate the images at the signal dtype and populate them. Accumulation
    * happens in double internally. */
+  npy_intp np_img_dims[3] = {npix_y, npix_x, nimgs};
   int nlost = 0;
   PyObject *result = dispatch_float(sig_typenum, [&](auto s) -> PyObject * {
     using SigReal = decltype(s);
@@ -1057,7 +1022,7 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
     Py_BEGIN_ALLOW_THREADS;
     nlost = populate_parametric_images<SigReal>(profiles, signals, res, npix_x,
                                                 npix_y, npop, tol, img, nimgs,
-                                                (bool)signal_first, nthreads);
+                                                nthreads);
     Py_END_ALLOW_THREADS;
 
     return Py_BuildValue("N", np_img);

@@ -20,8 +20,12 @@ from unyt import angstrom
 
 from synthesizer import exceptions
 from synthesizer.imaging.extensions.image import make_img
+from synthesizer.imaging.extensions.parametric_image import (
+    make_parametric_images,
+)
 from synthesizer.imaging.image_generators import (
-    _has_population_morphology,
+    IMAGE_TOLERANCE,
+    _get_image_rows,
     _prepare_component_image_labels,
     _prepare_galaxy_image_labels,
     _standardize_imaging_units,
@@ -383,14 +387,115 @@ def _generate_ifu_particle_smoothed(
     return ifu
 
 
+@timed("_generate_ifu_population_smoothed")
+def _generate_ifu_population_smoothed(
+    ifu,
+    sed,
+    quantity,
+    morphology,
+    nthreads,
+):
+    """Generate a smoothed IFU for the populations of a parametric emitter.
+
+    This is the parametric parallel of _generate_ifu_particle_smoothed, with
+    the profile of each population standing in for the coordinates and
+    smoothing lengths of each particle.
+
+    Args:
+        ifu (SpectralCube):
+            The SpectralCube object to populate with the ifu.
+        sed (Sed):
+            The Sed containing the spectra to sort into the IFU. For a
+            parametric emitter this should be a spectrum per population,
+            i.e. a 2D array of spectra with shape (Npop, Nlam), or a single
+            integrated spectrum for a single population.
+        quantity (str):
+            The quantity to use for the spectra. This can be any valid
+            spectra quantity on an Sed object, e.g. 'lnu', 'fnu', 'luminosity',
+            'flux', etc.
+        morphology (MorphologyBase):
+            The morphology of the populations. These will be converted to
+            the image resolution units.
+        nthreads (int):
+            The number of threads to use when smoothing the image.
+
+    Returns:
+        SpectralCube: The smoothed IFU.
+    """
+    with timer("_generate_ifu_population_smoothed.setup"):
+        # Sample the spectra onto the wavelength grid
+        sed = _resample_sed_onto_ifu(sed, ifu, quantity)
+
+        # Store the Sed and quantity
+        ifu.sed = sed
+        ifu.quantity = quantity
+
+        # Get the spectra we will be sorting into the spectral cube
+        spectra = getattr(sed, quantity, None)
+
+        # Stop early if the requested spectral quantity is unavailable
+        if spectra is None:
+            raise exceptions.MissingSpectraType(
+                f"Can't make an image for {quantity},"
+                " it does not exist in the Sed."
+            )
+
+        # Strip off and store the units on the spectra for later
+        ifu.units = spectra.units
+        spectra = np.ascontiguousarray(spectra.ndview)
+
+        # Get the profile of each population in the image's units (None if
+        # the extension doesn't know one of them, e.g. a user's own profile)
+        profiles = _get_image_rows(morphology, ifu.resolution)
+        npop = (
+            len(profiles)
+            if profiles is not None
+            else getattr(morphology, "npop", 1)
+        )
+
+        # Ensure the spectra is 2D with a spectra per population (spectra of
+        # populations sharing a single morphology just sum)
+        if spectra.ndim == 2 and npop == 1:
+            spectra = spectra.sum(axis=0)
+        spectra = spectra.reshape(-1, sed.nlam)
+
+        # Reject spectra that do not match the morphology's populations
+        if spectra.shape[0] != npop:
+            raise exceptions.InconsistentArguments(
+                "Spectra and morphology must describe the same number of "
+                f"populations for an IFU (got {spectra.shape[0]} and "
+                f"{npop}). Did you forget to use a per_population model?"
+            )
+
+        # Get some IFU properties we'll need
+        res = ifu.resolution.value
+
+    # Generate the smoothed IFU from the prepared population inputs
+    if profiles is not None:
+        ifu.arr = make_parametric_images(
+            np.ascontiguousarray(profiles, dtype=np.float64),
+            spectra,
+            res,
+            ifu.npix[0],
+            ifu.npix[1],
+            IMAGE_TOLERANCE,
+            nthreads,
+        )
+    else:
+        # Profiles the extension doesn't know are sampled by the morphology
+        ifu.arr = morphology.get_weighted_density_grid(
+            ifu.resolution, ifu.npix, spectra, nthreads=nthreads
+        )
+
+    return ifu
+
+
 @timed("_generate_ifu_parametric_smoothed")
 def _generate_ifu_parametric_smoothed(
     ifu,
     sed,
     quantity,
     density_grid,
-    morphology=None,
-    nthreads=1,
 ):
     """Generate a smoothed IFU for a parametric emitter.
 
@@ -405,13 +510,7 @@ def _generate_ifu_parametric_smoothed(
             spectra quantity on an Sed object, e.g. 'lnu', 'fnu', 'luminosity',
             'flux', etc.
         density_grid (unyt_array of float):
-            The density grid to be smoothed over (ignored if morphology is
-            given).
-        morphology (PopulationMorphology):
-            The morphology of each population, for an emitter whose
-            populations have their own spatial distributions, or None.
-        nthreads (int):
-            The number of threads to use.
+            The density grid to be smoothed over.
     """
     # Sample the spectra onto the wavelength grid if we need to
     sed = _resample_sed_onto_ifu(sed, ifu, quantity)
@@ -434,24 +533,9 @@ def _generate_ifu_parametric_smoothed(
     ifu.units = spectra.units
     spectra = spectra.value
 
-    # Each population has its own spatial distribution, so the cube is the
-    # sum of each population's density grid times its spectrum
-    if morphology is not None:
-        if spectra.ndim != 2:
-            raise exceptions.InconsistentArguments(
-                "A parametric IFU with a morphology per population needs the "
-                "spectra of each population (use a per_population model)."
-            )
-        ifu.arr = morphology.get_weighted_density_grid(
-            ifu.resolution, ifu.npix, spectra, nthreads=nthreads
-        )
-        return ifu
+    # Ensure the spectra is integrated, i.e. 1D
 
-    # Spectra of each population sharing one morphology just sum
-    if spectra.ndim == 2:
-        spectra = spectra.sum(axis=0)
-
-    # Reject anything else on the parametric IFU path
+    # Reject per-particle spectra on the parametric IFU path
     if spectra.ndim != 1:
         raise exceptions.InconsistentArguments(
             "Spectra must be a 1D array for a parametric IFU"
@@ -626,23 +710,13 @@ def _generate_ifu_generic(
         )
 
     elif img_type == "smoothed":
-        # Route parametric cubes through the density-grid IFU backend
-        if _has_population_morphology(emitter):
-            return _generate_ifu_parametric_smoothed(
-                ifu,
-                sed=sed,
-                quantity=quantity,
-                density_grid=None,
-                morphology=emitter.morphology,
-                nthreads=nthreads,
-            )
-        return _generate_ifu_parametric_smoothed(
+        # Route parametric cubes through the shared population IFU backend
+        return _generate_ifu_population_smoothed(
             ifu,
             sed=sed,
             quantity=quantity,
-            density_grid=emitter.morphology.get_density_grid(
-                ifu.resolution, ifu.npix, nthreads=nthreads
-            ),
+            morphology=emitter.morphology,
+            nthreads=nthreads,
         )
     else:
         # Reject any unsupported cube-generation mode explicitly

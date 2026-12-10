@@ -280,6 +280,46 @@ class MorphologyBase(ABC):
             return density_grid / total_in_fov
         return density_grid * resolution.value**2 / total
 
+    def get_weighted_density_grid(self, resolution, npix, signals, nthreads=1):
+        """Get the density grid times the signal of the population.
+
+        A single morphology describes a single population, see
+        PopulationMorphology for morphologies describing several.
+
+        Args:
+            resolution (unyt_quantity):
+                The resolution of the grid.
+            npix (tuple, int):
+                The number of pixels in each dimension.
+            signals (np.ndarray):
+                The signal of the population, with shape (1, ...). Any
+                trailing axes (e.g. wavelength) are kept in the result.
+            nthreads (int):
+                The number of threads to use.
+
+        Returns:
+            np.ndarray:
+                The weighted density grid with shape (npix[1], npix[0], ...).
+
+        Raises:
+            InconsistentArguments:
+                If there are signals for more than one population.
+        """
+        # We only describe a single population
+        signals = np.asarray(signals)
+        if len(signals) != 1:
+            raise exceptions.InconsistentArguments(
+                f"{self.__class__.__name__} describes a single population "
+                f"but got signals for {len(signals)}."
+            )
+
+        # Spread the signal over the density grid
+        density = self.get_density_grid(resolution, npix, nthreads=nthreads)
+        return (
+            density.reshape(density.shape + (1,) * (signals.ndim - 1))
+            * signals[0]
+        )
+
     def __str__(self):
         """Return a summary of the morphology.
 
@@ -1397,9 +1437,7 @@ class PopulationMorphology(MorphologyBase):
         )
 
     @abstractmethod
-    def get_weighted_density_grid(
-        self, resolution, npix, signals, nthreads=1, signal_first=False
-    ):
+    def get_weighted_density_grid(self, resolution, npix, signals, nthreads=1):
         """Get the sum of each population's density grid times its signal.
 
         Args:
@@ -1412,15 +1450,10 @@ class PopulationMorphology(MorphologyBase):
                 trailing axes (e.g. wavelength) are kept in the result.
             nthreads (int):
                 The number of threads to use.
-            signal_first (bool):
-                Whether the signal axes come before the image axes in the
-                result (so each signal's image is contiguous) rather than
-                after them.
 
         Returns:
             np.ndarray:
-                The weighted density grid with shape (npix[1], npix[0], ...),
-                or (..., npix[1], npix[0]) if signal_first.
+                The weighted density grid with shape (npix[1], npix[0], ...).
         """
         pass
 
@@ -1490,9 +1523,7 @@ class PerPopulation(PopulationMorphology):
             f"Population {index} doesn't exist ({self.npop} populations)."
         )
 
-    def get_weighted_density_grid(
-        self, resolution, npix, signals, nthreads=1, signal_first=False
-    ):
+    def get_weighted_density_grid(self, resolution, npix, signals, nthreads=1):
         """Get the sum of each population's density grid times its signal.
 
         When the imaging extension knows every population's profile all the
@@ -1507,21 +1538,17 @@ class PerPopulation(PopulationMorphology):
                 The signal of each population, with shape (npop, ...).
             nthreads (int):
                 The number of threads to use.
-            signal_first (bool):
-                Whether the signal axes come before the image axes in the
-                result rather than after them.
 
         Returns:
             np.ndarray:
-                The weighted density grid with shape (npix[1], npix[0], ...),
-                or (..., npix[1], npix[0]) if signal_first.
+                The weighted density grid with shape (npix[1], npix[0], ...).
         """
         # Image every population at once if the extension knows them all
         signals = self._check_signals(signals)
         rows = _get_image_rows(self, resolution)
         if rows is not None:
             return _make_parametric_images(
-                rows, signals, resolution, npix, nthreads, signal_first
+                rows, signals, resolution, npix, nthreads
             )
 
         # Otherwise add up each morphology's populations in turn
@@ -1530,28 +1557,9 @@ class PerPopulation(PopulationMorphology):
         for morphology, count in zip(self.morphologies, self._counts):
             group = signals[start : start + count]
             start += count
-            if isinstance(morphology, PopulationMorphology):
-                contribution = morphology.get_weighted_density_grid(
-                    resolution,
-                    npix,
-                    group,
-                    nthreads=nthreads,
-                    signal_first=signal_first,
-                )
-            else:
-                density = morphology.get_density_grid(
-                    resolution, npix, nthreads=nthreads
-                )
-
-                # Put the signal axes before or after the image's
-                contribution = (
-                    group[0].reshape(group.shape[1:] + (1, 1)) * density
-                    if signal_first
-                    else density.reshape(
-                        density.shape + (1,) * (group.ndim - 1)
-                    )
-                    * group[0]
-                )
+            contribution = morphology.get_weighted_density_grid(
+                resolution, npix, group, nthreads=nthreads
+            )
             out = contribution if out is None else out + contribution
         return out
 
@@ -1627,7 +1635,6 @@ class Annuli(PopulationMorphology):
         signals,
         supersample=None,
         nthreads=1,
-        signal_first=False,
     ):
         """Get the sum of each annulus' density grid times its signal.
 
@@ -1651,14 +1658,10 @@ class Annuli(PopulationMorphology):
                 DEFAULT_SUPERSAMPLE).
             nthreads (int):
                 The number of threads to use.
-            signal_first (bool):
-                Whether the signal axes come before the image axes in the
-                result rather than after them.
 
         Returns:
             np.ndarray:
-                The weighted density grid with shape (npix[1], npix[0], ...),
-                or (..., npix[1], npix[0]) if signal_first.
+                The weighted density grid with shape (npix[1], npix[0], ...).
         """
         # Fall back on the default sampling
         if supersample is None:
@@ -1670,7 +1673,7 @@ class Annuli(PopulationMorphology):
         rows = _get_image_rows(self, resolution)
         if rows is not None:
             return _make_parametric_images(
-                rows, signals, resolution, npix, nthreads, signal_first
+                rows, signals, resolution, npix, nthreads
             )
 
         # Integrate the profile over the part of each pixel in each annulus
@@ -1700,9 +1703,9 @@ class Annuli(PopulationMorphology):
         weights = weights.reshape(npixels, self.npop) / len(offsets)
 
         # Normalise each annulus over its own pixels
-        return self._sum_annuli(weights, signals, npix, signal_first)
+        return self._sum_annuli(weights, signals, npix)
 
-    def _sum_annuli(self, weights, signals, npix, signal_first=False):
+    def _sum_annuli(self, weights, signals, npix):
         """Sum each annulus' normalised light times its signal.
 
         Args:
@@ -1712,14 +1715,10 @@ class Annuli(PopulationMorphology):
                 The signal of each annulus, with shape (npop, ...).
             npix (tuple, int):
                 The number of pixels in each dimension.
-            signal_first (bool):
-                Whether the signal axes come before the image axes in the
-                result rather than after them.
 
         Returns:
             np.ndarray:
-                The weighted density grid with shape (npix[1], npix[0], ...),
-                or (..., npix[1], npix[0]) if signal_first.
+                The weighted density grid with shape (npix[1], npix[0], ...).
         """
         # Annuli emitting something but covering no samples are lost
         norm = np.sum(weights, axis=0)
@@ -1738,11 +1737,7 @@ class Annuli(PopulationMorphology):
         )
         scale[norm <= 0] = 0.0
 
-        # Sum each annulus' signal over the pixels it covers (with the
-        # signal axes before or after the image's)
+        # Sum each annulus' signal over the pixels it covers
         scale = scale.reshape(self.npop, -1)
-        if signal_first:
-            out = scale.T @ weights.T
-            return out.reshape(signals.shape[1:] + (npix[1], npix[0]))
         out = weights @ scale
         return out.reshape((npix[1], npix[0]) + signals.shape[1:])
