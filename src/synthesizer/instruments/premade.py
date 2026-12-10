@@ -26,7 +26,7 @@ The premade instruments are:
     - HST/ACS_WFC
     - Euclid/NISP
     - Euclid/VIS
-    - Roman/WFI
+    - Roman/WFI (imaging)
     - Spitzer/IRAC
     - WISE
     - Rubin/LSSTCam
@@ -104,7 +104,7 @@ __all__ = [
     "EuclidNISP",
     "EuclidVIS",
     "Euclid",
-    "RomanWFI",
+    "RomanWFIImager",
     "SpitzerIRAC",
     "WISE",
     "RubinLSSTCam",
@@ -2636,10 +2636,10 @@ class EuclidVIS(PhotometricImager):
         )
 
 
-class RomanWFI(PhotometricImager):
-    """A class containing the properties of Roman's Wide Field Instrument.
+class RomanWFIImager(PhotometricImager):
+    """A class containing the imaging mode of Roman's Wide Field Instrument.
 
-    Default label: "Roman.WFI"
+    Default label: "Roman.WFI.Imager"
 
     Resolution: 0.11"
 
@@ -2658,7 +2658,7 @@ class RomanWFI(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/Roman_WFI.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/Roman_WFIImager.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -2674,7 +2674,7 @@ class RomanWFI(PhotometricImager):
 
     def __init__(
         self,
-        label="Roman.WFI",
+        label="Roman.WFI.Imager",
         filter_lams=None,
         depth=None,
         depth_app_radius=None,
@@ -2684,11 +2684,11 @@ class RomanWFI(PhotometricImager):
         filter_subset=(),
         **kwargs,
     ):
-        """Initialise the Roman WFI instrument.
+        """Initialise the Roman WFI imager.
 
         Args:
             label (str):
-                The label of the instrument. Default is "Roman.WFI".
+                The label of the instrument. Default is "Roman.WFI.Imager".
             filter_lams (unyt_array):
                 An optional wavelength array to resample the filter
                 transmission curves to. This should be a unyt array. Default
@@ -4141,7 +4141,7 @@ for _cached_premade_class in (
     HSTACSWFC,
     EuclidNISP,
     EuclidVIS,
-    RomanWFI,
+    RomanWFIImager,
     SpitzerIRAC,
     WISE,
 ):

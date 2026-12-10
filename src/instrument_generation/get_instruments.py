@@ -48,7 +48,7 @@ from synthesizer.instruments import (
     JWSTNIRCamNarrow,
     JWSTNIRCamWide,
     JWSTNIRISSImager,
-    RomanWFI,
+    RomanWFIImager,
     SpitzerIRAC,
 )
 
@@ -227,7 +227,7 @@ def make_and_write_roman_wfi():
     # First create the PSFs for all the WFI filters
     psfs = {}
     wfi = stpsf.WFI()
-    for wfi_filt in RomanWFI.available_filters:
+    for wfi_filt in RomanWFIImager.available_filters:
         print(f"Generating PSF for {wfi_filt}")
         wfi.filter = wfi_filt.split(".")[-1]
 
@@ -240,10 +240,10 @@ def make_and_write_roman_wfi():
         psfs[wfi_filt] = psf[0].data / psf[0].data.sum()
 
     # Now create the WFI instrument with the PSFs
-    wfi_inst = RomanWFI(psfs=psfs, psf_resample_factor=2)
+    wfi_inst = RomanWFIImager(psfs=psfs, psf_resample_factor=2)
 
     # Finally we can write the instrument to disk.
-    _write_cached_instrument(wfi_inst, RomanWFI)
+    _write_cached_instrument(wfi_inst, RomanWFIImager)
 
 
 def make_and_write_spitzer_irac():
