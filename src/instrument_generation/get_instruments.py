@@ -10,14 +10,21 @@ telescope specific). These include:
 
     - stpsf (For JWST and Roman PSFs)
 
+The Spitzer and WISE PSFs are downloaded from IRSA.
+
 Example usage:
     python get_instruments.py
 """
 
+import io
+import tarfile
+import urllib.request
 from pathlib import Path
 
 import h5py
+import numpy as np
 import stpsf
+from astropy.io import fits
 
 from synthesizer.instruments import (
     HSTACSWFC,
@@ -25,6 +32,7 @@ from synthesizer.instruments import (
     HSTWFC3UVIS,
     JWSTMIRI,
     JWSTNIRISS,
+    WISE,
     EuclidNISP,
     EuclidVIS,
     HSTACSWFCMedium,
@@ -41,6 +49,17 @@ from synthesizer.instruments import (
     JWSTNIRCamNarrow,
     JWSTNIRCamWide,
     RomanWFI,
+    SpitzerIRAC,
+)
+
+# Define where IRSA serves the Spitzer IRAC PRFs and WISE Atlas image PSFs
+IRAC_PRF_URL = (
+    "https://irsa.ipac.caltech.edu/data/SPITZER/docs/irac/calibrationfiles/"
+    "psfprf/070131_prfs.tar"
+)
+WISE_PSF_URL = (
+    "https://irsa.ipac.caltech.edu/data/WISE/docs/release/All-Sky/expsup/"
+    "figures/PSF_{band}.V4.fits"
 )
 
 # Get the cache file location
@@ -67,6 +86,26 @@ def _write_cached_instrument(inst, inst_cls):
     # Serialise the cached instrument into its canonical HDF5 location.
     with h5py.File(cache_path, "w") as hdf:
         inst.to_hdf5(hdf)
+
+
+def _cut_psf_around_peak(psf, half_width):
+    """Cut a square out of a PSF with the peak in the central pixel.
+
+    Args:
+        psf (np.ndarray): The PSF image.
+        half_width (int): The number of pixels to keep either side of the
+            peak.
+
+    Returns:
+        np.ndarray: The cut out PSF with a width of 2 * half_width + 1.
+    """
+    # Find the peak of the PSF
+    row, col = np.unravel_index(np.argmax(psf), psf.shape)
+
+    return psf[
+        row - half_width : row + half_width + 1,
+        col - half_width : col + half_width + 1,
+    ]
 
 
 def make_and_write_jwst_nircam():
@@ -189,6 +228,83 @@ def make_and_write_roman_wfi():
     _write_cached_instrument(wfi_inst, RomanWFI)
 
 
+def make_and_write_spitzer_irac():
+    """Generate the Spitzer IRAC instrument cache file.
+
+    This will generate the IRAC instrument cache file with all filters and
+    PRFs.
+
+    The PRFs are the cryogenic array centre PRFs provided by IRSA, which are
+    sampled at 1/5 of a native pixel.
+    """
+    # Download the archive of PRFs
+    print(f"Downloading {IRAC_PRF_URL}")
+    with urllib.request.urlopen(IRAC_PRF_URL) as response:
+        archive = tarfile.open(fileobj=io.BytesIO(response.read()))
+
+    # Extract the array centre PRF for each channel
+    psfs = {}
+    for irac_filt in SpitzerIRAC.available_filters:
+        channel = irac_filt[-1]
+        prf_file = archive.extractfile(f"./IRAC{channel}_col129_row129.fits")
+        prf = fits.getdata(io.BytesIO(prf_file.read())).astype(np.float64)
+
+        # The peaks are not at the centre of the arrays, so cut out the
+        # largest square we can centre on the peak in every channel
+        prf = _cut_psf_around_peak(prf, 61)
+
+        # The PRFs are not normalised
+        psfs[irac_filt] = prf / prf.sum()
+
+    # Now create the IRAC instrument with the PRFs
+    irac_inst = SpitzerIRAC(psfs=psfs, psf_resample_factor=5)
+
+    # Finally we can write the instrument to disk.
+    _write_cached_instrument(irac_inst, SpitzerIRAC)
+
+
+def make_and_write_wise():
+    """Generate the WISE instrument cache file.
+
+    This will generate the WISE instrument cache file with all filters and
+    PSFs.
+
+    The PSFs are the Atlas image PSFs provided by IRSA, which are sampled at
+    1/5 of an Atlas image pixel. These are well sampled by the Atlas image
+    pixels so we bin them onto those pixels.
+    """
+    psfs = {}
+    for wise_filt in WISE.available_filters:
+        # Download the PSF for this band
+        url = WISE_PSF_URL.format(band=wise_filt.split(".")[-1])
+        print(f"Downloading {url}")
+        with urllib.request.urlopen(url) as response:
+            psf = fits.getdata(io.BytesIO(response.read())).astype(np.float64)
+
+        # Find how many whole Atlas image pixels fit either side of the one
+        # centred on the peak
+        peak = np.unravel_index(np.argmax(psf), psf.shape)
+        npix = min(
+            (edge - 2) // 5
+            for p, n in zip(peak, psf.shape)
+            for edge in (p, n - 1 - p)
+        )
+
+        # Cut out those pixels and sum each block of 5x5 samples
+        psf = _cut_psf_around_peak(psf, 5 * npix + 2)
+        width = 2 * npix + 1
+        psf = psf.reshape(width, 5, width, 5).sum(axis=(1, 3))
+
+        # The PSFs are not normalised
+        psfs[wise_filt] = psf / psf.sum()
+
+    # Now create the WISE instrument with the PSFs
+    wise_inst = WISE(psfs=psfs)
+
+    # Finally we can write the instrument to disk.
+    _write_cached_instrument(wise_inst, WISE)
+
+
 def make_and_write_hst_wfc3_uv():
     """Generate the HST WFC3 UVIS instrument cache file.
 
@@ -282,6 +398,8 @@ if __name__ == "__main__":
     make_and_write_jwst_miri()
     make_and_write_jwst_niriss()
     make_and_write_roman_wfi()
+    make_and_write_spitzer_irac()
+    make_and_write_wise()
     make_and_write_hst_wfc3_uv()
     make_and_write_hst_wfc3_ir()
     make_and_write_hst_acswfc()
