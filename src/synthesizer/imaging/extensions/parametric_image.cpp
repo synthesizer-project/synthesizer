@@ -6,7 +6,9 @@
  * image (e.g. its luminosity in each filter, or its spectrum for a data
  * cube). The image is the sum over populations of each population's light
  * in each pixel, normalised by the profile's (analytic) light within its
- * annulus, times its signal. Light falling outside the image is lost.
+ * annulus, times its signal. Light falling outside the image is lost,
+ * unless a population asks to be normalised by its light within the image
+ * instead (so that all of its signal ends up in the image).
  *
  * Each pixel is integrated to a requested relative tolerance (other than
  * the pixels integrated in shells, which use a fixed number of shells good
@@ -63,6 +65,8 @@ enum ProfileParam {
                  (an outer radius of UNBOUNDED or more is unbounded). */
   P_RHI,      /* */
   P_CUSP,     /* Whether the centre is integrated in shells. */
+  P_IMGNORM,  /* Whether to normalise by the light within the image rather
+                 than the light within the annulus. */
   NPARAMS
 };
 
@@ -159,7 +163,7 @@ static double incomplete_gamma(double a, double x, bool upper) {
 struct Profile {
   int type;
   double x0, y0, cos, sin, q, scale, index, bn, rlo, rhi;
-  bool cusp;
+  bool cusp, image_norm;
 
   /* The profile's (unnormalised) light over the whole plane. */
   double total;
@@ -177,6 +181,7 @@ struct Profile {
     rlo = p[P_RLO];
     rhi = p[P_RHI];
     cusp = p[P_CUSP] != 0.0;
+    image_norm = p[P_IMGNORM] != 0.0;
     if (type == SERSIC) {
       total =
           2.0 * M_PI * index * q * scale * scale *
@@ -670,11 +675,36 @@ static void integrate_pixel_row(const Profile &prof, const int i,
 }
 
 /**
+ * @brief Sum a population's normalised light over a row of pixels.
+ *
+ * @param weights: The population's normalised light in each pixel (row
+ *                 major in x, y).
+ * @param i: The row of pixels.
+ * @param npix_y: The number of pixels along the y axis.
+ * @return The row's normalised light.
+ */
+static double sum_pixel_row(const std::vector<double> &weights, const int i,
+                            const int npix_y) {
+
+  /* Get this row's weights. */
+  const double *row = weights.data() + (size_t)i * npix_y;
+
+  /* Add up the row. */
+  double total = 0.0;
+  for (int j = 0; j < npix_y; j++) {
+    total += row[j];
+  }
+  return total;
+}
+
+/**
  * @brief Add a population's light in a row of pixels to every image.
  *
  * @param weights: The population's normalised light in each pixel (row
  *                 major in x, y).
  * @param sig: The population's signal in each image.
+ * @param scale: A factor to scale the population's light by (one unless it
+ *               is normalised by its light within the image).
  * @param i: The row of pixels.
  * @param npix_y: The number of pixels along the y axis.
  * @param img: The images to be populated.
@@ -682,8 +712,8 @@ static void integrate_pixel_row(const Profile &prof, const int i,
  */
 template <typename SigReal>
 static void add_pixel_row(const std::vector<double> &weights,
-                          const SigReal *sig, const int i, const int npix_y,
-                          SigReal *img, const int nimgs) {
+                          const SigReal *sig, const double scale, const int i,
+                          const int npix_y, SigReal *img, const int nimgs) {
 
   /* Get this row's weights. */
   const double *row = weights.data() + (size_t)i * npix_y;
@@ -691,7 +721,7 @@ static void add_pixel_row(const std::vector<double> &weights,
   /* Add each pixel's light to every image (every signal of a pixel sits
    * together). */
   for (int j = 0; j < npix_y; j++) {
-    const double w = row[j];
+    const double w = row[j] * scale;
     if (w == 0.0) continue;
     SigReal *out = img + ((size_t)i * npix_y + j) * nimgs;
     for (int nimg = 0; nimg < nimgs; nimg++) {
@@ -773,10 +803,30 @@ static int populate_parametric_images_parallel(
       }
     }
 
+    /* Does this population put all of its signal in the image? If so we
+     * normalise by its light within the image (and it is lost if it has
+     * none there). */
+    double scale = 1.0;
+    if (prof.image_norm) {
+      double total = 0.0;
+#pragma omp parallel for num_threads(nthreads) schedule(static) \
+    reduction(+ : total)
+      for (int i = 0; i < npix_x; i++) {
+        total += sum_pixel_row(weights, i, npix_y);
+      }
+      if (!(total > 0.0)) {
+        if (std::any_of(sig, sig + nimgs, [](SigReal v) { return v != 0; })) {
+          nlost++;
+        }
+        continue;
+      }
+      scale = 1.0 / total;
+    }
+
     /* Add this population's light times its signal to every image. */
 #pragma omp parallel for num_threads(nthreads) schedule(static)
     for (int i = 0; i < npix_x; i++) {
-      add_pixel_row(weights, sig, i, npix_y, img, nimgs);
+      add_pixel_row(weights, sig, scale, i, npix_y, img, nimgs);
     }
   }
 
@@ -851,9 +901,27 @@ static int populate_parametric_images_serial(
       }
     }
 
+    /* Does this population put all of its signal in the image? If so we
+     * normalise by its light within the image (and it is lost if it has
+     * none there). */
+    double scale = 1.0;
+    if (prof.image_norm) {
+      double total = 0.0;
+      for (int i = 0; i < npix_x; i++) {
+        total += sum_pixel_row(weights, i, npix_y);
+      }
+      if (!(total > 0.0)) {
+        if (std::any_of(sig, sig + nimgs, [](SigReal v) { return v != 0; })) {
+          nlost++;
+        }
+        continue;
+      }
+      scale = 1.0 / total;
+    }
+
     /* Add this population's light times its signal to every image. */
     for (int i = 0; i < npix_x; i++) {
-      add_pixel_row(weights, sig, i, npix_y, img, nimgs);
+      add_pixel_row(weights, sig, scale, i, npix_y, img, nimgs);
     }
   }
 
@@ -1032,9 +1100,10 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
       PyErr_WarnFormat(PyExc_RuntimeWarning, 1,
                        "%d populations have no light to image, their "
                        "emission will be missing from the image. Either "
-                       "their annulus holds none of their profile's light "
-                       "or their profile has no width along one of its "
-                       "axes (e.g. an ellipticity of 1).",
+                       "their annulus holds none of their profile's light, "
+                       "it doesn't overlap the image or their profile has "
+                       "no width along one of its axes (e.g. an ellipticity "
+                       "of 1).",
                        nlost) < 0) {
     Py_DECREF(result);
     return NULL;

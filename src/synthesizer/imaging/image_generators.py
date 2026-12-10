@@ -63,8 +63,9 @@ _SERSIC, _GAUSSIAN, _POINT = range(3)
     _RLO,
     _RHI,
     _CUSP,
+    _IMGNORM,
     _NPARAMS,
-) = range(13)
+) = range(14)
 
 
 def _has_population_morphology(emitter):
@@ -131,6 +132,28 @@ def _new_image_row(
     return row
 
 
+def _restrict_image_row(row, inner, outer, image_norm=False):
+    """Restrict an imaging extension profile row to an annulus.
+
+    Args:
+        row (np.ndarray): The profile row (see _new_image_row).
+        inner (float): The inner (elliptical) radius of the annulus.
+        outer (float): The outer (elliptical) radius of the annulus (an
+            infinite radius is unbounded).
+        image_norm (bool): Whether the annulus is normalised by its light
+            within the image (so all of its signal ends up in the image)
+            rather than by all of its light.
+
+    Returns:
+        np.ndarray: A copy of the row covering only the annulus.
+    """
+    # The extension can't use infinities, so an unbounded annulus is capped
+    row = row.copy()
+    row[_RLO], row[_RHI] = inner, min(outer, _UNBOUNDED)
+    row[_IMGNORM] = float(image_norm)
+    return row
+
+
 def _get_image_rows(morphology, resolution):
     """Get the imaging extension's profile parameters of a morphology.
 
@@ -169,7 +192,7 @@ def _get_image_rows(morphology, resolution):
         if profile_rows is None or len(profile_rows) != 1:
             return None
 
-        # Get the edges in the units of the image (without any infinities)
+        # Get the edges in the units of the image
         if morphology.radii.units.dimensions != resolution.units.dimensions:
             raise exceptions.InconsistentUnits(
                 f"The annulus radii ({morphology.radii.units}) are "
@@ -178,15 +201,12 @@ def _get_image_rows(morphology, resolution):
         radii = morphology.radii.ndview * get_attr_unit_conversion(
             morphology.radii.units, resolution.units
         )
-        np.minimum(radii, _UNBOUNDED, out=radii)
 
         # Restrict the profile to each annulus in turn
-        rows = []
-        for lo, hi in zip(radii[:-1], radii[1:]):
-            row = profile_rows[0].copy()
-            row[_RLO], row[_RHI] = lo, hi
-            rows.append(row)
-        return rows
+        return [
+            _restrict_image_row(profile_rows[0], lo, hi)
+            for lo, hi in zip(radii[:-1], radii[1:])
+        ]
 
     # Anything else is a single profile, which the extension can only image
     # if it knows it (and a child hasn't changed it)

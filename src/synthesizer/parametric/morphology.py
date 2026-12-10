@@ -33,6 +33,7 @@ from synthesizer.imaging.image_generators import (
     _get_image_rows,
     _make_parametric_images,
     _new_image_row,
+    _restrict_image_row,
 )
 from synthesizer.synth_warnings import deprecation, warn
 from synthesizer.units import accepts, unit_is_compatible
@@ -808,8 +809,75 @@ class Gaussian2DAnnuli(Gaussian2D):
         # passed to get_density_grid (e.g. when imaging)
         self.annulus = annulus
 
-    # The imaging extension can't apply the annulus these mask by
-    _get_image_params = None
+    @accepts(resolution=(kpc, mas))
+    def get_density_grid(self, resolution, npix, nthreads=1, annulus=None):
+        """Get the fraction of the annulus' light falling in each pixel.
+
+        The annulus is integrated over each pixel by the parametric imaging
+        extension and normalised over its own pixels, so all of its light
+        ends up in the image.
+
+        Args:
+            resolution (unyt_quantity):
+                The resolution of the grid.
+            npix (tuple, int):
+                The number of pixels in each dimension.
+            nthreads (int):
+                The number of threads to use.
+            annulus (int):
+                Index of the annulus to be used. Defaults to the annulus
+                given at instantiation.
+
+        Returns:
+            np.ndarray:
+                The fraction of the annulus' light in each pixel.
+        """
+        # Image the annulus on its own with a signal of one
+        rows = [self._get_image_params(resolution, annulus)]
+        return _make_parametric_images(
+            rows, np.ones((1, 1)), resolution, npix, nthreads
+        )[..., 0]
+
+    def _get_image_params(self, resolution, annulus=None):
+        """Get the imaging extension's parameters for an annulus.
+
+        Args:
+            resolution (unyt_quantity): The resolution of the image.
+            annulus (int): Index of the annulus to be used. Defaults to the
+                annulus given at instantiation.
+
+        Returns:
+            np.ndarray: The profile parameters (see _get_image_rows).
+
+        Raises:
+            InconsistentArguments:
+                If there is no (valid) annulus index.
+        """
+        # Fall back on the annulus given at instantiation
+        if annulus is None:
+            annulus = self.annulus
+        if annulus is None:
+            raise exceptions.InconsistentArguments(
+                "No annulus index given. Pass annulus when instantiating the "
+                "morphology or when getting the density grid."
+            )
+
+        # Ensure the annulus index is valid
+        if annulus < 0 or annulus >= self.n_annuli:
+            raise exceptions.InconsistentArguments(
+                f"Invalid annulus index: {annulus}. "
+                f"Must be between 0 and {self.n_annuli - 1}."
+            )
+
+        # Restrict the whole profile to the annulus (these annuli are
+        # normalised over their own pixels, see get_total)
+        edges = _in_units(self.radii[annulus : annulus + 2], resolution.units)
+        return _restrict_image_row(
+            super()._get_image_params(resolution),
+            edges[0],
+            edges[1],
+            image_norm=True,
+        )
 
     def get_total(self, units):
         """Annuli are normalised over their own pixels.
@@ -856,9 +924,7 @@ class Gaussian2DAnnuli(Gaussian2D):
         density_grid, _ = super().compute_density_grid(x, y)
 
         # Compute elliptical radius from (x, y)
-        dx = x - self.x_mean
-        dy = y - self.y_mean
-        radius = np.sqrt(dx**2 + dy**2)
+        radius = self.get_radius(x, y)
 
         # Get the inner and outer radii for the annulus
         inner_radius = self.radii[annulus]
@@ -1280,8 +1346,75 @@ class Sersic2DAnnuli(Sersic2D):
         # passed to get_density_grid (e.g. when imaging)
         self.annulus = annulus
 
-    # The imaging extension can't apply the annulus these mask by
-    _get_image_params = None
+    @accepts(resolution=(kpc, mas))
+    def get_density_grid(self, resolution, npix, nthreads=1, annulus=None):
+        """Get the fraction of the annulus' light falling in each pixel.
+
+        The annulus is integrated over each pixel by the parametric imaging
+        extension and normalised over its own pixels, so all of its light
+        ends up in the image.
+
+        Args:
+            resolution (unyt_quantity):
+                The resolution of the grid.
+            npix (tuple, int):
+                The number of pixels in each dimension.
+            nthreads (int):
+                The number of threads to use.
+            annulus (int):
+                Index of the annulus to be used. Defaults to the annulus
+                given at instantiation.
+
+        Returns:
+            np.ndarray:
+                The fraction of the annulus' light in each pixel.
+        """
+        # Image the annulus on its own with a signal of one
+        rows = [self._get_image_params(resolution, annulus)]
+        return _make_parametric_images(
+            rows, np.ones((1, 1)), resolution, npix, nthreads
+        )[..., 0]
+
+    def _get_image_params(self, resolution, annulus=None):
+        """Get the imaging extension's parameters for an annulus.
+
+        Args:
+            resolution (unyt_quantity): The resolution of the image.
+            annulus (int): Index of the annulus to be used. Defaults to the
+                annulus given at instantiation.
+
+        Returns:
+            np.ndarray: The profile parameters (see _get_image_rows).
+
+        Raises:
+            InconsistentArguments:
+                If there is no (valid) annulus index.
+        """
+        # Fall back on the annulus given at instantiation
+        if annulus is None:
+            annulus = self.annulus
+        if annulus is None:
+            raise exceptions.InconsistentArguments(
+                "No annulus index given. Pass annulus when instantiating the "
+                "morphology or when getting the density grid."
+            )
+
+        # Ensure the annulus index is valid
+        if annulus < 0 or annulus >= self.n_annuli:
+            raise exceptions.InconsistentArguments(
+                f"Invalid annulus index: {annulus}. "
+                f"Must be between 0 and {self.n_annuli - 1}."
+            )
+
+        # Restrict the whole profile to the annulus (these annuli are
+        # normalised over their own pixels, see get_total)
+        edges = _in_units(self.radii[annulus : annulus + 2], resolution.units)
+        return _restrict_image_row(
+            super()._get_image_params(resolution),
+            edges[0],
+            edges[1],
+            image_norm=True,
+        )
 
     def get_total(self, units):
         """Annuli are normalised over their own pixels.

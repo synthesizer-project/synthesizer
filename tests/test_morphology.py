@@ -1076,10 +1076,9 @@ class TestAnnuliFixes:
             s_ann.get_density_grid(RESOLUTION, NPIX)
 
     def test_annulus_imaging(self, test_grid):
-        """Test imaging a Stars with a deprecated annulus morphology raises.
+        """Test a Stars with an annulus morphology can be imaged.
 
-        The imaging extension doesn't know these profiles (Annuli replaces
-        them), so we should be told as much.
+        The annulus image should carry the full luminosity of the Stars.
         """
         filters = FilterCollection(
             tophat_dict={
@@ -1101,14 +1100,16 @@ class TestAnnuliFixes:
         )
         stars.get_spectra(IncidentEmission(test_grid, label="int"))
         stars.get_photo_lnu(filters)
-        with pytest.raises(exceptions.UnimplementedFunctionality):
-            stars.get_images_luminosity(
-                "int",
-                fov=20 * kpc,
-                instrument=Instrument(
-                    "img", filters=filters, resolution=0.1 * kpc
-                ),
-            )
+        imgs = stars.get_images_luminosity(
+            "int",
+            fov=20 * kpc,
+            instrument=Instrument(
+                "img", filters=filters, resolution=0.1 * kpc
+            ),
+        )
+        assert np.isclose(
+            imgs["f1"].arr.sum(), stars.photo_lnu["int"]["f1"].value
+        )
 
 
 class TestPixelGrid:
@@ -1605,14 +1606,14 @@ class TestImagingExtension:
         np.testing.assert_allclose(grid.sum(), 1.0)
 
     def test_nothing_in_the_field_of_view(self):
-        """A sampled profile with no light in the image warns and is empty."""
+        """An annulus with no light in the image warns and is empty."""
         with pytest.warns(FutureWarning):
             annulus = Sersic2DAnnuli(
                 r_eff=1 * kpc,
                 radii=unyt_array([0.0, 1.0, 2.0, 500.0], kpc),
                 annulus=3,
             )
-        with pytest.warns(RuntimeWarning, match="no light in the image"):
+        with pytest.warns(RuntimeWarning, match="no light to image"):
             grid = annulus.get_density_grid(RESOLUTION, NPIX)
         assert np.all(grid == 0)
 
