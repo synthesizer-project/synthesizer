@@ -12,6 +12,7 @@ including:
 - FilterCollection operations (select, find_filter, etc.)
 """
 
+import io
 import tempfile
 from pathlib import Path
 
@@ -1166,3 +1167,81 @@ class TestFilterCollectionEdgeCases:
 
         with pytest.raises(exceptions.InconsistentWavelengths):
             filt._interpolate_wavelength(new_lam=new_lam)
+
+
+class TestSVOEffectiveArea:
+    """Tests for SVO filters defined by an effective area."""
+
+    @staticmethod
+    def _patch_svo(monkeypatch, tmp_path, unit, lam, values):
+        """Make the SVO request return a small table without the network.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): The pytest monkeypatch fixture.
+            tmp_path (pathlib.Path): An empty directory to use as the SVO
+                filter cache.
+            unit (str): The unit SVO reports for the transmission column.
+            lam (np.ndarray): The wavelengths of the table in Angstrom.
+            values (np.ndarray): The values of the transmission column.
+        """
+        # Build the VOTable SVO would return for this filter
+        rows = "".join(
+            f"<TR><TD>{wav}</TD><TD>{val}</TD></TR>"
+            for wav, val in zip(lam, values)
+        )
+        votable = (
+            "<VOTABLE><RESOURCE><TABLE>"
+            '<FIELD name="Wavelength" unit="Angstrom"/>'
+            f'<FIELD name="Transmission" unit="{unit}"/>'
+            f"<DATA><TABLEDATA>{rows}</TABLEDATA></DATA>"
+            "</TABLE></RESOURCE></VOTABLE>"
+        ).encode()
+
+        # Return the table for any request and keep the cache out of the
+        # user's data directory
+        monkeypatch.setattr(
+            "synthesizer.instruments.filters.urllib.request.urlopen",
+            lambda url: io.BytesIO(votable),
+        )
+        monkeypatch.setattr(
+            "synthesizer.instruments.filters.get_svo_filter_cache_dir",
+            lambda: tmp_path,
+        )
+
+    def test_effective_area_is_normalised(self, monkeypatch, tmp_path):
+        """Test an effective area becomes a peak normalised transmission.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): The pytest monkeypatch fixture.
+            tmp_path (pathlib.Path): An empty directory to use as the SVO
+                filter cache.
+        """
+        # Define an effective area in square metres
+        lam = np.array([5000.0, 6000.0, 7000.0, 8000.0])
+        area = np.array([0.0, 1.5, 3.0, 0.0])
+        self._patch_svo(monkeypatch, tmp_path, "m2", lam, area)
+
+        filt = Filter("Roman/WFI.F062")
+
+        # The curve should keep its shape but peak at unity
+        assert np.allclose(filt.original_lam.value, lam)
+        assert np.allclose(filt.original_t, area / 3.0)
+
+        # The cached curve should be the normalised one
+        cached = Filter("Roman/WFI.F062")
+        assert np.allclose(cached.original_t, area / 3.0)
+
+    def test_other_units_still_raise(self, monkeypatch, tmp_path):
+        """Test a column with units that are not an area still raises.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): The pytest monkeypatch fixture.
+            tmp_path (pathlib.Path): An empty directory to use as the SVO
+                filter cache.
+        """
+        # Define a column in a unit we can't interpret
+        lam = np.array([5000.0, 6000.0, 7000.0])
+        self._patch_svo(monkeypatch, tmp_path, "Jy", lam, np.ones(3))
+
+        with pytest.raises(exceptions.SVOTransmissionHasUnits):
+            Filter("Fake/Inst.Band")
