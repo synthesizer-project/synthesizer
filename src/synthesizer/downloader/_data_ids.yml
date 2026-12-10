@@ -59,8 +59,8 @@ InstrumentData:
     dataset: jwst-nircam-narrow
   JWST_NIRCamWide.hdf5:
     dataset: jwst-nircam-wide
-  JWST_NIRISS.hdf5:
-    dataset: jwst-niriss
+  JWST_NIRISSImager.hdf5:
+    dataset: jwst-niriss-imager
   Roman_WFI.hdf5:
     dataset: roman-wfi
   Spitzer_IRAC.hdf5:

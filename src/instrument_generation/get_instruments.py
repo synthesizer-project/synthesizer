@@ -31,7 +31,6 @@ from synthesizer.instruments import (
     HSTWFC3IR,
     HSTWFC3UVIS,
     JWSTMIRI,
-    JWSTNIRISS,
     WISE,
     EuclidNISP,
     EuclidVIS,
@@ -48,6 +47,7 @@ from synthesizer.instruments import (
     JWSTNIRCamMedium,
     JWSTNIRCamNarrow,
     JWSTNIRCamWide,
+    JWSTNIRISSImager,
     RomanWFI,
     SpitzerIRAC,
 )
@@ -196,7 +196,7 @@ def make_and_write_jwst_niriss():
     # First create the PSFs for all the NIRISS filters
     psfs = {}
     niriss = stpsf.NIRISS()
-    for niriss_filt in JWSTNIRISS.available_filters:
+    for niriss_filt in JWSTNIRISSImager.available_filters:
         print(f"Generating PSF for {niriss_filt}")
         niriss.filter = niriss_filt.split(".")[-1]
 
@@ -209,10 +209,10 @@ def make_and_write_jwst_niriss():
         psfs[niriss_filt] = psf[0].data / psf[0].data.sum()
 
     # Now create the NIRISS instrument with the PSFs
-    niriss_inst = JWSTNIRISS(psfs=psfs, psf_resample_factor=2)
+    niriss_inst = JWSTNIRISSImager(psfs=psfs, psf_resample_factor=2)
 
     # Finally we can write the instrument to disk.
-    _write_cached_instrument(niriss_inst, JWSTNIRISS)
+    _write_cached_instrument(niriss_inst, JWSTNIRISSImager)
 
 
 def make_and_write_roman_wfi():

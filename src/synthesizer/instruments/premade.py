@@ -11,7 +11,7 @@ The premade instruments are:
     - JWST/NIRCam.Narrow
     - JWST/NIRCam
     - JWST/MIRI
-    - JWST/NIRISS
+    - JWST/NIRISS (imaging)
     - HST/WFC3.UVIS.Wide
     - HST/WFC3.UVIS.Medium
     - HST/WFC3.UVIS.Narrow
@@ -85,7 +85,7 @@ __all__ = [
     "JWSTNIRCamNarrow",
     "JWSTNIRCam",
     "JWSTMIRI",
-    "JWSTNIRISS",
+    "JWSTNIRISSImager",
     "JWSTNIRSpec",
     "JWST",
     "HSTWFC3UVISWide",
@@ -898,10 +898,10 @@ class JWSTMIRI(PhotometricImager):
         )
 
 
-class JWSTNIRISS(PhotometricImager):
-    """A class containing JWST's NIRISS instrument.
+class JWSTNIRISSImager(PhotometricImager):
+    """A class containing the imaging mode of JWST's NIRISS instrument.
 
-    Default label: "JWST.NIRISS"
+    Default label: "JWST.NIRISS.Imager"
 
     Resolution: 0.066"
 
@@ -928,7 +928,7 @@ class JWSTNIRISS(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRISS.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRISSImager.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -948,7 +948,7 @@ class JWSTNIRISS(PhotometricImager):
 
     def __init__(
         self,
-        label="JWST.NIRISS",
+        label="JWST.NIRISS.Imager",
         filter_lams=None,
         depth=None,
         depth_app_radius=None,
@@ -958,11 +958,11 @@ class JWSTNIRISS(PhotometricImager):
         filter_subset=(),
         **kwargs,
     ):
-        """Initialise the JWST NIRISS instrument.
+        """Initialise the JWST NIRISS imager.
 
         Args:
             label (str):
-                The label of the instrument. Default is "JWST.NIRISS".
+                The label of the instrument. Default is "JWST.NIRISS.Imager".
             filter_lams (unyt_array):
                 An optional wavelength array to resample the filter
                 transmission curves to. This should be a unyt array. Default
@@ -4126,7 +4126,7 @@ for _cached_premade_class in (
     JWSTNIRCamNarrow,
     JWSTNIRCam,
     JWSTMIRI,
-    JWSTNIRISS,
+    JWSTNIRISSImager,
     HSTWFC3UVISWide,
     HSTWFC3UVISMedium,
     HSTWFC3UVISNarrow,
