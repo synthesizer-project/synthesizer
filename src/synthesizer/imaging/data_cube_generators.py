@@ -25,7 +25,7 @@ from synthesizer.imaging.extensions.parametric_image import (
 )
 from synthesizer.imaging.image_generators import (
     IMAGE_TOLERANCE,
-    _get_image_rows,
+    _get_image_profiles,
     _prepare_component_image_labels,
     _prepare_galaxy_image_labels,
     _standardize_imaging_units,
@@ -444,14 +444,9 @@ def _generate_ifu_parametric_smoothed(
         ifu.units = spectra.units
         spectra = np.ascontiguousarray(spectra.ndview)
 
-        # Get the profile of each population in the image's units (None if
-        # the extension doesn't know one of them, e.g. a user's own profile)
-        profiles = _get_image_rows(morphology, ifu.resolution)
-        npop = (
-            len(profiles)
-            if profiles is not None
-            else getattr(morphology, "npop", 1)
-        )
+        # Get the profile of each population in the image's units
+        profiles = _get_image_profiles(morphology, ifu.resolution)
+        npop = profiles.shape[0]
 
         # Ensure the spectra is 2D with a spectra per population (spectra of
         # populations sharing a single morphology just sum)
@@ -471,23 +466,17 @@ def _generate_ifu_parametric_smoothed(
         res = ifu.resolution.value
 
     # Generate the smoothed IFU from the prepared population inputs
-    if profiles is not None:
-        ifu.arr = make_parametric_images(
-            spectra,
-            np.ascontiguousarray(profiles, dtype=np.float64),
-            res,
-            ifu.npix[0],
-            ifu.npix[1],
-            npop,
-            IMAGE_TOLERANCE,
-            sed.nlam,
-            nthreads,
-        )
-    else:
-        # Profiles the extension doesn't know are sampled by the morphology
-        ifu.arr = morphology.get_weighted_density_grid(
-            ifu.resolution, ifu.npix, spectra, nthreads=nthreads
-        )
+    ifu.arr = make_parametric_images(
+        spectra,
+        profiles,
+        res,
+        ifu.npix[0],
+        ifu.npix[1],
+        npop,
+        IMAGE_TOLERANCE,
+        sed.nlam,
+        nthreads,
+    )
 
     return ifu
 

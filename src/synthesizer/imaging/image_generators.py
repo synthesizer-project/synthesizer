@@ -206,6 +206,41 @@ def _get_image_rows(morphology, resolution):
         ) from error
 
 
+def _get_image_profiles(morphology, resolution):
+    """Get the profile of each population for the parametric imaging extension.
+
+    Args:
+        morphology (MorphologyBase):
+            The morphology (a single profile, Annuli or PerPopulation).
+        resolution (unyt_quantity):
+            The resolution of the image (whose units the profiles are in).
+
+    Returns:
+        np.ndarray:
+            The profile parameters of each population, (npop, NPARAMS).
+
+    Raises:
+        UnimplementedFunctionality:
+            If the extension doesn't know one of the profiles.
+        InconsistentUnits:
+            If the morphology can't be converted to the units of the
+            resolution.
+    """
+    # We can only image the profiles the extension knows
+    rows = _get_image_rows(morphology, resolution)
+    if rows is None:
+        raise exceptions.UnimplementedFunctionality(
+            "The parametric imaging extension doesn't know the profile of "
+            f"a {morphology.__class__.__name__} morphology (or of one of "
+            "the morphologies it holds), so we can't make an image of it. "
+            "Sersic2D, Gaussian2D and PointSource are implemented (on their "
+            "own, split into Annuli or combined in a PerPopulation), any "
+            "other profile needs adding to "
+            "synthesizer/imaging/extensions/parametric_image.cpp."
+        )
+    return np.ascontiguousarray(rows, dtype=np.float64)
+
+
 def _make_parametric_images(rows, signals, resolution, npix, nthreads=1):
     """Make the images of populations with the parametric imaging extension.
 
@@ -1096,14 +1131,9 @@ def _generate_image_parametric_smoothed(
         # Avoid cyclic imports
         from synthesizer.imaging import Image
 
-        # Get the profile of each population in the image's units (None if
-        # the extension doesn't know one of them, e.g. a user's own profile)
-        profiles = _get_image_rows(morphology, img.resolution)
-        npop = (
-            len(profiles)
-            if profiles is not None
-            else getattr(morphology, "npop", 1)
-        )
+        # Get the profile of each population in the image's units
+        profiles = _get_image_profiles(morphology, img.resolution)
+        npop = profiles.shape[0]
 
         # Ensure the signal is a 1D array with an entry for each population
         signal = signal.reshape(-1)
@@ -1125,26 +1155,17 @@ def _generate_image_parametric_smoothed(
             signal *= normalisation.value
 
     # Get the (npix_x, npix_y, Nimg) array of images
-    if profiles is not None:
-        imgs_arr = make_parametric_images(
-            np.ascontiguousarray(signal.reshape(npop, 1)),
-            np.ascontiguousarray(profiles, dtype=np.float64),
-            res,
-            img.npix[0],
-            img.npix[1],
-            npop,
-            IMAGE_TOLERANCE,
-            1,
-            nthreads,
-        )
-    else:
-        # Profiles the extension doesn't know are sampled by the morphology
-        imgs_arr = morphology.get_weighted_density_grid(
-            img.resolution,
-            img.npix,
-            np.asarray(signal).reshape(npop, 1),
-            nthreads=nthreads,
-        )
+    imgs_arr = make_parametric_images(
+        np.ascontiguousarray(signal.reshape(npop, 1)),
+        profiles,
+        res,
+        img.npix[0],
+        img.npix[1],
+        npop,
+        IMAGE_TOLERANCE,
+        1,
+        nthreads,
+    )
 
     # Store the image array into the image object
     img.arr = imgs_arr[:, :, 0]
@@ -1212,14 +1233,9 @@ def _generate_images_parametric_smoothed(
         # Avoid cyclic imports
         from synthesizer.imaging import Image
 
-        # Get the profile of each population in the image's units (None if
-        # the extension doesn't know one of them, e.g. a user's own profile)
-        profiles = _get_image_rows(morphology, imgs.resolution)
-        npop = (
-            len(profiles)
-            if profiles is not None
-            else getattr(morphology, "npop", 1)
-        )
+        # Get the profile of each population in the image's units
+        profiles = _get_image_profiles(morphology, imgs.resolution)
+        npop = profiles.shape[0]
 
         # Ensure we have a signal for each label and each population
         if signals.shape[0] != len(labels):
@@ -1253,26 +1269,17 @@ def _generate_images_parametric_smoothed(
         signals = signals.T
 
     # Get the (npix_x, npix_y, Nimg) array of images
-    if profiles is not None:
-        imgs_arr = make_parametric_images(
-            np.ascontiguousarray(signals),
-            np.ascontiguousarray(profiles, dtype=np.float64),
-            res,
-            imgs.npix[0],
-            imgs.npix[1],
-            npop,
-            IMAGE_TOLERANCE,
-            signals.shape[1],
-            nthreads,
-        )
-    else:
-        # Profiles the extension doesn't know are sampled by the morphology
-        imgs_arr = morphology.get_weighted_density_grid(
-            imgs.resolution,
-            imgs.npix,
-            signals.ndview if isinstance(signals, unyt_array) else signals,
-            nthreads=nthreads,
-        )
+    imgs_arr = make_parametric_images(
+        np.ascontiguousarray(signals),
+        profiles,
+        res,
+        imgs.npix[0],
+        imgs.npix[1],
+        npop,
+        IMAGE_TOLERANCE,
+        signals.shape[1],
+        nthreads,
+    )
 
     # Apply units if needs be
     if isinstance(signals, (unyt_quantity, unyt_array)):

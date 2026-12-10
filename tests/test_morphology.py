@@ -1076,9 +1076,10 @@ class TestAnnuliFixes:
             s_ann.get_density_grid(RESOLUTION, NPIX)
 
     def test_annulus_imaging(self, test_grid):
-        """Test a Stars with an annulus morphology can be imaged.
+        """Test imaging a Stars with a deprecated annulus morphology raises.
 
-        The annulus image should carry the full luminosity of the Stars.
+        The imaging extension doesn't know these profiles (Annuli replaces
+        them), so we should be told as much.
         """
         filters = FilterCollection(
             tophat_dict={
@@ -1100,16 +1101,14 @@ class TestAnnuliFixes:
         )
         stars.get_spectra(IncidentEmission(test_grid, label="int"))
         stars.get_photo_lnu(filters)
-        imgs = stars.get_images_luminosity(
-            "int",
-            fov=20 * kpc,
-            instrument=Instrument(
-                "img", filters=filters, resolution=0.1 * kpc
-            ),
-        )
-        assert np.isclose(
-            imgs["f1"].arr.sum(), stars.photo_lnu["int"]["f1"].value
-        )
+        with pytest.raises(exceptions.UnimplementedFunctionality):
+            stars.get_images_luminosity(
+                "int",
+                fov=20 * kpc,
+                instrument=Instrument(
+                    "img", filters=filters, resolution=0.1 * kpc
+                ),
+            )
 
 
 class TestPixelGrid:
