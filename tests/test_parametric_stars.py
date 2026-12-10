@@ -2441,6 +2441,69 @@ class TestPopulationAccessAndImaging:
         total = stars.population_photo_lnu["emergent"]["f1"].ndview.sum()
         assert 0.95 * total < image.sum() < total
 
+    def test_single_annulus_images_without_population_photometry(
+        self, test_grid
+    ):
+        """One annulus taken from a Stars is imaged like any population.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        filters = self._filters(test_grid)
+        imager = Instrument("img", filters=filters, resolution=0.2 * kpc)
+        model = PacmanEmission(test_grid, dust_curve=Calzetti2000())
+        stars = Stars.from_populations(
+            [
+                self._population(
+                    test_grid, SFH.Constant(max_age=(2 + 4 * i) * 1e8 * yr), 0
+                )
+                for i in range(2)
+            ]
+        )
+        stars.morphology = Annuli(
+            Sersic2D(r_eff=3 * kpc, sersic_index=1),
+            np.array([0, 2, np.inf]) * kpc,
+        )
+
+        # The inner annulus is wholly inside the image, so with only the
+        # integrated photometry it should hold all of its light
+        inner = stars[0]
+        inner.get_spectra(model)
+        inner.get_photo_lnu(filters)
+        image = inner.get_images_luminosity(
+            "emergent", fov=30 * kpc, instrument=imager
+        )["f1"].arr
+        np.testing.assert_allclose(
+            image.sum(), inner.photo_lnu["emergent"]["f1"].value, rtol=1e-3
+        )
+
+    def test_population_morphology_needs_population_photometry(
+        self, test_grid
+    ):
+        """Imaging populations without their photometry says what to do.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        filters = self._filters(test_grid)
+        imager = Instrument("img", filters=filters, resolution=0.2 * kpc)
+        model = PacmanEmission(
+            test_grid, dust_curve=Calzetti2000(), per_population=True
+        )
+
+        # Only get the integrated photometry of a bulge and disk
+        stars = Stars.from_populations(self._bulge_and_disk(test_grid))
+        stars.get_spectra(model)
+        stars.get_photo_lnu(filters)
+        with pytest.raises(
+            exceptions.MissingPhotometryType, match="per_population"
+        ):
+            stars.get_images_luminosity(
+                "emergent", fov=20 * kpc, instrument=imager
+            )
+
     def test_annuli_images(self, test_grid):
         """An Annuli image is the sum of each annulus imaged on its own.
 
@@ -2477,7 +2540,7 @@ class TestPopulationAccessAndImaging:
         for i, population in enumerate(populations):
             population.morphology = annuli.get_population_morphology(i)
             population.get_spectra(model)
-            population.get_population_photo_lnu(filters)
+            population.get_photo_lnu(filters)
             expected += population.get_images_luminosity(
                 "emergent", fov=30 * kpc, instrument=imager
             )["f1"].arr

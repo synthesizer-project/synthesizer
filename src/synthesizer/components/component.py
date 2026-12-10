@@ -726,6 +726,16 @@ class Component(ABC):
 
         # Get the images
         for label in generate_labels:
+            # Are we missing the photometry of each population?
+            if label not in photometry_dict and per_population:
+                raise exceptions.MissingPhotometryType(
+                    f"The populations of the {self.component_type} "
+                    "component each have their own morphology, so we need "
+                    f"the photometry of each population for model {label}. "
+                    "Did you forget to use a per_population model and call "
+                    f"get_population_photo_{phot_type}?"
+                )
+
             # If label isn't in the photometry dict raise an exception
             if label not in photometry_dict:
                 available_keys = list(photometry_dict.keys())
@@ -1108,12 +1118,22 @@ class Component(ABC):
         # Get the appropriate lines dict. A parametric component whose
         # populations each have their own morphology needs the lines of each
         # population, like a particle component.
-        if is_param and not _has_population_morphology(self):
+        per_population = is_param and _has_population_morphology(self)
+        if is_param and not per_population:
             lines_dict = self.lines
         else:
             lines_dict = self.particle_lines
 
         for label in generate_labels:
+            # Are we missing the lines of each population?
+            if label not in lines_dict and per_population:
+                raise exceptions.MissingLines(
+                    f"The populations of the {self.component_type} "
+                    "component each have their own morphology, so we need "
+                    f"the lines of each population for model {label}. Did "
+                    "you forget to use a per_population model?"
+                )
+
             if label not in lines_dict:
                 raise exceptions.MissingLines(
                     f"Lines for model {label} not found on the "
