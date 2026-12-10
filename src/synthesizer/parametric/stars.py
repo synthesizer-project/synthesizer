@@ -549,7 +549,7 @@ class Stars(StarsComponent):
             masses *= self.sfzh_normalisation
 
             # now calculate the initial mass
-            self.initial_mass = np.sum(masses) * Msun
+            self.initial_mass = unyt_quantity(np.sum(masses), units="Msun")
 
         elif self.initial_mass is not None:
             self.sfzh_normalisation = self._initial_mass / np.sum(masses)
@@ -558,7 +558,7 @@ class Stars(StarsComponent):
         else:
             # Otherwise calculate the total initial mass by just summing the
             # masses
-            self.initial_mass = np.sum(masses) * Msun
+            self.initial_mass = unyt_quantity(np.sum(masses), units="Msun")
 
         # Store the points defining any further axes, as the ages and
         # metallicities are stored
@@ -2967,6 +2967,14 @@ class Stars(StarsComponent):
             if self.spectra[key]._fnu is not None:
                 self.spectra[key]._fnu *= conversion
 
+            # Any photometry of the unscaled spectra is now stale
+            self.spectra[key].photo_lnu = None
+            self.spectra[key].photo_fnu = None
+
+        # The same goes for the photometry held on the component itself
+        self.photo_lnu = {}
+        self.photo_fnu = {}
+
         # And to the spectra of each population
         for key in self.particle_spectra:
             self.particle_spectra[key]._lnu *= conversion
@@ -3037,6 +3045,14 @@ class Stars(StarsComponent):
             self.spectra[key]._lnu *= conversion
             if self.spectra[key]._fnu is not None:
                 self.spectra[key]._fnu *= conversion
+
+            # Any photometry of the unscaled spectra is now stale
+            self.spectra[key].photo_lnu = None
+            self.spectra[key].photo_fnu = None
+
+        # The same goes for the photometry held on the component itself
+        self.photo_lnu = {}
+        self.photo_fnu = {}
 
         # And to the spectra of each population
         for key in self.particle_spectra:
@@ -3420,7 +3436,7 @@ class Stars(StarsComponent):
         """
         surviving_mass = np.sum(self.calculate_surviving_sfzh(grid))
 
-        return surviving_mass * Msun
+        return unyt_quantity(surviving_mass, units="Msun")
 
     def get_ionising_photon_luminosity(
         self,
@@ -3465,7 +3481,7 @@ class Stars(StarsComponent):
                 The total initial mass formed prior to this age.
         """
         _, masses = self._get_bins_at_earlier_time(age)
-        return np.sum(masses) * Msun
+        return unyt_quantity(np.sum(masses), units="Msun")
 
     @accepts(age=yr)
     def calculate_surviving_mass_at_age(self, age, grid: Grid):
