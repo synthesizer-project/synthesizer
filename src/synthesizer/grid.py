@@ -1757,6 +1757,33 @@ class Grid:
 
         return (np.abs(array - value)).argmin()
 
+    def get_fraction_outside_grid(self, emitter, model=None):
+        """Get the fraction of an emitter outside this grid's axes.
+
+        Attributes outside the grid's axes are clamped onto the grid's edges
+        when the emission is extracted, so their emission is only
+        approximate. This is a one off check of how well the grid covers a
+        set of inputs, see the emitter's own get_fraction_outside_grid for
+        how the fraction is defined.
+
+        Args:
+            emitter (Stars/Gas/BlackHoles/Galaxy):
+                The component (or galaxy) to check against the grid.
+            model (EmissionModel):
+                The emission model, for attributes given as its fixed
+                parameters, or None.
+
+        Returns:
+            float/dict:
+                The fraction of the component outside the grid's axes, or
+                for a galaxy a dictionary of the fraction of each component.
+
+        Raises:
+            MissingAttribute:
+                If the emitter has no value along one of the grid's axes.
+        """
+        return emitter.get_fraction_outside_grid(self, model)
+
     def get_grid_point(self, **kwargs):
         """Identify the nearest grid point for a tuple of values.
 

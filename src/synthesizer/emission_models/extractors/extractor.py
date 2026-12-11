@@ -150,7 +150,7 @@ class Extractor(ABC):
         self._grid = grid
 
     @timed("Extractor.get_emitter_attrs")
-    def get_emitter_attrs(self, emitter, model, do_grid_check):
+    def get_emitter_attrs(self, emitter, model):
         """Get the attributes from the emitter.
 
         Args:
@@ -158,11 +158,6 @@ class Extractor(ABC):
                 The emitter object.
             model (EmissionModel):
                 The emission model object.
-            do_grid_check (bool):
-                Whether to check how many particles lie outside the grid. This
-                is a sanity check that can be used to check the consistency
-                of your particles with the grid. It is False by default
-                because the check is extreme expensive.
 
         Returns:
             tuple
@@ -220,10 +215,6 @@ class Extractor(ABC):
                 v.astype(dtype, copy=False) if v.size == 1 else v
                 for v in extracted
             ]
-
-        # Check if the attributes are outside the grid axes if necessary
-        if do_grid_check:
-            self.check_emitter_attrs(emitter, extracted)
 
         # Also extract the weight variable, at the same precision as the
         # extracted attributes if we have to make unit weights (the extension
@@ -297,40 +288,6 @@ class Extractor(ABC):
             for base in (name, name.replace("log10", ""))
             for alias in (base, depluralize(base), pluralize(base))
         )
-
-    @timed("Extractor.check_emitter_attrs")
-    def check_emitter_attrs(self, emitter, extracted_attrs):
-        """Compute the fraction of emitter attributes outside the grid axes.
-
-        This is by default not run but can be invoked via the do_grid_check
-        argument in the generate_lnu and generate_line methods.
-
-        Args:
-            emitter (Stars/BlackHoles/Gas):
-                The emitter from which the attributes were extracted.
-            extracted_attrs (tuple):
-                The extracted attributes from the emitter.
-        """
-        # Loop over the extracted attributes and check if they are outside the
-        # grid axes, we'll do this by updating a mask for each attribute (a
-        # particle is only inside if it is inside along every axis, and
-        # single values are broadcast to every particle)
-        inside = np.ones(np.broadcast(*extracted_attrs).shape, dtype=bool)
-        for i, (attr, axis) in enumerate(
-            zip(extracted_attrs, self._grid_axes),
-        ):
-            inside &= (attr >= axis.min()) & (attr <= axis.max())
-
-        # Compute the fraction of attributes outside the grid axes
-        frac_outside = 1 - np.sum(inside) / len(inside)
-
-        # Warn the user if the fraction is greater than 0.0
-        if frac_outside > 0.0:
-            warn(
-                f"Found a {emitter.__class__.__name__} with "
-                f"{frac_outside * 100:.2f}% of the attributes outside"
-                " the grid axes.",
-            )
 
     def _spectra_extraction_fits_dtype(self, dtype, emitter, model, **kwargs):
         """Check whether this spectra extraction fits the output dtype.
@@ -425,7 +382,6 @@ class IntegratedParticleExtractor(Extractor):
         lam_mask,
         grid_assignment_method,
         nthreads,
-        do_grid_check,
         out_dtype=None,
     ):
         """Extract the spectra from the grid for the emitter.
@@ -445,11 +401,6 @@ class IntegratedParticleExtractor(Extractor):
             nthreads (int):
                 The number of threads to use in the extraction. If -1 then
                 all available threads will be used.
-            do_grid_check (bool):
-                Whether to check how many particles lie outside the grid. This
-                is a sanity check that can be used to check the consistency
-                of your particles with the grid. It is False by default
-                because the check is extreme expensive.
             out_dtype (np.dtype):
                 Requested floating-point dtype for returned spectra arrays.
 
@@ -479,7 +430,6 @@ class IntegratedParticleExtractor(Extractor):
             extracted, weight = self.get_emitter_attrs(
                 emitter,
                 model,
-                do_grid_check,
             )
 
             # If nthreads is -1 then use all available threads
@@ -544,7 +494,6 @@ class IntegratedParticleExtractor(Extractor):
         lam_mask,
         grid_assignment_method,
         nthreads,
-        do_grid_check,
         out_dtype=None,
     ):
         """Extract the line luminosities from the grid for the emitter.
@@ -564,11 +513,6 @@ class IntegratedParticleExtractor(Extractor):
             nthreads (int):
                 The number of threads to use in the extraction. If -1 then
                 all available threads will be used.
-            do_grid_check (bool):
-                Whether to check how many particles lie outside the grid. This
-                is a sanity check that can be used to check the consistency
-                of your particles with the grid. It is False by default
-                because the check is extreme expensive.
             out_dtype (np.dtype):
                 Requested floating-point dtype for returned spectra arrays.
         """
@@ -605,7 +549,6 @@ class IntegratedParticleExtractor(Extractor):
             extracted, weight = self.get_emitter_attrs(
                 emitter,
                 model,
-                do_grid_check,
             )
 
             # If nthreads is -1 then use all available threads
@@ -705,7 +648,6 @@ class DopplerShiftedParticleExtractor(Extractor):
         lam_mask,
         grid_assignment_method,
         nthreads,
-        do_grid_check,
         out_dtype=None,
     ):
         """Extract the per particle doppler shifted spectra from the grid.
@@ -725,11 +667,6 @@ class DopplerShiftedParticleExtractor(Extractor):
             nthreads (int):
                 The number of threads to use in the extraction. If -1 then
                 all available threads will be used.
-            do_grid_check (bool):
-                Whether to check how many particles lie outside the grid. This
-                is a sanity check that can be used to check the consistency
-                of your particles with the grid. It is False by default
-                because the check is extreme expensive.
             out_dtype (np.dtype):
                 Requested floating-point dtype for returned spectra arrays.
 
@@ -790,7 +727,6 @@ class DopplerShiftedParticleExtractor(Extractor):
             extracted, weight = self.get_emitter_attrs(
                 emitter,
                 model,
-                do_grid_check,
             )
 
             # Get the emitter velocities
@@ -869,7 +805,6 @@ class IntegratedDopplerShiftedParticleExtractor(Extractor):
         lam_mask,
         grid_assignment_method,
         nthreads,
-        do_grid_check,
         out_dtype=None,
     ):
         """Extract the integrated doppler shifted spectra from the grid.
@@ -889,11 +824,6 @@ class IntegratedDopplerShiftedParticleExtractor(Extractor):
             nthreads (int):
                 The number of threads to use in the extraction. If -1 then
                 all available threads will be used.
-            do_grid_check (bool):
-                Whether to check how many particles lie outside the grid. This
-                is a sanity check that can be used to check the consistency
-                of your particles with the grid. It is False by default
-                because the check is extreme expensive.
             out_dtype (np.dtype):
                 Requested floating-point dtype for returned spectra arrays.
 
@@ -926,7 +856,6 @@ class IntegratedDopplerShiftedParticleExtractor(Extractor):
             extracted, weight = self.get_emitter_attrs(
                 emitter,
                 model,
-                do_grid_check,
             )
 
             # Get the emitter velocities
@@ -996,7 +925,6 @@ class ParticleExtractor(Extractor):
         lam_mask,
         grid_assignment_method,
         nthreads,
-        do_grid_check,
         out_dtype=None,
     ):
         """Extract the per particle spectra from the grid.
@@ -1018,11 +946,6 @@ class ParticleExtractor(Extractor):
                 all available threads will be used.
             out_dtype (np.dtype):
                 Requested floating-point dtype for returned spectra arrays.
-            do_grid_check (bool):
-                Whether to check how many particles lie outside the grid. This
-                is a sanity check that can be used to check the consistency
-                of your particles with the grid. It is False by default
-                because the check is extreme expensive.
 
         Returns:
             Sed
@@ -1081,7 +1004,6 @@ class ParticleExtractor(Extractor):
             extracted, weight = self.get_emitter_attrs(
                 emitter,
                 model,
-                do_grid_check,
             )
 
             # If nthreads is -1 then use all available threads
@@ -1175,7 +1097,6 @@ class ParticleExtractor(Extractor):
         lam_mask,
         grid_assignment_method,
         nthreads,
-        do_grid_check,
         out_dtype=None,
     ):
         """Extract the line luminosities from the grid for the emitter.
@@ -1195,11 +1116,6 @@ class ParticleExtractor(Extractor):
             nthreads (int):
                 The number of threads to use in the extraction. If -1 then
                 all available threads will be used.
-            do_grid_check (bool):
-                Whether to check how many particles lie outside the grid. This
-                is a sanity check that can be used to check the consistency
-                of your particles with the grid. It is False by default
-                because the check is extreme expensive.
             out_dtype (np.dtype):
                 Requested floating-point dtype for returned line arrays.
         """
@@ -1279,7 +1195,6 @@ class ParticleExtractor(Extractor):
             extracted, weight = self.get_emitter_attrs(
                 emitter,
                 model,
-                do_grid_check,
             )
 
             # If nthreads is -1 then use all available threads
@@ -1475,7 +1390,6 @@ class IntegratedParametricExtractor(Extractor):
         lam_mask,
         grid_assignment_method,
         nthreads,
-        do_grid_check,
         out_dtype=None,
     ):
         """Extract the integrated spectra from a grid for a parametric emitter.
@@ -1495,11 +1409,6 @@ class IntegratedParametricExtractor(Extractor):
             nthreads (int):
                 The number of threads to use in the extraction. If -1 then
                 all available threads will be used.
-            do_grid_check (bool):
-                Whether to check how many particles lie outside the grid. This
-                is a sanity check that can be used to check the consistency
-                of your particles with the grid. It is False by default
-                because the check is extreme expensive.
             out_dtype (np.dtype):
                 Requested floating-point dtype for returned spectra arrays.
 
@@ -1542,7 +1451,6 @@ class IntegratedParametricExtractor(Extractor):
         lam_mask,
         grid_assignment_method,
         nthreads,
-        do_grid_check,
         out_dtype=None,
     ):
         """Extract the line luminosities from the grid for the emitter.
@@ -1562,11 +1470,6 @@ class IntegratedParametricExtractor(Extractor):
             nthreads (int):
                 The number of threads to use in the extraction. If -1 then
                 all available threads will be used.
-            do_grid_check (bool):
-                Whether to check how many particles lie outside the grid. This
-                is a sanity check that can be used to check the consistency
-                of your particles with the grid. It is False by default
-                because the check is extreme expensive.
             out_dtype (np.dtype):
                 Requested floating-point dtype for returned line arrays.
         """
