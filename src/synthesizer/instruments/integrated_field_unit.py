@@ -3,11 +3,15 @@
 This instrument is designed to hold the attributes required by resolved
 spectroscopy. It extends :class:`SpectroscopicInstrument` with spatial
 resolution, optional PSFs, and noise definitions.
+
+Cube noise uses the noise models of :class:`SpectroscopicInstrument`, with
+each spatial pixel of the cube an independent spectrum.
 """
 
 import h5py
 import numpy as np
 from scipy import signal
+from scipy.interpolate import interp1d
 from unyt import angstrom, arcsecond, kpc, unyt_array, unyt_quantity
 
 from synthesizer import exceptions
@@ -21,6 +25,7 @@ from synthesizer.instruments.utils import (
     read_instrument_attribute,
     write_instrument_attribute,
 )
+from synthesizer.synth_warnings import warn
 from synthesizer.units import accepts, unyt_to_ndview
 from synthesizer.utils.operation_timers import timed
 
@@ -39,17 +44,31 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
             a function of wavelength, in dimensionless units. If a 2D array is
             supplied, every wavelength is assumed to have the same PSF. If
             a 3D array is supplied, the last axis must be the wavelength axis.
+        psf_lam (unyt_array): Input wavelength grid of the PSF slices.
+            Wavelength-dependent PSFs are interpolated onto ``lam`` during
+            initialisation. Defaults to ``lam`` when not explicitly supplied.
         lsfs (array, optional): Normalised line spread function kernels
             with shape (nwave, nkernel), inherited from
             SpectroscopicInstrument. Each row corresponds to a
             wavelength in lam.
+        noise_shape_lam, noise_shape_std, template_on_detector: The noise
+            template settings, inherited from SpectroscopicInstrument.
+        depth_lam, depth_window: Where the depth applies, inherited from
+            SpectroscopicInstrument.
+        depth_app_radius (unyt_quantity, optional): The aperture radius for
+            the depth. If set, depth / snrs is the noise in the aperture and
+            is converted to per pixel; otherwise it is the noise per pixel.
     """
 
     @accepts(
         resolution=(kpc, arcsecond),
         psf_pixel_scale=(kpc, arcsecond),
+        psf_lam=angstrom,
         lam=angstrom,
         depth_app_radius=(kpc, arcsecond),
+        noise_shape_lam=angstrom,
+        depth_lam=angstrom,
+        depth_window=angstrom,
     )
     @timed("IntegratedFieldUnit.__init__")
     def __init__(
@@ -66,6 +85,12 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
         noise_source_maps=None,
         resolving_power=None,
         lsfs=None,
+        psf_lam=None,
+        noise_shape_lam=None,
+        noise_shape_std=None,
+        template_on_detector=True,
+        depth_lam=None,
+        depth_window=None,
     ):
         """Initialise an integrated field unit instrument.
 
@@ -83,17 +108,24 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
             psf_pixel_scale (unyt_quantity, optional): Spatial pixel scale of
                 the supplied PSF kernels. Must have units compatible with the
                 spectral cube resolution.
-            depth (unyt_quantity, optional): The depth of the instrument, in
-                the same units as the image surface brightness.
-            depth_app_radius (unyt_quantity, optional): The aperture radius for
-                the depth measurement, in resolution units.
-            snrs (unyt_quantity, optional): The signal-to-noise ratio of the
-                instrument, in dimensionless units.
-            noise_maps (array, optional): An optional array with noise map as
-                a function of wavelength, in the same units as the image noise.
-                If a 2D array is supplied, every wavelength is assumed to have
-                the same noise map. If a 3D array is supplied, the last axis
-                must be the wavelength axis.
+            psf_lam (unyt_array, optional): Input wavelength grid of the
+                supplied PSF slices. Wavelength-dependent PSFs are
+                interpolated onto ``lam`` during initialisation. Defaults to
+                ``lam``.
+            depth (unyt_quantity, optional): The depth of the instrument,
+                the spectral flux or luminosity density reached at
+                S/N = snrs, at depth_lam (or over depth_window), in units
+                convertible to the cube units.
+            depth_app_radius (unyt_quantity, optional): The aperture radius
+                for the depth, in resolution units. If set, depth / snrs is
+                the noise in the aperture and is converted to per pixel, as
+                for imaging; otherwise it is the noise per pixel.
+            snrs (float, optional): The signal-to-noise ratio at the depth.
+            noise_maps (unyt_array, optional): A fixed noise cube added to
+                cubes as it is, with the same shape as the cube (the last
+                axis is wavelength) and units convertible to the cube units.
+                The wavelength grid must be the instrument's lam.
+                An alternative to depth and snrs.
             noise_source_maps (array, optional): An optional array or mapping
                 carrying source noise templates for future correlated-noise IFU
                 machinery.
@@ -104,27 +136,112 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
             lsfs (array, optional): Normalised line spread function
                 kernels with shape (nwave, nkernel), sampled on the
                 instrument wavelength grid.
+            noise_shape_lam (unyt_array, optional): Wavelengths of the
+                noise template, strictly increasing. Requires depth and snrs.
+            noise_shape_std (unyt_array, optional): The noise template,
+                the 1-sigma noise per pixel at noise_shape_lam (NaN in
+                detector gaps), in units convertible to the cube units. Only
+                its shape is used. Defaults to flat noise if not supplied.
+            template_on_detector (bool): Whether noise_shape_lam are the
+                detector pixel centres, giving correlated noise. If False
+                each wavelength element gets independent noise.
+            depth_lam (unyt_quantity, optional): The wavelength at which the
+                noise equals depth / snrs.
+            depth_window (unyt_array, optional): A wavelength window
+                (lam_min, lam_max) over whose median the noise equals
+                depth / snrs. With a noise template, exactly one of this or
+                depth_lam is required; flat noise needs neither.
         """
         # Initialise the shared spectroscopic instrument first
         super().__init__(
             label=label,
             lam=lam,
             depth=depth,
-            depth_app_radius=depth_app_radius,
             snrs=snrs,
             noise_maps=noise_maps,
             resolving_power=resolving_power,
             lsfs=lsfs,
+            noise_shape_lam=noise_shape_lam,
+            noise_shape_std=noise_shape_std,
+            template_on_detector=template_on_detector,
+            depth_lam=depth_lam,
+            depth_window=depth_window,
         )
 
         # Attach the IFU specific attributes
+        self.depth_app_radius = depth_app_radius
         self.resolution = resolution
         self.psfs = psfs
         self.psf_pixel_scale = psf_pixel_scale
+        self.psf_lam = self.lam if psf_lam is None else psf_lam
         self.noise_source_maps = noise_source_maps
 
         # Ensure we have been handed the correct information
         self._validate()
+        self._interpolate_psfs_to_lam()
+
+    @timed("IntegratedFieldUnit._interpolate_psfs_to_lam")
+    def _interpolate_psfs_to_lam(self):
+        """Interpolate wavelength-dependent PSFs onto ``self.lam`` once."""
+        if self.psfs is None or np.ndim(self.psfs) != 3:
+            return
+
+        if self.psf_lam is None:
+            if self.psfs.shape[2] == len(self.lam):
+                warn(
+                    "PSF wavelengths not provided. Assuming PSF wavelengths "
+                    "match the instrument wavelength grid."
+                )
+                self.psf_lam = self.lam.copy()
+                return
+            else:
+                raise ValueError(
+                    "PSF wavelengths are required when the number of PSF "
+                    "slices differs from the instrument wavelength grid."
+                )
+
+        source_lam = unyt_to_ndview(self.psf_lam, self.lam.units)
+        target_lam = self.lam.ndview
+
+        if len(source_lam) != self.psfs.shape[2]:
+            raise ValueError(
+                "PSF wavelength array must match the PSF cube wavelength axis."
+            )
+
+        if len(source_lam) == 0 or np.any(np.diff(source_lam) <= 0):
+            raise ValueError("PSF wavelengths must be strictly increasing.")
+
+        # No interpolation if already on the correct wavelength grid
+        if np.array_equal(source_lam, target_lam):
+            return
+
+        if len(source_lam) == 1:
+            warn(
+                "Only one PSF wavelength provided. Repeating the PSF "
+                "across the instrument wavelength grid."
+            )
+            interpolated_psfs = np.repeat(self.psfs, len(target_lam), axis=2)
+        else:
+            # Warn if target wavelengths extend beyond the PSF coverage
+            if np.any(
+                (target_lam < source_lam[0]) | (target_lam > source_lam[-1])
+            ):
+                warn(
+                    "Instrument wavelengths extend beyond the PSF wavelength "
+                    "range. Endpoint PSFs will be used outside this range."
+                )
+
+            interpolated_psfs = interp1d(
+                source_lam,
+                self.psfs,
+                axis=2,
+                kind="linear",
+                bounds_error=False,
+                fill_value=(self.psfs[:, :, 0], self.psfs[:, :, -1]),
+            )(target_lam)
+
+        self.psfs = interpolated_psfs
+        self.psf_lam = self.lam.copy()
 
     @timed("IntegratedFieldUnit._validate")
     def _validate(self):
@@ -147,6 +264,34 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
             raise exceptions.MissingArgument(
                 "A PSF pixel scale must be provided when PSFs are set."
             )
+
+        if not isinstance(self.psf_lam, unyt_array) or self.psf_lam.ndim != 1:
+            raise exceptions.InconsistentArguments(
+                "psf_lam must be a one-dimensional wavelength array."
+            )
+
+        if len(self.psf_lam) == 0:
+            raise exceptions.InconsistentArguments(
+                "psf_lam must contain at least one wavelength."
+            )
+
+        psf_lam = unyt_to_ndview(self.psf_lam, angstrom)
+        if not np.all(np.isfinite(psf_lam)) or np.any(psf_lam <= 0):
+            raise exceptions.InconsistentArguments(
+                "psf_lam must contain only positive, finite wavelengths."
+            )
+
+        if len(psf_lam) > 1 and not np.all(np.diff(psf_lam) > 0):
+            raise exceptions.InconsistentArguments(
+                "psf_lam must be strictly increasing."
+            )
+
+        if self.psfs is not None and np.ndim(self.psfs) == 3:
+            if self.psfs.shape[2] != len(self.psf_lam):
+                raise exceptions.InconsistentArguments(
+                    "The number of psf_lam wavelengths must match the "
+                    "number of PSF slices."
+                )
 
         if self.psf_pixel_scale is not None:
             if not np.all(np.isfinite(self.psf_pixel_scale.value)):
@@ -194,6 +339,19 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
     @property
     def can_do_noisy_resolved_spectroscopy(self):
         """Return whether this instrument supports noisy IFU work."""
+        return (
+            self.depth is not None and self.snrs is not None
+        ) or self.noise_maps is not None
+
+    @property
+    def can_do_noisy_spectroscopy(self):
+        """Return whether this instrument adds noise to integrated spectra.
+
+        An IFU's depth, SNR and noise maps describe the noise per spaxel of
+        a spectral cube, not of an integrated spectrum, so integrated
+        spectroscopy with an IFU is noiseless. Cube noise is applied with
+        apply_noise_to_cube (or apply_noise on a SpectralCube).
+        """
         return False
 
     @timed("IntegratedFieldUnit._comparison_state")
@@ -204,9 +362,11 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
             tuple: Hashable representation of the instrument state.
         """
         return super()._comparison_state() + (
+            _hashable_state(self.depth_app_radius),
             _hashable_state(self.resolution),
             _hashable_state(self.psfs),
             _hashable_state(self.psf_pixel_scale),
+            _hashable_state(self.psf_lam),
             _hashable_state(self.noise_source_maps),
         )
 
@@ -403,6 +563,9 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
     def apply_psf_to_cube(self, cube, inplace=False):
         """Apply the IFU PSF to a spectral cube.
 
+        Wavelength-dependent PSFs are interpolated onto the instrument
+        wavelength grid during initialisation.
+
         Args:
             cube (SpectralCube): Spectral cube to which the PSF should be
                 applied.
@@ -415,7 +578,7 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
         Raises:
             MissingArgument: If the instrument has no PSFs configured.
             InconsistentArguments: If the PSF dimensions or wavelength
-                grid are incompatible with the cube.
+                grid are incompatible with the instrument.
         """
         # Ensure the spectral cube has been generated.
         if cube.arr is None:
@@ -452,24 +615,19 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
             )
 
         if psf_type == "3D":
-            cube_lam = cube.lam.ndview
-            min_channel_spacing = (
-                np.min(np.abs(np.diff(cube_lam))) if len(cube_lam) > 1 else 0.0
-            )
-            if len(self.lam) != len(cube.lam) or not np.allclose(
-                unyt_to_ndview(self.lam, cube.lam.units),
-                cube_lam,
-                rtol=0.0,
-                atol=min_channel_spacing * 1e-6,
-            ):
+            if self.psfs.shape[2] != len(self.psf_lam):
                 raise exceptions.InconsistentArguments(
-                    "The Instrument and cube wavelength grids must match."
+                    "The number of PSF wavelength planes must match `psf_lam`."
                 )
-            if np.shape(self.psfs)[2] != np.shape(cube.arr)[2]:
+
+            # Wavelength-dependent PSFs are interpolated onto the instrument
+            # grid during initialisation, so indexing them by cube channel is
+            # only valid when the cube uses that same wavelength grid.
+            cube_lam = unyt_to_ndview(cube.lam, self.psf_lam.units)
+            if not np.array_equal(cube_lam, self.psf_lam.ndview):
                 raise exceptions.InconsistentArguments(
-                    "The Instrument PSF is specified on a different wavelength"
-                    "grid to the data cube. The PSF must be specified at each"
-                    "wavelength."
+                    "The cube wavelength grid must match the PSF wavelength "
+                    "grid for a wavelength-dependent PSF."
                 )
 
         psf_resample_factor = unyt_to_ndview(
@@ -564,49 +722,151 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
         )
 
     @timed("IntegratedFieldUnit.apply_noise_to_cube")
-    def apply_noise_to_cube(self, cube, **kwargs):
+    def apply_noise_to_cube(
+        self,
+        cube,
+        rng_seed=None,
+        inplace=False,
+        simspin_snr=None,
+    ):
         """Apply IFU noise to a spectral cube.
 
-        This placeholder makes the intended IFU-owned noise behaviour explicit
-        even though the underlying cube-noise machinery has not yet been
-        implemented.
+        The noise follows the SimSpin calculation if simspin_snr is given,
+        otherwise from the provided noise maps (a fixed realisation added
+        as it is), or calculated from the depth and SNR. For depth+SNR and
+        SimSpin noise each spatial pixel is an independent spectrum, with
+        noise from the noise models of SpectroscopicInstrument. For
+        depth+SNR noise with depth_app_radius set, the depth is an aperture
+        depth and the noise is converted to per pixel.
 
         Args:
             cube (SpectralCube): Spectral cube to which noise should be
                 applied.
-            **kwargs: Future keyword arguments for IFU noise application.
+            rng_seed (int, optional): Seed for the noise realisation. None
+                gives a fresh realisation.
+            inplace (bool): If ``True`` update ``cube`` directly and return
+                it. Otherwise return a new cube.
+            simspin_snr (float, optional): The S/N of the median-flux pixel
+                for SimSpin noise.
+
+        Returns:
+            SpectralCube: Cube with noise applied, with noise_arr (the noise
+                added, unyt_array) and weight_map (the inverse variance of
+                each voxel; 0 where it is undefined) attached.
 
         Raises:
-            UnimplementedFunctionality: Raised because IFU cube noise
-                application is not yet implemented.
+            MissingIFU: If the cube has not been generated.
+            MissingArgument: If there is no noise model to apply.
+            InconsistentArguments: If the cube has no units, or the noise
+                maps don't match the cube.
+            UnimplementedFunctionality: If noise source maps are set.
         """
-        # The IFU should eventually own cube-side noise application, but the
-        # required machinery has not yet been implemented.
-        raise exceptions.UnimplementedFunctionality(
-            "IntegratedFieldUnit.apply_noise_to_cube is not implemented yet."
+        # Ensure the spectral cube has been generated
+        if cube.arr is None:
+            raise exceptions.MissingIFU(
+                "The spectral cube array hasn't been generated yet. Run "
+                "generate_data_cube_hist() or generate_data_cube_smoothed() "
+                "before applying noise."
+            )
+        # Correlated noise from noise source maps has no machinery yet
+        if self.noise_source_maps is not None:
+            raise exceptions.UnimplementedFunctionality(
+                "Correlated noise from noise source maps is not implemented "
+                "yet for spectral cubes."
+            )
+
+        # The noise is defined in physical units, so the cube needs them
+        if cube.units is None:
+            raise exceptions.InconsistentArguments(
+                "The spectral cube must have units to apply noise."
+            )
+        units = getattr(cube.units, "units", cube.units)
+
+        # A fixed noise map for a cube must be the whole cube, not one
+        # spectrum (or partial map) broadcast over the spaxels.
+        if (
+            simspin_snr is None
+            and self.noise_maps is not None
+            and self.noise_maps.shape != cube.arr.shape
+        ):
+            raise exceptions.InconsistentArguments(
+                f"{self.label}: noise_maps has shape "
+                f"{self.noise_maps.shape}, which doesn't match the cube's "
+                f"shape {cube.arr.shape}."
+            )
+
+        # Get the noise level per pixel from the depth. An aperture depth is
+        # the noise in the aperture, so it is converted to per pixel,
+        # sigma_pix = sigma_ap / sqrt(N_pix) with
+        # N_pix = pi r^2 / resolution^2 (assuming independent pixels)
+        noise_level = None
+        if self.depth is not None:
+            noise_level = self.depth / self.snrs
+            if self.depth_app_radius is not None and simspin_snr is None:
+                app_radius_pix = float(
+                    (self.depth_app_radius / cube.resolution).to(
+                        "dimensionless"
+                    )
+                )
+                noise_level = noise_level / np.sqrt(np.pi * app_radius_pix**2)
+            elif self.depth_app_radius is not None and simspin_snr is not None:
+                warn(
+                    "Noise is not divided across an aperture in the SimSpin "
+                    "noise implementation"
+                )
+
+        # Generate the noise, treating each pixel as a spectrum
+        rng = np.random.default_rng(rng_seed)
+        noise, weight_map = self._generate_noise(
+            cube.arr,
+            cube.lam,
+            units,
+            rng,
+            noise_level=noise_level,
+            simspin_snr=simspin_snr,
         )
+
+        # Work on the original cube when requested, otherwise create a fresh
+        # container
+        if inplace:
+            working_cube = cube
+        else:
+            working_cube = SpectralCube(
+                resolution=cube.resolution,
+                fov=cube.fov,
+                lam=cube.lam,
+            )
+            working_cube.units = cube.units
+            working_cube.sed = cube.sed
+            working_cube.quantity = cube.quantity
+
+        # Add the noise and store it with the weight map
+        working_cube.arr = cube.arr + noise
+        working_cube.noise_arr = unyt_array(noise, units)
+        working_cube.weight_map = weight_map
+
+        return working_cube
 
     @timed("IntegratedFieldUnit.apply_noise")
     def apply_noise(self, observable, **kwargs):
         """Apply IFU noise to an observable.
 
-        This placeholder makes the intended IFU-owned noise behaviour explicit
-        even though the underlying resolved-spectroscopy noise machinery has
-        not yet been implemented.
-
         Args:
             observable: Observable to which IFU noise should be applied.
-            **kwargs: Future keyword arguments for IFU noise application.
+            **kwargs: Additional arguments passed to the noise method.
+
+        Returns:
+            SpectralCube: Cube with noise applied.
 
         Raises:
-            UnimplementedFunctionality: Raised because IFU noise application is
-                not yet implemented.
+            InconsistentArguments: If the observable is not a SpectralCube.
         """
-        # The IFU should eventually own resolved-spectroscopy noise
-        # application, but the required machinery has not yet been
-        # implemented.
-        raise exceptions.UnimplementedFunctionality(
-            "IntegratedFieldUnit.apply_noise is not implemented yet."
+        if isinstance(observable, SpectralCube):
+            return self.apply_noise_to_cube(observable, **kwargs)
+
+        raise exceptions.InconsistentArguments(
+            "IntegratedFieldUnit.apply_noise only supports SpectralCube "
+            "objects."
         )
 
     @timed("IntegratedFieldUnit.to_hdf5")
@@ -619,6 +879,10 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
         """
         super().to_hdf5(group)
 
+        write_instrument_attribute(
+            group, "DepthApertureRadius", self.depth_app_radius
+        )
+
         ds = group.create_dataset(
             "Resolution", data=self.resolution.value, dtype=float
         )
@@ -627,6 +891,11 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
         if self.psfs is not None:
             ds = group.create_dataset("PSFs", data=self.psfs, dtype=float)
             ds.attrs["units"] = "dimensionless"
+
+        ds = group.create_dataset(
+            "PSFWavelength", data=self.psf_lam.value, dtype=float
+        )
+        ds.attrs["units"] = str(self.psf_lam.units)
 
         if self.psf_pixel_scale is not None:
             ds = group.create_dataset(
@@ -685,6 +954,14 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
         else:
             psfs = None
 
+        if "PSFWavelength" in group:
+            psf_lam = unyt_array(
+                group["PSFWavelength"][...],
+                group["PSFWavelength"].attrs["units"],
+            )
+        else:
+            psf_lam = lam
+
         if "PSFPixelScale" in group:
             psf_pixel_scale = unyt_quantity(
                 group["PSFPixelScale"][()],
@@ -710,10 +987,22 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
             "snrs": snrs,
             "psfs": psfs,
             "psf_pixel_scale": psf_pixel_scale,
+            "psf_lam": psf_lam,
             "lsfs": lsfs,
             "noise_maps": noise_maps,
             "noise_source_maps": noise_source_maps,
             "resolving_power": group.attrs.get("resolving_power"),
+            "noise_shape_lam": read_instrument_attribute(
+                group, "NoiseShapeWavelength"
+            ),
+            "noise_shape_std": read_instrument_attribute(
+                group, "NoiseShapeStd"
+            ),
+            "template_on_detector": bool(
+                group.attrs.get("template_on_detector", True)
+            ),
+            "depth_lam": read_instrument_attribute(group, "DepthWavelength"),
+            "depth_window": read_instrument_attribute(group, "DepthWindow"),
         }
         payload.update(kwargs)
 
@@ -726,8 +1015,14 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
             snrs=payload["snrs"],
             psfs=payload["psfs"],
             psf_pixel_scale=payload["psf_pixel_scale"],
+            psf_lam=payload["psf_lam"],
             lsfs=payload["lsfs"],
             noise_maps=payload["noise_maps"],
             noise_source_maps=payload["noise_source_maps"],
             resolving_power=payload["resolving_power"],
+            noise_shape_lam=payload["noise_shape_lam"],
+            noise_shape_std=payload["noise_shape_std"],
+            template_on_detector=payload["template_on_detector"],
+            depth_lam=payload["depth_lam"],
+            depth_window=payload["depth_window"],
         )

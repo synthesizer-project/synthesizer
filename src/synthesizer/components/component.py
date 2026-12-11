@@ -11,7 +11,8 @@ respectively.
 
 from abc import ABC, abstractmethod
 
-from unyt import arcsecond, kpc, pc
+import numpy as np
+from unyt import arcsecond, kpc, pc, unyt_array, unyt_quantity
 
 from synthesizer import exceptions
 from synthesizer.cosmology import (
@@ -19,7 +20,7 @@ from synthesizer.cosmology import (
     get_luminosity_distance,
 )
 from synthesizer.emission_models.utils import check_removed_overrides
-from synthesizer.emissions import plot_spectra
+from synthesizer.emissions import plot_observed_spectra, plot_spectra
 from synthesizer.emissions.utils import alias_to_line_id
 from synthesizer.imaging.data_cube_generators import (
     _combine_spectral_cubes,
@@ -37,6 +38,7 @@ from synthesizer.imaging.postprocess import (
 from synthesizer.synth_warnings import deprecated
 from synthesizer.units import unit_is_compatible
 from synthesizer.utils.ascii_table import TableFormatter
+from synthesizer.utils.util_funcs import get_attr_unit_conversion
 
 
 class Component(ABC):
@@ -116,8 +118,17 @@ class Component(ABC):
         self.line_maps_noise_fnu = {}
 
         # Define the dictionaries to hold instrument specific spectroscopy
-        self.spectroscopy = {}
-        self.particle_spectroscopy = {}
+        # (rest frame in the lnu dictionaries, observer frame in the fnu, and
+        # separate dictionaries for spectroscopy with an LSF applied, as for
+        # the images with a PSF above)
+        self.spectroscopy_lnu = {}
+        self.spectroscopy_fnu = {}
+        self.spectroscopy_lsf_lnu = {}
+        self.spectroscopy_lsf_fnu = {}
+        self.particle_spectroscopy_lnu = {}
+        self.particle_spectroscopy_fnu = {}
+        self.particle_spectroscopy_lsf_lnu = {}
+        self.particle_spectroscopy_lsf_fnu = {}
         self.data_cubes_lnu = {}
         self.data_cubes_fnu = {}
 
@@ -324,7 +335,8 @@ class Component(ABC):
             photo_lnu (dict):
                 A dictionary of rest frame broadband luminosities.
         """
-        # Get the labels
+        # Get the labels (a single label is a list of one)
+        limit_to = [limit_to] if isinstance(limit_to, str) else limit_to
         labels = self.spectra.keys() if limit_to is None else limit_to
 
         # Loop over spectra in the component
@@ -368,7 +380,8 @@ class Component(ABC):
             dict:
                 A dictionary of fluxes in each filter in filters.
         """
-        # Get the labels
+        # Get the labels (a single label is a list of one)
+        limit_to = [limit_to] if isinstance(limit_to, str) else limit_to
         labels = self.spectra.keys() if limit_to is None else limit_to
 
         # Loop over spectra in the component
@@ -383,6 +396,101 @@ class Component(ABC):
 
         return self.photo_fnu
 
+    def get_fraction_outside_grid(self, grid, model=None):
+        """Get the fraction of the component outside a grid's axes.
+
+        Attributes outside a grid's axes are clamped onto the grid's edges
+        when the emission is extracted, so their emission is only
+        approximate. This is the fraction of the component's weight (the
+        grid's weight variable, e.g. the initial masses) whose attributes lie
+        outside the grid along any axis, or of its particles if the grid has
+        no weight variable.
+
+        Args:
+            grid (Grid):
+                The grid to compare to.
+            model (EmissionModel):
+                The emission model, for attributes given as its fixed
+                parameters, or None.
+
+        Returns:
+            float:
+                The fraction of the component outside the grid's axes.
+
+        Raises:
+            MissingAttribute:
+                If the component has no value along one of the grid's axes.
+        """
+        # Imported here to avoid a circular import
+        from synthesizer.emission_models.utils import get_param
+
+        # Is each element inside the grid along every axis?
+        inside = np.ones(1, dtype=bool)
+        for axis_name in grid._extract_axes:
+            # Get the grid's range along this axis (logged where the axis is)
+            log = axis_name.startswith("log10")
+            axis = axis_name[5:] if log else axis_name
+            values = grid._extract_axes_values[axis_name]
+            lo, hi = values.min(), values.max()
+
+            # Get the component's values along this axis. For a logged axis
+            # we haven't got directly (or the model overrides unlogged) we
+            # log the unlogged values ourselves, since get_param would store
+            # them on the component, where they would outlive the query
+            fixed = model.fixed_parameters if model is not None else {}
+            if (
+                log
+                and axis_name not in fixed
+                and (axis in fixed or not hasattr(self, axis_name))
+            ):
+                value = get_param(axis, model, None, self, preserve_units=True)
+
+                # The unlogged values may not be in the grid's units, shift
+                # the grid's logged range into theirs before logging
+                units = grid._axes_units[axis]
+                if (
+                    isinstance(value, (unyt_array, unyt_quantity))
+                    and units != "dimensionless"
+                ):
+                    shift = np.log10(
+                        get_attr_unit_conversion(units, value.units)
+                    )
+                    lo, hi = lo + shift, hi + shift
+                value = np.log10(value)
+            else:
+                value = get_param(
+                    axis_name, model, None, self, preserve_units=True
+                )
+
+            # Compare in the value's own units, converting the grid's range
+            # rather than the values
+            if isinstance(value, (unyt_array, unyt_quantity)):
+                units = grid._axes_units[axis]
+                if not log and units != "dimensionless":
+                    scale = get_attr_unit_conversion(units, value.units)
+                    lo, hi = lo * scale, hi * scale
+                value = value.ndview
+            inside = inside & (value >= lo)
+            inside &= value <= hi
+
+        # Weight each element by the grid's weight variable (broadcasting
+        # views rather than copying)
+        if grid._weight_var in (None, "None"):
+            weight = np.ones(inside.shape)
+        else:
+            weight = get_param(grid._weight_var, model, None, self)
+            if isinstance(weight, (unyt_array, unyt_quantity)):
+                weight = weight.ndview
+            inside, weight = np.broadcast_arrays(inside, weight)
+
+        # Get the fraction of the total weight outside the grid
+        total = np.sum(weight, dtype=np.float64)
+        if total == 0:
+            return 0.0
+        return float(
+            1.0 - np.sum(weight, where=inside, dtype=np.float64) / total
+        )
+
     def get_spectra(
         self,
         emission_model,
@@ -396,6 +504,7 @@ class Component(ABC):
         grid_assignment_method="cic",
         out_dtype=None,
         covering_fraction=None,
+        nr_model_threads=1,
         **kwargs,
     ):
         """Generate stellar spectra as described by the emission model.
@@ -431,6 +540,11 @@ class Component(ABC):
             covering_fraction (dict):
                 No longer supported, passing it raises an error.
                 Modify the EmissionModel (or the emitter) instead.
+            nr_model_threads (int):
+                The number of threads to execute independent emission models
+                with concurrently. This requires a free-threaded (no-GIL)
+                build of Python; with the GIL enabled a warning is issued and
+                the models are executed serially.
             **kwargs (dict):
                 Any additional keyword arguments to pass to
                 EmissionModel._get_spectra, which raises an error for any it
@@ -459,6 +573,7 @@ class Component(ABC):
             if self.component_type == "Stars"
             else {"blackhole": self},
             verbose=verbose,
+            nr_model_threads=nr_model_threads,
             nthreads=nthreads,
             grid_assignment_method=grid_assignment_method,
             out_dtype=out_dtype,
@@ -488,6 +603,7 @@ class Component(ABC):
         verbose=True,
         out_dtype=None,
         covering_fraction=None,
+        nr_model_threads=1,
         **kwargs,
     ):
         """Generate stellar lines as described by the emission model.
@@ -517,6 +633,11 @@ class Component(ABC):
             covering_fraction (dict):
                 No longer supported, passing it raises an error.
                 Modify the EmissionModel (or the emitter) instead.
+            nr_model_threads (int):
+                The number of threads to execute independent emission models
+                with concurrently. This requires a free-threaded (no-GIL)
+                build of Python; with the GIL enabled a warning is issued and
+                the models are executed serially.
             kwargs (dict):
                 Any additional keyword arguments to pass to
                 EmissionModel._get_lines, which raises an error for any it
@@ -544,6 +665,7 @@ class Component(ABC):
             if self.component_type == "Stars"
             else {"blackhole": self},
             verbose=verbose,
+            nr_model_threads=nr_model_threads,
             out_dtype=out_dtype,
             **kwargs,
         )
@@ -572,6 +694,7 @@ class Component(ABC):
         cosmo=None,
         phot_type="lnu",
         postprocess=True,
+        rng_seed=None,
     ):
         """Make an ImageCollection from component luminosities or fluxes.
 
@@ -624,6 +747,9 @@ class Component(ABC):
             postprocess (bool):
                 If True, automatically apply the instrument-defined imaging
                 post-processing after raw image generation.
+            rng_seed (int):
+                The base seed for any noise the instrument applies, or None
+                for unseeded noise.
 
         Returns:
             ImageCollection/dict
@@ -762,6 +888,7 @@ class Component(ABC):
             instrument=instrument,
             phot_type=phot_type,
             limit_to=labels,
+            rng_seed=rng_seed,
         )
 
         # Return either the single image or the dict of images
@@ -779,6 +906,7 @@ class Component(ABC):
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection from component luminosities.
 
@@ -824,6 +952,11 @@ class Component(ABC):
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             ImageCollection/dict
@@ -840,6 +973,7 @@ class Component(ABC):
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="lnu",
+            rng_seed=rng_seed,
         )
 
     def get_images_flux(
@@ -852,6 +986,7 @@ class Component(ABC):
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection from component fluxes.
 
@@ -897,6 +1032,11 @@ class Component(ABC):
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             ImageCollection/dict
@@ -913,6 +1053,7 @@ class Component(ABC):
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="fnu",
+            rng_seed=rng_seed,
         )
 
     def _generate_line_maps(
@@ -928,6 +1069,7 @@ class Component(ABC):
         cosmo=None,
         phot_type="lnu",
         postprocess=True,
+        rng_seed=None,
     ):
         """Make an ImageCollection of emission line maps per line id.
 
@@ -985,6 +1127,9 @@ class Component(ABC):
             postprocess (bool):
                 If True, automatically apply the instrument-defined mapping
                 post-processing after raw map generation.
+            rng_seed (int):
+                The base seed for any noise the instrument applies, or None
+                for unseeded noise.
 
         Returns:
             dict
@@ -1132,6 +1277,7 @@ class Component(ABC):
             instrument=instrument,
             phot_type=phot_type,
             limit_to=labels,
+            rng_seed=rng_seed,
         )
 
         if len(labels) == 1:
@@ -1149,6 +1295,7 @@ class Component(ABC):
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection of emission line maps from luminosities.
 
@@ -1192,6 +1339,11 @@ class Component(ABC):
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             dict
@@ -1209,6 +1361,7 @@ class Component(ABC):
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="lnu",
+            rng_seed=rng_seed,
         )
 
     def get_line_maps_flux(
@@ -1222,6 +1375,7 @@ class Component(ABC):
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection of emission line maps from fluxes.
 
@@ -1265,6 +1419,11 @@ class Component(ABC):
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             dict
@@ -1282,6 +1441,7 @@ class Component(ABC):
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="fnu",
+            rng_seed=rng_seed,
         )
 
     @deprecated(
@@ -1564,18 +1724,52 @@ class Component(ABC):
 
         return self.images_noise_fnu[instrument.label]
 
-    def get_spectroscopy(
+    @property
+    @deprecated(
+        "is deprecated and will be removed in version 1.4.0. "
+        "It is an alias for spectroscopy_fnu (observer frame); use that, or "
+        "spectroscopy_lnu for the rest frame, instead."
+    )
+    def spectroscopy(self):
+        """Return the observer frame spectroscopy (deprecated alias).
+
+        Returns:
+            dict
+                The spectroscopy_fnu dictionary.
+        """
+        return self.spectroscopy_fnu
+
+    @property
+    @deprecated(
+        "is deprecated and will be removed in version 1.4.0. "
+        "It is an alias for particle_spectroscopy_fnu (observer frame); use "
+        "that, or particle_spectroscopy_lnu for the rest frame, instead."
+    )
+    def particle_spectroscopy(self):
+        """Return the observer frame particle spectroscopy (deprecated alias).
+
+        Returns:
+            dict
+                The particle_spectroscopy_fnu dictionary.
+        """
+        return self.particle_spectroscopy_fnu
+
+    def get_spectroscopy_lnu(
         self,
         instrument,
         limit_to=None,
         out_dtype=None,
     ):
-        """Get spectroscopy for the component based on a specific instrument.
+        """Get rest frame spectroscopy for the component from an instrument.
 
-        This method now acts as an orchestration wrapper around the
-        instrument-owned spectroscopy path. It fetches the relevant SEDs,
-        passes them into the instrument, and stores the returned spectroscopy
-        on the component.
+        The instrument wavelengths are interpreted as rest frame wavelengths
+        (see SpectroscopicInstrument.apply_lam_array_lnu). The results are
+        stored in spectroscopy_lnu (and particle_spectroscopy_lnu for any
+        particle spectra).
+
+        If the instrument has a line spread function (LSF), the spectroscopy
+        with it applied is also stored (in spectroscopy_lsf_lnu and
+        particle_spectroscopy_lsf_lnu) and is the one returned.
 
         Args:
             instrument (Instrument):
@@ -1591,14 +1785,154 @@ class Component(ABC):
 
         Returns:
             dict
-                The spectroscopy for the galaxy.
+                The rest frame spectroscopy for the component.
         """
+        return self._get_spectroscopy(
+            instrument,
+            "lnu",
+            limit_to=limit_to,
+            out_dtype=out_dtype,
+        )
+
+    def get_spectroscopy_fnu(
+        self,
+        instrument,
+        limit_to=None,
+        out_dtype=None,
+    ):
+        """Get observer frame spectroscopy for the component.
+
+        The instrument wavelengths are interpreted as observer frame
+        wavelengths (see SpectroscopicInstrument.apply_lam_array_fnu), so the
+        spectra must already have their fluxes computed. The results are
+        stored in spectroscopy_fnu (and particle_spectroscopy_fnu for any
+        particle spectra).
+
+        If the instrument has a line spread function (LSF), the spectroscopy
+        with it applied is also stored (in spectroscopy_lsf_fnu and
+        particle_spectroscopy_lsf_fnu) and is the one returned.
+
+        Args:
+            instrument (Instrument):
+                The instrument to use for the spectroscopy.
+            limit_to (str/list, optional):
+                If None, then spectroscopy is calculated for all spectra in
+                the component. If a string or list of strings is provided,
+                then spectroscopy is only calculated for the specified
+                spectra.
+            out_dtype (np.dtype, optional):
+                Requested floating-point dtype for the resulting spectra.
+                If None the spectroscopy inherits the source spectra dtype.
+
+        Returns:
+            dict
+                The observer frame spectroscopy for the component.
+        """
+        return self._get_spectroscopy(
+            instrument,
+            "fnu",
+            limit_to=limit_to,
+            out_dtype=out_dtype,
+        )
+
+    @deprecated(
+        "is deprecated and will be removed in version 1.4.0. "
+        "It is an alias for get_spectroscopy_fnu(...) (observer frame); use "
+        "that, or get_spectroscopy_lnu(...) for the rest frame, instead."
+    )
+    def get_spectroscopy(
+        self,
+        instrument,
+        limit_to=None,
+        out_dtype=None,
+    ):
+        """Get spectroscopy for the component based on a specific instrument.
+
+        Deprecated alias for get_spectroscopy_fnu, which treats the
+        instrument wavelengths as observer frame wavelengths.
+
+        Args:
+            instrument (Instrument):
+                The instrument to use for the spectroscopy.
+            limit_to (str/list, optional):
+                If None, then spectroscopy is calculated for all spectra in
+                the component. If a string or list of strings is provided,
+                then spectroscopy is only calculated for the specified
+                spectra.
+            out_dtype (np.dtype, optional):
+                Requested floating-point dtype for the resulting spectra.
+                If None the spectroscopy inherits the source spectra dtype.
+
+        Returns:
+            dict
+                The observer frame spectroscopy for the component.
+        """
+        return self.get_spectroscopy_fnu(
+            instrument,
+            limit_to=limit_to,
+            out_dtype=out_dtype,
+        )
+
+    def _get_spectroscopy(
+        self,
+        instrument,
+        quantity,
+        limit_to=None,
+        out_dtype=None,
+    ):
+        """Get spectroscopy for the component based on a specific instrument.
+
+        This method now acts as an orchestration wrapper around the
+        instrument-owned spectroscopy path. It fetches the relevant SEDs,
+        passes them into the instrument, and stores the returned spectroscopy
+        on the component.
+
+        Args:
+            instrument (Instrument):
+                The instrument to use for the spectroscopy.
+            quantity (str):
+                Either "lnu" (the instrument wavelengths are rest frame) or
+                "fnu" (the instrument wavelengths are observer frame). This
+                picks the instrument method and the dictionaries the results
+                are stored in.
+            limit_to (str/list, optional):
+                If None, then spectroscopy is calculated for all spectra in
+                the component. If a string or list of strings is provided,
+                then spectroscopy is only calculated for the specified
+                spectra.
+            out_dtype (np.dtype, optional):
+                Requested floating-point dtype for the resulting spectra.
+                If None the spectroscopy inherits the source spectra dtype.
+
+        Returns:
+            dict
+                The spectroscopy for the component.
+        """
+        # Get the instrument method and output dictionaries for this frame
+        apply_lam_array = getattr(instrument, f"apply_lam_array_{quantity}")
+        spectroscopy = getattr(self, f"spectroscopy_{quantity}")
+
         # Create an entry for the instrument in the spectroscopy
         # dictionary if it doesn't exist
-        if instrument.label not in self.spectroscopy:
-            self.spectroscopy[instrument.label] = {}
+        if instrument.label not in spectroscopy:
+            spectroscopy[instrument.label] = {}
 
-        # Get the labels
+        # If the instrument has an LSF we also store the spectroscopy with
+        # it applied, in its own dictionary
+        if instrument.can_do_lsf_spectroscopy:
+            frame = "rest" if quantity == "lnu" else "observer"
+            spectroscopy_lsf = getattr(self, f"spectroscopy_lsf_{quantity}")
+            if instrument.label not in spectroscopy_lsf:
+                spectroscopy_lsf[instrument.label] = {}
+        else:
+            # Without an LSF, discard any spectroscopy stored for this
+            # instrument when it had one
+            getattr(self, f"spectroscopy_lsf_{quantity}", {}).pop(
+                instrument.label, None
+            )
+
+        # Get the labels (a single label is a list of one)
+        limit_to = [limit_to] if isinstance(limit_to, str) else limit_to
         labels = self.spectra.keys() if limit_to is None else limit_to
 
         # Loop over the spectra in the component and apply the instrument
@@ -1608,20 +1942,44 @@ class Component(ABC):
                 continue
             # Delegate the spectroscopy observation to the instrument so the
             # component layer only handles routing and output storage
-            spectrum = instrument.apply_lam_array(self.spectra[label])
+            spectrum = apply_lam_array(self.spectra[label])
             if instrument.can_do_noisy_spectroscopy:
                 spectrum = instrument.apply_noise(spectrum)
             if out_dtype is not None:
                 spectrum.cast(out_dtype)
-            self.spectroscopy[instrument.label][label] = spectrum
+            spectroscopy[instrument.label][label] = spectrum
+
+            # Apply the LSF to the original spectrum, so that it acts on the
+            # light before it is resampled onto the instrument wavelengths
+            if instrument.can_do_lsf_spectroscopy:
+                spectrum = instrument.apply_lsf(self.spectra[label], frame)
+                if out_dtype is not None:
+                    spectrum.cast(out_dtype)
+                spectroscopy_lsf[instrument.label][label] = spectrum
 
         # If we have particle spectra then do the same for them
         if (
             hasattr(self, "particle_spectra")
             and len(self.particle_spectra) > 0
         ):
-            if instrument.label not in self.particle_spectroscopy:
-                self.particle_spectroscopy[instrument.label] = {}
+            particle_spectroscopy = getattr(
+                self, f"particle_spectroscopy_{quantity}"
+            )
+            if instrument.label not in particle_spectroscopy:
+                particle_spectroscopy[instrument.label] = {}
+
+            # Again, we store the spectroscopy with any LSF in its own
+            # dictionary
+            if instrument.can_do_lsf_spectroscopy:
+                particle_spectroscopy_lsf = getattr(
+                    self, f"particle_spectroscopy_lsf_{quantity}"
+                )
+                if instrument.label not in particle_spectroscopy_lsf:
+                    particle_spectroscopy_lsf[instrument.label] = {}
+            else:
+                getattr(self, f"particle_spectroscopy_lsf_{quantity}", {}).pop(
+                    instrument.label, None
+                )
 
             # Get the labels for particle spectra
             particle_labels = (
@@ -1636,17 +1994,29 @@ class Component(ABC):
                 # Delegate the particle-spectrum observation to the instrument
                 # so the component layer only handles routing and output
                 # storage
-                spectrum = instrument.apply_lam_array(
-                    self.particle_spectra[label]
-                )
+                spectrum = apply_lam_array(self.particle_spectra[label])
                 if instrument.can_do_noisy_spectroscopy:
                     spectrum = instrument.apply_noise(spectrum)
                 if out_dtype is not None:
                     spectrum.cast(out_dtype)
-                self.particle_spectroscopy[instrument.label][label] = spectrum
+                particle_spectroscopy[instrument.label][label] = spectrum
 
-        # Return the spectroscopy for the component
-        return self.spectroscopy[instrument.label]
+                # Apply the LSF to the original particle spectra
+                if instrument.can_do_lsf_spectroscopy:
+                    spectrum = instrument.apply_lsf(
+                        self.particle_spectra[label], frame
+                    )
+                    if out_dtype is not None:
+                        spectrum.cast(out_dtype)
+                    particle_spectroscopy_lsf[instrument.label][label] = (
+                        spectrum
+                    )
+
+        # Return the spectroscopy for the component, with the LSF applied if
+        # the instrument has one
+        if instrument.can_do_lsf_spectroscopy:
+            return spectroscopy_lsf[instrument.label]
+        return spectroscopy[instrument.label]
 
     def get_data_cube(
         self,
@@ -1911,11 +2281,14 @@ class Component(ABC):
         ax=None,
         **kwargs,
     ):
-        """Plot the instrument's spectroscopy of the component.
+        """Plot the instrument's rest frame spectroscopy of the component.
 
-        This will plot the spectroscopy for the component using the
-        instrument's wavelength array. The spectra are plotted
-        in the order they are stored in the spectroscopy dictionary.
+        This will plot the rest frame spectroscopy (spectroscopy_lnu) for the
+        component using the instrument's wavelength array. The spectra are
+        plotted in the order they are stored in the spectroscopy dictionary.
+
+        If the instrument has a line spread function (LSF), the spectroscopy
+        with it applied (spectroscopy_lsf_lnu) is plotted instead.
 
         Can either plot specific spectroscopy (specified via spectra_to_plot)
         or all spectroscopy on the component.
@@ -1955,36 +2328,158 @@ class Component(ABC):
             ax (matplotlib.axes)
                 The matplotlib axes object containing the plotted data.
         """
-        # Handling whether we are plotting all spectra, specific spectra, or
-        # a single spectra
-        if spectra_to_plot is None:
-            spectra = self.spectroscopy[instrument_label]
-        elif isinstance(spectra_to_plot, (list, tuple)):
-            spectra = {
-                key: self.spectroscopy[instrument_label][key]
-                for key in spectra_to_plot
-            }
-        else:
-            spectra = self.spectroscopy[instrument_label][spectra_to_plot]
-
-        # Include the instrument label in the spectra key (i.e. plot lables)
-        if isinstance(spectra, dict):
-            spectra = {
-                f"{instrument_label}: {key}": self.spectroscopy[
-                    instrument_label
-                ][key]
-                for key in spectra
-            }
-
-        return plot_spectra(
-            spectra,
+        return self._plot_spectroscopy(
+            instrument_label,
+            "lnu",
+            spectra_to_plot=spectra_to_plot,
             show=show,
             ylimits=ylimits,
             xlimits=xlimits,
             figsize=figsize,
-            draw_legend=isinstance(spectra, dict),
             fig=fig,
             ax=ax,
+            **kwargs,
+        )
+
+    def plot_observed_spectroscopy(
+        self,
+        instrument_label,
+        spectra_to_plot=None,
+        show=False,
+        ylimits=(),
+        xlimits=(),
+        figsize=(3.5, 5),
+        fig=None,
+        ax=None,
+        **kwargs,
+    ):
+        """Plot the instrument's observer frame spectroscopy of the component.
+
+        This will plot the observer frame spectroscopy (spectroscopy_fnu) for
+        the component using the instrument's wavelength array. The spectra
+        are plotted in the order they are stored in the spectroscopy
+        dictionary.
+
+        If the instrument has a line spread function (LSF), the spectroscopy
+        with it applied (spectroscopy_lsf_fnu) is plotted instead.
+
+        Can either plot specific spectroscopy (specified via spectra_to_plot)
+        or all spectroscopy on the component.
+
+        Args:
+            instrument_label (str):
+                The label of the instrument to use for the spectroscopy.
+            spectra_to_plot (string/list, string):
+                The specific spectroscopy to plot.
+                    - If None all spectra are plotted.
+                    - If a list of strings each specifc spectra is plotted.
+                    - If a single string then only that spectra is plotted.
+            show (bool):
+                Flag for whether to show the plot or just return the
+                figure and axes.
+            ylimits (tuple):
+                The limits to apply to the y axis. If not provided the limits
+                will be calculated with the lower limit set to 100 times less
+                than the peak of the spectrum.
+            xlimits (tuple):
+                The limits to apply to the x axis. If not provided the optimal
+                limits are found based on the ylimits.
+            figsize (tuple):
+                Tuple with size 2 defining the figure size.
+            fig (matplotlib.pyplot.figure):
+                The matplotlib figure object for the plot.
+            ax (matplotlib.axes):
+                The matplotlib axes object containing the plotted data.
+            **kwargs (dict):
+                Arguments to the `sed.plot_observed_spectra` method called
+                from this wrapper.
+
+        Returns:
+            fig (matplotlib.pyplot.figure)
+                The matplotlib figure object for the plot.
+            ax (matplotlib.axes)
+                The matplotlib axes object containing the plotted data.
+        """
+        return self._plot_spectroscopy(
+            instrument_label,
+            "fnu",
+            spectra_to_plot=spectra_to_plot,
+            show=show,
+            ylimits=ylimits,
+            xlimits=xlimits,
+            figsize=figsize,
+            fig=fig,
+            ax=ax,
+            **kwargs,
+        )
+
+    def _plot_spectroscopy(
+        self,
+        instrument_label,
+        quantity,
+        spectra_to_plot=None,
+        **kwargs,
+    ):
+        """Plot the instrument's spectroscopy of the component in one frame.
+
+        Args:
+            instrument_label (str):
+                The label of the instrument to use for the spectroscopy.
+            quantity (str):
+                The frame to plot, either "lnu" (rest frame,
+                spectroscopy_lnu) or "fnu" (observer frame,
+                spectroscopy_fnu).
+            spectra_to_plot (string/list, string):
+                The specific spectroscopy to plot.
+                    - If None all spectra are plotted.
+                    - If a list of strings each specifc spectra is plotted.
+                    - If a single string then only that spectra is plotted.
+            **kwargs (dict):
+                Arguments to the `sed.plot_spectra` (rest frame) or
+                `sed.plot_observed_spectra` (observer frame) method.
+
+        Returns:
+            fig (matplotlib.pyplot.figure)
+                The matplotlib figure object for the plot.
+            ax (matplotlib.axes)
+                The matplotlib axes object containing the plotted data.
+        """
+        # Get the spectroscopy for this frame and instrument, with the
+        # instrument's LSF applied if it has one
+        spectroscopy = getattr(self, f"spectroscopy_lsf_{quantity}")
+        if instrument_label not in spectroscopy:
+            spectroscopy = getattr(self, f"spectroscopy_{quantity}")
+        spectroscopy = spectroscopy[instrument_label]
+
+        # Handling whether we are plotting all spectra, specific spectra, or
+        # a single spectra
+        if spectra_to_plot is None:
+            spectra = spectroscopy
+        elif isinstance(spectra_to_plot, (list, tuple)):
+            spectra = {key: spectroscopy[key] for key in spectra_to_plot}
+        else:
+            spectra = spectroscopy[spectra_to_plot]
+
+        # Include the instrument label in the spectra key (i.e. plot lables)
+        if isinstance(spectra, dict):
+            spectra = {
+                f"{instrument_label}: {key}": spectroscopy[key]
+                for key in spectra
+            }
+
+        # Observer frame spectra are plotted against observed wavelengths,
+        # which needs the redshift
+        if quantity == "fnu":
+            return plot_observed_spectra(
+                spectra,
+                self.redshift,
+                draw_legend=isinstance(spectra, dict),
+                **kwargs,
+            )
+
+        return plot_spectra(
+            spectra,
+            draw_legend=isinstance(spectra, dict),
             **kwargs,
         )
 
@@ -1996,9 +2491,15 @@ class Component(ABC):
 
     def clear_all_spectroscopy(self):
         """Clear all spectroscopy from the component."""
-        self.spectroscopy = {}
-        if hasattr(self, "particle_spectroscopy"):
-            self.particle_spectroscopy = {}
+        self.spectroscopy_lnu = {}
+        self.spectroscopy_fnu = {}
+        self.spectroscopy_lsf_lnu = {}
+        self.spectroscopy_lsf_fnu = {}
+        if hasattr(self, "particle_spectroscopy_lnu"):
+            self.particle_spectroscopy_lnu = {}
+            self.particle_spectroscopy_fnu = {}
+            self.particle_spectroscopy_lsf_lnu = {}
+            self.particle_spectroscopy_lsf_fnu = {}
 
     def clear_all_lines(self):
         """Clear all lines from the component."""

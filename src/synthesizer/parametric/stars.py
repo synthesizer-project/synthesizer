@@ -341,7 +341,7 @@ class Stars(StarsComponent):
             self.sfzh *= self.sfzh_normalisation
 
             # now calculate the initial mass
-            self.initial_mass = np.sum(self.sfzh) * Msun
+            self.initial_mass = unyt_quantity(np.sum(self.sfzh), units="Msun")
 
         elif self.initial_mass is not None:
             self.sfzh_normalisation = self._initial_mass / np.sum(self.sfzh)
@@ -350,7 +350,7 @@ class Stars(StarsComponent):
         else:
             # Otherwise calculate the total initial mass by just summing the
             # SFZH grid
-            self.initial_mass = np.sum(self.sfzh) * Msun
+            self.initial_mass = unyt_quantity(np.sum(self.sfzh), units="Msun")
 
         # Ensure sf_hist and metal_dist reflect the rescaled sfzh
         self.sf_hist = np.sum(self.sfzh, axis=1)
@@ -731,6 +731,51 @@ class Stars(StarsComponent):
 
         return new_mask
 
+    def get_fraction_outside_grid(self, grid, model=None):
+        """Get the fraction of the SFZH mass outside a grid's ranges.
+
+        This is the fraction of the mass in the SFZH at ages and
+        metallicities outside the grid's age and metallicity ranges. Unlike
+        particles, this mass is not clamped onto the grid's edges when the
+        emission is extracted. Extraction instead raises
+        InconsistentArguments if the SFZH axes differ from the grid's axes,
+        use get_sfzh to remap the SFZH onto the grid first.
+
+        Args:
+            grid (Grid):
+                The grid to compare to.
+            model (EmissionModel):
+                Unused, the SFZH defines the ages and metallicities.
+
+        Returns:
+            float:
+                The fraction of the SFZH mass outside the grid's age and
+                metallicity ranges.
+        """
+        # Nothing is outside the grid if there is no mass
+        total = np.sum(self.sfzh)
+        if total == 0.0:
+            return 0.0
+
+        # We can only compare to grids with age and metallicity axes
+        if "ages" not in grid.axes or "metallicities" not in grid.axes:
+            raise exceptions.MissingAttribute(
+                f"Grid {grid.grid_name} has no age and metallicity axes "
+                f"to compare the SFZH to (axes: {grid.axes})."
+            )
+
+        # Flag the ages and metallicities inside the grid's range
+        ages_inside = (self.log10ages >= grid.log10ages.min()) & (
+            self.log10ages <= grid.log10ages.max()
+        )
+        metals_inside = (self.metallicities >= grid.metallicities.min()) & (
+            self.metallicities <= grid.metallicities.max()
+        )
+
+        # Sum the mass in the bins inside along both axes
+        inside = np.sum(self.sfzh, where=np.outer(ages_inside, metals_inside))
+        return float(1.0 - inside / total)
+
     def calculate_median_age(self):
         """Calculate the median age of the stellar population."""
         return weighted_median(self.ages, self.sf_hist) * self.ages.units
@@ -845,6 +890,14 @@ class Stars(StarsComponent):
             if self.spectra[key]._fnu is not None:
                 self.spectra[key]._fnu *= conversion
 
+            # Any photometry of the unscaled spectra is now stale
+            self.spectra[key].photo_lnu = None
+            self.spectra[key].photo_fnu = None
+
+        # The same goes for the photometry held on the component itself
+        self.photo_lnu = {}
+        self.photo_fnu = {}
+
         # Apply correction to the SFZH
         self.sfzh *= conversion
 
@@ -906,6 +959,14 @@ class Stars(StarsComponent):
             self.spectra[key]._lnu *= conversion
             if self.spectra[key]._fnu is not None:
                 self.spectra[key]._fnu *= conversion
+
+            # Any photometry of the unscaled spectra is now stale
+            self.spectra[key].photo_lnu = None
+            self.spectra[key].photo_fnu = None
+
+        # The same goes for the photometry held on the component itself
+        self.photo_lnu = {}
+        self.photo_fnu = {}
 
         # Apply correction to the SFZH
         self.sfzh *= conversion
@@ -1270,7 +1331,9 @@ class Stars(StarsComponent):
         overlap_ends = np.minimum(bin_ends, t_end)
         overlap_durations = np.maximum(0, overlap_ends - overlap_starts)
 
-        total_mass_in_range = np.sum(rates * overlap_durations) * Msun
+        total_mass_in_range = unyt_quantity(
+            np.sum(rates * overlap_durations), units="Msun"
+        )
         range_duration = (t_end - t_start) * yr
         average_sfr = total_mass_in_range / range_duration
 
@@ -1328,7 +1391,7 @@ class Stars(StarsComponent):
         """
         surviving_mass = np.sum(self.calculate_surviving_sfzh(grid))
 
-        return surviving_mass * Msun
+        return unyt_quantity(surviving_mass, units="Msun")
 
     def get_ionising_photon_luminosity(
         self,
@@ -1377,7 +1440,7 @@ class Stars(StarsComponent):
         # Calculate the normalised SFZH grid and return the total mass.
         sfzh = self._get_normalised_sfzh(age)
 
-        return np.sum(sfzh) * Msun
+        return unyt_quantity(np.sum(sfzh), units="Msun")
 
     @accepts(age=yr)
     def calculate_surviving_mass_at_age(self, age, grid: Grid):
@@ -1402,4 +1465,6 @@ class Stars(StarsComponent):
         # surviving mass.
         sfzh = self._get_normalised_sfzh(age)
 
-        return np.sum(sfzh * grid.stellar_fraction) * Msun
+        return unyt_quantity(
+            np.sum(sfzh * grid.stellar_fraction), units="Msun"
+        )

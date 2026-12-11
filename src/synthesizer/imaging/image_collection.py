@@ -363,9 +363,16 @@ class ImageCollection(ImagingBase):
     def __iter__(self):
         """Overload iteration to allow simple looping over Image objects.
 
-        Combined with __next__ this enables for f in ImageCollection syntax
+        Combined with __next__ this enables for f in ImageCollection syntax.
+        Each call gets its own iterator (rather than sharing a cursor on the
+        collection) so the collection can be looped over concurrently, e.g.
+        by the Pipeline's galaxy threads, or in nested loops.
+
+        Returns:
+            iterator:
+                Iterator over the Image objects in filter code order.
         """
-        return self
+        return (self.imgs[f] for f in self.filter_codes)
 
     def __next__(self):
         """Overload iteration to allow simple looping over Image objects.

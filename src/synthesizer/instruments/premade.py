@@ -11,6 +11,7 @@ The premade instruments are:
     - JWST/NIRCam.Narrow
     - JWST/NIRCam
     - JWST/MIRI
+    - JWST/NIRISS (imaging)
     - HST/WFC3.UVIS.Wide
     - HST/WFC3.UVIS.Medium
     - HST/WFC3.UVIS.Narrow
@@ -25,6 +26,16 @@ The premade instruments are:
     - HST/ACS_WFC
     - Euclid/NISP
     - Euclid/VIS
+    - Roman/WFI (imaging)
+    - Spitzer/IRAC
+    - WISE
+    - Rubin/LSSTCam
+    - Subaru/HSC
+    - Blanco/DECam
+    - SDSS
+    - Pan-STARRS1
+    - 2MASS
+    - VISTA/VIRCAM
 
 Example usage:
 
@@ -74,6 +85,7 @@ __all__ = [
     "JWSTNIRCamNarrow",
     "JWSTNIRCam",
     "JWSTMIRI",
+    "JWSTNIRISSImager",
     "JWSTNIRSpec",
     "JWST",
     "HSTWFC3UVISWide",
@@ -92,6 +104,16 @@ __all__ = [
     "EuclidNISP",
     "EuclidVIS",
     "Euclid",
+    "RomanWFIImager",
+    "SpitzerIRAC",
+    "WISE",
+    "RubinLSSTCam",
+    "SubaruHSC",
+    "BlancoDECam",
+    "SDSS",
+    "PanSTARRS1",
+    "TwoMASS",
+    "VISTAVIRCAM",
     "GALEX",
 ]
 
@@ -268,7 +290,7 @@ class JWSTNIRCamWide(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRCam_Wide.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRCamWide.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -384,7 +406,7 @@ class JWSTNIRCamMedium(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRCam_Medium.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRCamMedium.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -502,7 +524,7 @@ class JWSTNIRCamNarrow(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRCam_Narrow.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRCamNarrow.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -876,6 +898,125 @@ class JWSTMIRI(PhotometricImager):
         )
 
 
+class JWSTNIRISSImager(PhotometricImager):
+    """A class containing the imaging mode of JWST's NIRISS instrument.
+
+    Default label: "JWST.NIRISS.Imager"
+
+    Resolution: 0.066"
+
+    Available filters:
+        - F090W
+        - F115W
+        - F140M
+        - F150W
+        - F158M
+        - F200W
+        - F277W
+        - F356W
+        - F380M
+        - F430M
+        - F444W
+        - F480M
+
+
+    If this class is loaded from a file then it will also include PSFs for each
+    filter, derived using WebbPSF (using the defaults arguments).
+
+    For further details see :class:`PhotometricImager`.
+    """
+
+    # Define the filepath to the instrument cache file (it will be here
+    # after downloading)
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/JWST_NIRISSImager.hdf5"
+
+    # Define the available filters
+    available_filters = [
+        "JWST/NIRISS.F090W",
+        "JWST/NIRISS.F115W",
+        "JWST/NIRISS.F140M",
+        "JWST/NIRISS.F150W",
+        "JWST/NIRISS.F158M",
+        "JWST/NIRISS.F200W",
+        "JWST/NIRISS.F277W",
+        "JWST/NIRISS.F356W",
+        "JWST/NIRISS.F380M",
+        "JWST/NIRISS.F430M",
+        "JWST/NIRISS.F444W",
+        "JWST/NIRISS.F480M",
+    ]
+
+    def __init__(
+        self,
+        label="JWST.NIRISS.Imager",
+        filter_lams=None,
+        depth=None,
+        depth_app_radius=None,
+        snrs=None,
+        psfs=None,
+        noise_maps=None,
+        filter_subset=(),
+        **kwargs,
+    ):
+        """Initialise the JWST NIRISS imager.
+
+        Args:
+            label (str):
+                The label of the instrument. Default is "JWST.NIRISS.Imager".
+            filter_lams (unyt_array):
+                An optional wavelength array to resample the filter
+                transmission curves to. This should be a unyt array. Default
+                is None.
+            depth (dict/float):
+                The depth of the instrument in apparent mags. If filters are
+                passed depth must be a dictionary of depths with an entry
+                per filter. Default is None.
+            depth_app_radius (unyt_quantity):
+                The depth aperture radius of the instrument (with units). If
+                this is omitted but SNRs and depths are provided, it is assumed
+                that the depth is a point source depth. Default is None.
+            snrs (unyt_array):
+                The signal-to-noise ratios of the instrument. Default is None.
+            psfs (unyt_array):
+                The PSFs of the instrument. If doing imaging this should be a
+                dictionary of PSFs with an entry for each filter. If doing
+                resolved spectroscopy this should be an array. Default is None.
+            noise_maps (unyt_array):
+                The noise maps of the instrument. If doing imaging this should
+                be a dictionary of noise maps with an entry for each filter.
+                If doing resolved spectroscopy this should be an array with
+                noise as a function of wavelength. Default is None.
+            filter_subset (list/tuple):
+                A list of filters defining a subset of the filters to include
+                in the instrument. This should be a list of strings with the
+                filter names. If this is not provided, all filters defined in
+                this class will be included.
+            **kwargs: Keyword arguments to pass to the Instrument class.
+        """
+        # Create the list of SVO filters to get
+        filter_codes = filter_subset or self.available_filters
+
+        # Get the filters from SVO
+        filters = FilterCollection(
+            filter_codes=filter_codes,
+            new_lam=filter_lams,
+        )
+
+        # Call the parent constructor with the appropriate parameters
+        PhotometricImager.__init__(
+            self,
+            label=label,
+            filters=filters,
+            resolution=0.066 * arcsecond,
+            depth=depth,
+            depth_app_radius=depth_app_radius,
+            snrs=snrs,
+            psfs=psfs,
+            noise_maps=noise_maps,
+            **kwargs,
+        )
+
+
 class HSTWFC3UVISWide(PhotometricImager):
     """A class containing HST's WFC3/UVIS instrument (Wide).
 
@@ -904,7 +1045,7 @@ class HSTWFC3UVISWide(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_UVIS_Wide.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_UVISWide.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -1016,9 +1157,7 @@ class HSTWFC3UVISMedium(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = (
-        f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_UVIS_Medium.hdf5"
-    )
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_UVISMedium.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -1152,9 +1291,7 @@ class HSTWFC3UVISNarrow(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = (
-        f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_UVIS_Narrow.hdf5"
-    )
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_UVISNarrow.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -1495,7 +1632,7 @@ class HSTWFC3IRWide(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_IR_Wide.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_IRWide.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -1595,7 +1732,7 @@ class HSTWFC3IRMedium(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_IR_Medium.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_IRMedium.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -1696,7 +1833,7 @@ class HSTWFC3IRNarrow(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_IR_Narrow.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_WFC3_IRNarrow.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -1922,7 +2059,7 @@ class HSTACSWFCWide(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_ACS_WFC_Wide.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_ACS_WFCWide.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -2022,7 +2159,7 @@ class HSTACSWFCMedium(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_ACS_WFC_Medium.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_ACS_WFCMedium.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -2117,7 +2254,7 @@ class HSTACSWFCNarrow(PhotometricImager):
 
     # Define the filepath to the instrument cache file (it will be here
     # after downloading)
-    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_ACS_WFC_Narrow.hdf5"
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/HST_ACS_WFCNarrow.hdf5"
 
     # Define the available filters
     available_filters = [
@@ -2490,6 +2627,1100 @@ class EuclidVIS(PhotometricImager):
             label=label,
             filters=filters,
             resolution=0.10 * arcsecond,
+            depth=depth,
+            depth_app_radius=depth_app_radius,
+            snrs=snrs,
+            psfs=psfs,
+            noise_maps=noise_maps,
+            **kwargs,
+        )
+
+
+class RomanWFIImager(PhotometricImager):
+    """A class containing the imaging mode of Roman's Wide Field Instrument.
+
+    Default label: "Roman.WFI.Imager"
+
+    Resolution: 0.11"
+
+    Available filters:
+        - F062
+        - F087
+        - F106
+        - F129
+        - F146
+        - F158
+        - F184
+        - F213
+
+    For further details see :class:`PhotometricImager`.
+    """
+
+    # Define the filepath to the instrument cache file (it will be here
+    # after downloading)
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/Roman_WFIImager.hdf5"
+
+    # Define the available filters
+    available_filters = [
+        "Roman/WFI.F062",
+        "Roman/WFI.F087",
+        "Roman/WFI.F106",
+        "Roman/WFI.F129",
+        "Roman/WFI.F146",
+        "Roman/WFI.F158",
+        "Roman/WFI.F184",
+        "Roman/WFI.F213",
+    ]
+
+    def __init__(
+        self,
+        label="Roman.WFI.Imager",
+        filter_lams=None,
+        depth=None,
+        depth_app_radius=None,
+        snrs=None,
+        psfs=None,
+        noise_maps=None,
+        filter_subset=(),
+        **kwargs,
+    ):
+        """Initialise the Roman WFI imager.
+
+        Args:
+            label (str):
+                The label of the instrument. Default is "Roman.WFI.Imager".
+            filter_lams (unyt_array):
+                An optional wavelength array to resample the filter
+                transmission curves to. This should be a unyt array. Default
+                is None.
+            depth (dict/float):
+                The depth of the instrument in apparent mags. If filters are
+                passed depth must be a dictionary of depths with an entry
+                per filter. Default is None.
+            depth_app_radius (unyt_quantity):
+                The depth aperture radius of the instrument (with units). If
+                this is omitted but SNRs and depths are provided, it is assumed
+                that the depth is a point source depth. Default is None.
+            snrs (unyt_array):
+                The signal-to-noise ratios of the instrument. Default is None.
+            psfs (dict):
+                The PSFs of the instrument. This should be a dictionary of PSFs
+                with an entry for each filter. Default is None.
+            noise_maps (dict):
+                The noise maps of the instrument. This should be a dictionary
+                of noise maps with an entry for each filter. Default is None.
+            filter_subset (list/tuple):
+                A list of filters defining a subset of the filters to include
+                in the instrument. This should be a list of strings with the
+                filter names. If this is not provided, all filters defined in
+                this class will be included.
+            **kwargs: Keyword arguments to pass to the Instrument class.
+        """
+        # Create the list of SVO filters to get
+        filter_codes = filter_subset or self.available_filters
+
+        # Get the filters from SVO
+        filters = FilterCollection(
+            filter_codes=filter_codes,
+            new_lam=filter_lams,
+        )
+
+        # Call the parent constructor with the appropriate parameters
+        PhotometricImager.__init__(
+            self,
+            label=label,
+            filters=filters,
+            resolution=0.11 * arcsecond,
+            depth=depth,
+            depth_app_radius=depth_app_radius,
+            snrs=snrs,
+            psfs=psfs,
+            noise_maps=noise_maps,
+            **kwargs,
+        )
+
+
+class SpitzerIRAC(PhotometricImager):
+    """A class containing the properties of Spitzer's IRAC instrument.
+
+    Default label: "Spitzer.IRAC"
+
+    Resolution: 1.22"
+
+    Available filters:
+        - I1
+        - I2
+        - I3
+        - I4
+
+    The resolution is the native detector pixel scale.
+
+    If this class is loaded from a file then it will also include PRFs for each
+    filter, taken from the array centre PRFs provided by IRSA.
+
+    For further details see :class:`PhotometricImager`.
+    """
+
+    # Define the filepath to the instrument cache file (it will be here
+    # after downloading)
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/Spitzer_IRAC.hdf5"
+
+    # Define the available filters
+    available_filters = [
+        "Spitzer/IRAC.I1",
+        "Spitzer/IRAC.I2",
+        "Spitzer/IRAC.I3",
+        "Spitzer/IRAC.I4",
+    ]
+
+    def __init__(
+        self,
+        label="Spitzer.IRAC",
+        filter_lams=None,
+        depth=None,
+        depth_app_radius=None,
+        snrs=None,
+        psfs=None,
+        noise_maps=None,
+        filter_subset=(),
+        **kwargs,
+    ):
+        """Initialise the SpitzerIRAC instrument.
+
+        Args:
+            label (str):
+                The label of the instrument. Default is "Spitzer.IRAC".
+            filter_lams (unyt_array):
+                An optional wavelength array to resample the filter
+                transmission curves to. This should be a unyt array. Default
+                is None.
+            depth (dict/float):
+                The depth of the instrument in apparent mags. If filters are
+                passed depth must be a dictionary of depths with an entry
+                per filter. Default is None.
+            depth_app_radius (unyt_quantity):
+                The depth aperture radius of the instrument (with units). If
+                this is omitted but SNRs and depths are provided, it is assumed
+                that the depth is a point source depth. Default is None.
+            snrs (unyt_array):
+                The signal-to-noise ratios of the instrument. Default is None.
+            psfs (dict):
+                The PSFs of the instrument. This should be a dictionary of PSFs
+                with an entry for each filter. Default is None.
+            noise_maps (dict):
+                The noise maps of the instrument. This should be a dictionary
+                of noise maps with an entry for each filter. Default is None.
+            filter_subset (list/tuple):
+                A list of filters defining a subset of the filters to include
+                in the instrument. This should be a list of strings with the
+                filter names. If this is not provided, all filters defined in
+                this class will be included.
+            **kwargs: Keyword arguments to pass to the Instrument class.
+        """
+        # Create the list of SVO filters to get
+        filter_codes = filter_subset or self.available_filters
+
+        # Get the filters from SVO
+        filters = FilterCollection(
+            filter_codes=filter_codes,
+            new_lam=filter_lams,
+        )
+
+        # Call the parent constructor with the appropriate parameters
+        PhotometricImager.__init__(
+            self,
+            label=label,
+            filters=filters,
+            resolution=1.22 * arcsecond,
+            depth=depth,
+            depth_app_radius=depth_app_radius,
+            snrs=snrs,
+            psfs=psfs,
+            noise_maps=noise_maps,
+            **kwargs,
+        )
+
+
+class WISE(PhotometricImager):
+    """A class containing the properties of the WISE instrument.
+
+    Default label: "WISE"
+
+    Resolution: 1.375"
+
+    Available filters:
+        - W1
+        - W2
+        - W3
+        - W4
+
+    The resolution is the pixel scale of the WISE Atlas images rather than the
+    native detector pixel scale.
+
+    If this class is loaded from a file then it will also include PSFs for each
+    filter, taken from the Atlas image PSFs provided by IRSA.
+
+    For further details see :class:`PhotometricImager`.
+    """
+
+    # Define the filepath to the instrument cache file (it will be here
+    # after downloading)
+    _instrument_cache_file = f"{INSTRUMENT_CACHE_DIR}/WISE.hdf5"
+
+    # Define the available filters
+    available_filters = [
+        "WISE/WISE.W1",
+        "WISE/WISE.W2",
+        "WISE/WISE.W3",
+        "WISE/WISE.W4",
+    ]
+
+    def __init__(
+        self,
+        label="WISE",
+        filter_lams=None,
+        depth=None,
+        depth_app_radius=None,
+        snrs=None,
+        psfs=None,
+        noise_maps=None,
+        filter_subset=(),
+        **kwargs,
+    ):
+        """Initialise the WISE instrument.
+
+        Args:
+            label (str):
+                The label of the instrument. Default is "WISE".
+            filter_lams (unyt_array):
+                An optional wavelength array to resample the filter
+                transmission curves to. This should be a unyt array. Default
+                is None.
+            depth (dict/float):
+                The depth of the instrument in apparent mags. If filters are
+                passed depth must be a dictionary of depths with an entry
+                per filter. Default is None.
+            depth_app_radius (unyt_quantity):
+                The depth aperture radius of the instrument (with units). If
+                this is omitted but SNRs and depths are provided, it is assumed
+                that the depth is a point source depth. Default is None.
+            snrs (unyt_array):
+                The signal-to-noise ratios of the instrument. Default is None.
+            psfs (dict):
+                The PSFs of the instrument. This should be a dictionary of PSFs
+                with an entry for each filter. Default is None.
+            noise_maps (dict):
+                The noise maps of the instrument. This should be a dictionary
+                of noise maps with an entry for each filter. Default is None.
+            filter_subset (list/tuple):
+                A list of filters defining a subset of the filters to include
+                in the instrument. This should be a list of strings with the
+                filter names. If this is not provided, all filters defined in
+                this class will be included.
+            **kwargs: Keyword arguments to pass to the Instrument class.
+        """
+        # Create the list of SVO filters to get
+        filter_codes = filter_subset or self.available_filters
+
+        # Get the filters from SVO
+        filters = FilterCollection(
+            filter_codes=filter_codes,
+            new_lam=filter_lams,
+        )
+
+        # Call the parent constructor with the appropriate parameters
+        PhotometricImager.__init__(
+            self,
+            label=label,
+            filters=filters,
+            resolution=1.375 * arcsecond,
+            depth=depth,
+            depth_app_radius=depth_app_radius,
+            snrs=snrs,
+            psfs=psfs,
+            noise_maps=noise_maps,
+            **kwargs,
+        )
+
+
+class RubinLSSTCam(PhotometricImager):
+    """A class containing the properties of Rubin's LSSTCam instrument.
+
+    Default label: "Rubin.LSSTCam"
+
+    Resolution: 0.2"
+
+    Available filters:
+        - u
+        - g
+        - r
+        - i
+        - z
+        - y
+
+    For further details see :class:`PhotometricImager`.
+    """
+
+    # Define the available filters
+    available_filters = [
+        "LSST/LSST.u",
+        "LSST/LSST.g",
+        "LSST/LSST.r",
+        "LSST/LSST.i",
+        "LSST/LSST.z",
+        "LSST/LSST.y",
+    ]
+
+    @classmethod
+    def load(cls, *args, **kwargs):
+        """Raise an error since there is no instrument cache file to load.
+
+        Args:
+            *args: Ignored.
+            **kwargs: Ignored.
+
+        Raises:
+            NotImplementedError: Always, this instrument can only be
+                instantiated directly.
+        """
+        raise NotImplementedError(
+            "RubinLSSTCam does not support loading from an instrument "
+            "cache file. Please instantiate it directly using "
+            "RubinLSSTCam(...)."
+        )
+
+    def __init__(
+        self,
+        label="Rubin.LSSTCam",
+        filter_lams=None,
+        depth=None,
+        depth_app_radius=None,
+        snrs=None,
+        psfs=None,
+        noise_maps=None,
+        filter_subset=(),
+        **kwargs,
+    ):
+        """Initialise the RubinLSSTCam instrument.
+
+        Args:
+            label (str):
+                The label of the instrument. Default is "Rubin.LSSTCam".
+            filter_lams (unyt_array):
+                An optional wavelength array to resample the filter
+                transmission curves to. This should be a unyt array. Default
+                is None.
+            depth (dict/float):
+                The depth of the instrument in apparent mags. If filters are
+                passed depth must be a dictionary of depths with an entry
+                per filter. Default is None.
+            depth_app_radius (unyt_quantity):
+                The depth aperture radius of the instrument (with units). If
+                this is omitted but SNRs and depths are provided, it is assumed
+                that the depth is a point source depth. Default is None.
+            snrs (unyt_array):
+                The signal-to-noise ratios of the instrument. Default is None.
+            psfs (dict):
+                The PSFs of the instrument. This should be a dictionary of PSFs
+                with an entry for each filter. Default is None.
+            noise_maps (dict):
+                The noise maps of the instrument. This should be a dictionary
+                of noise maps with an entry for each filter. Default is None.
+            filter_subset (list/tuple):
+                A list of filters defining a subset of the filters to include
+                in the instrument. This should be a list of strings with the
+                filter names. If this is not provided, all filters defined in
+                this class will be included.
+            **kwargs: Keyword arguments to pass to the Instrument class.
+        """
+        # Create the list of SVO filters to get
+        filter_codes = filter_subset or self.available_filters
+
+        # Get the filters from SVO
+        filters = FilterCollection(
+            filter_codes=filter_codes,
+            new_lam=filter_lams,
+        )
+
+        # Call the parent constructor with the appropriate parameters
+        PhotometricImager.__init__(
+            self,
+            label=label,
+            filters=filters,
+            resolution=0.2 * arcsecond,
+            depth=depth,
+            depth_app_radius=depth_app_radius,
+            snrs=snrs,
+            psfs=psfs,
+            noise_maps=noise_maps,
+            **kwargs,
+        )
+
+
+class SubaruHSC(PhotometricImager):
+    """A class containing the properties of Subaru's HSC instrument.
+
+    Default label: "Subaru.HSC"
+
+    Resolution: 0.168"
+
+    Available filters:
+        - g
+        - r
+        - i
+        - z
+        - Y
+
+    For further details see :class:`PhotometricImager`.
+    """
+
+    # Define the available filters
+    available_filters = [
+        "Subaru/HSC.g",
+        "Subaru/HSC.r",
+        "Subaru/HSC.i",
+        "Subaru/HSC.z",
+        "Subaru/HSC.Y",
+    ]
+
+    @classmethod
+    def load(cls, *args, **kwargs):
+        """Raise an error since there is no instrument cache file to load.
+
+        Args:
+            *args: Ignored.
+            **kwargs: Ignored.
+
+        Raises:
+            NotImplementedError: Always, this instrument can only be
+                instantiated directly.
+        """
+        raise NotImplementedError(
+            "SubaruHSC does not support loading from an instrument "
+            "cache file. Please instantiate it directly using "
+            "SubaruHSC(...)."
+        )
+
+    def __init__(
+        self,
+        label="Subaru.HSC",
+        filter_lams=None,
+        depth=None,
+        depth_app_radius=None,
+        snrs=None,
+        psfs=None,
+        noise_maps=None,
+        filter_subset=(),
+        **kwargs,
+    ):
+        """Initialise the SubaruHSC instrument.
+
+        Args:
+            label (str):
+                The label of the instrument. Default is "Subaru.HSC".
+            filter_lams (unyt_array):
+                An optional wavelength array to resample the filter
+                transmission curves to. This should be a unyt array. Default
+                is None.
+            depth (dict/float):
+                The depth of the instrument in apparent mags. If filters are
+                passed depth must be a dictionary of depths with an entry
+                per filter. Default is None.
+            depth_app_radius (unyt_quantity):
+                The depth aperture radius of the instrument (with units). If
+                this is omitted but SNRs and depths are provided, it is assumed
+                that the depth is a point source depth. Default is None.
+            snrs (unyt_array):
+                The signal-to-noise ratios of the instrument. Default is None.
+            psfs (dict):
+                The PSFs of the instrument. This should be a dictionary of PSFs
+                with an entry for each filter. Default is None.
+            noise_maps (dict):
+                The noise maps of the instrument. This should be a dictionary
+                of noise maps with an entry for each filter. Default is None.
+            filter_subset (list/tuple):
+                A list of filters defining a subset of the filters to include
+                in the instrument. This should be a list of strings with the
+                filter names. If this is not provided, all filters defined in
+                this class will be included.
+            **kwargs: Keyword arguments to pass to the Instrument class.
+        """
+        # Create the list of SVO filters to get
+        filter_codes = filter_subset or self.available_filters
+
+        # Get the filters from SVO
+        filters = FilterCollection(
+            filter_codes=filter_codes,
+            new_lam=filter_lams,
+        )
+
+        # Call the parent constructor with the appropriate parameters
+        PhotometricImager.__init__(
+            self,
+            label=label,
+            filters=filters,
+            resolution=0.168 * arcsecond,
+            depth=depth,
+            depth_app_radius=depth_app_radius,
+            snrs=snrs,
+            psfs=psfs,
+            noise_maps=noise_maps,
+            **kwargs,
+        )
+
+
+class BlancoDECam(PhotometricImager):
+    """A class containing the properties of Blanco's DECam instrument.
+
+    Default label: "Blanco.DECam"
+
+    Resolution: 0.263"
+
+    Available filters:
+        - u
+        - g
+        - r
+        - i
+        - z
+        - Y
+
+    For further details see :class:`PhotometricImager`.
+    """
+
+    # Define the available filters
+    available_filters = [
+        "CTIO/DECam.u",
+        "CTIO/DECam.g",
+        "CTIO/DECam.r",
+        "CTIO/DECam.i",
+        "CTIO/DECam.z",
+        "CTIO/DECam.Y",
+    ]
+
+    @classmethod
+    def load(cls, *args, **kwargs):
+        """Raise an error since there is no instrument cache file to load.
+
+        Args:
+            *args: Ignored.
+            **kwargs: Ignored.
+
+        Raises:
+            NotImplementedError: Always, this instrument can only be
+                instantiated directly.
+        """
+        raise NotImplementedError(
+            "BlancoDECam does not support loading from an instrument "
+            "cache file. Please instantiate it directly using "
+            "BlancoDECam(...)."
+        )
+
+    def __init__(
+        self,
+        label="Blanco.DECam",
+        filter_lams=None,
+        depth=None,
+        depth_app_radius=None,
+        snrs=None,
+        psfs=None,
+        noise_maps=None,
+        filter_subset=(),
+        **kwargs,
+    ):
+        """Initialise the BlancoDECam instrument.
+
+        Args:
+            label (str):
+                The label of the instrument. Default is "Blanco.DECam".
+            filter_lams (unyt_array):
+                An optional wavelength array to resample the filter
+                transmission curves to. This should be a unyt array. Default
+                is None.
+            depth (dict/float):
+                The depth of the instrument in apparent mags. If filters are
+                passed depth must be a dictionary of depths with an entry
+                per filter. Default is None.
+            depth_app_radius (unyt_quantity):
+                The depth aperture radius of the instrument (with units). If
+                this is omitted but SNRs and depths are provided, it is assumed
+                that the depth is a point source depth. Default is None.
+            snrs (unyt_array):
+                The signal-to-noise ratios of the instrument. Default is None.
+            psfs (dict):
+                The PSFs of the instrument. This should be a dictionary of PSFs
+                with an entry for each filter. Default is None.
+            noise_maps (dict):
+                The noise maps of the instrument. This should be a dictionary
+                of noise maps with an entry for each filter. Default is None.
+            filter_subset (list/tuple):
+                A list of filters defining a subset of the filters to include
+                in the instrument. This should be a list of strings with the
+                filter names. If this is not provided, all filters defined in
+                this class will be included.
+            **kwargs: Keyword arguments to pass to the Instrument class.
+        """
+        # Create the list of SVO filters to get
+        filter_codes = filter_subset or self.available_filters
+
+        # Get the filters from SVO
+        filters = FilterCollection(
+            filter_codes=filter_codes,
+            new_lam=filter_lams,
+        )
+
+        # Call the parent constructor with the appropriate parameters
+        PhotometricImager.__init__(
+            self,
+            label=label,
+            filters=filters,
+            resolution=0.263 * arcsecond,
+            depth=depth,
+            depth_app_radius=depth_app_radius,
+            snrs=snrs,
+            psfs=psfs,
+            noise_maps=noise_maps,
+            **kwargs,
+        )
+
+
+class SDSS(PhotometricImager):
+    """A class containing the properties of the SDSS imaging camera.
+
+    Default label: "SDSS"
+
+    Resolution: 0.396"
+
+    Available filters:
+        - u
+        - g
+        - r
+        - i
+        - z
+
+    For further details see :class:`PhotometricImager`.
+    """
+
+    # Define the available filters
+    available_filters = [
+        "SLOAN/SDSS.u",
+        "SLOAN/SDSS.g",
+        "SLOAN/SDSS.r",
+        "SLOAN/SDSS.i",
+        "SLOAN/SDSS.z",
+    ]
+
+    @classmethod
+    def load(cls, *args, **kwargs):
+        """Raise an error since there is no instrument cache file to load.
+
+        Args:
+            *args: Ignored.
+            **kwargs: Ignored.
+
+        Raises:
+            NotImplementedError: Always, this instrument can only be
+                instantiated directly.
+        """
+        raise NotImplementedError(
+            "SDSS does not support loading from an instrument "
+            "cache file. Please instantiate it directly using "
+            "SDSS(...)."
+        )
+
+    def __init__(
+        self,
+        label="SDSS",
+        filter_lams=None,
+        depth=None,
+        depth_app_radius=None,
+        snrs=None,
+        psfs=None,
+        noise_maps=None,
+        filter_subset=(),
+        **kwargs,
+    ):
+        """Initialise the SDSS instrument.
+
+        Args:
+            label (str):
+                The label of the instrument. Default is "SDSS".
+            filter_lams (unyt_array):
+                An optional wavelength array to resample the filter
+                transmission curves to. This should be a unyt array. Default
+                is None.
+            depth (dict/float):
+                The depth of the instrument in apparent mags. If filters are
+                passed depth must be a dictionary of depths with an entry
+                per filter. Default is None.
+            depth_app_radius (unyt_quantity):
+                The depth aperture radius of the instrument (with units). If
+                this is omitted but SNRs and depths are provided, it is assumed
+                that the depth is a point source depth. Default is None.
+            snrs (unyt_array):
+                The signal-to-noise ratios of the instrument. Default is None.
+            psfs (dict):
+                The PSFs of the instrument. This should be a dictionary of PSFs
+                with an entry for each filter. Default is None.
+            noise_maps (dict):
+                The noise maps of the instrument. This should be a dictionary
+                of noise maps with an entry for each filter. Default is None.
+            filter_subset (list/tuple):
+                A list of filters defining a subset of the filters to include
+                in the instrument. This should be a list of strings with the
+                filter names. If this is not provided, all filters defined in
+                this class will be included.
+            **kwargs: Keyword arguments to pass to the Instrument class.
+        """
+        # Create the list of SVO filters to get
+        filter_codes = filter_subset or self.available_filters
+
+        # Get the filters from SVO
+        filters = FilterCollection(
+            filter_codes=filter_codes,
+            new_lam=filter_lams,
+        )
+
+        # Call the parent constructor with the appropriate parameters
+        PhotometricImager.__init__(
+            self,
+            label=label,
+            filters=filters,
+            resolution=0.396 * arcsecond,
+            depth=depth,
+            depth_app_radius=depth_app_radius,
+            snrs=snrs,
+            psfs=psfs,
+            noise_maps=noise_maps,
+            **kwargs,
+        )
+
+
+class PanSTARRS1(PhotometricImager):
+    """A class containing the properties of the Pan-STARRS1 GPC1 instrument.
+
+    Default label: "PanSTARRS1"
+
+    Resolution: 0.258"
+
+    Available filters:
+        - g
+        - r
+        - i
+        - z
+        - y
+
+    For further details see :class:`PhotometricImager`.
+    """
+
+    # Define the available filters
+    available_filters = [
+        "PAN-STARRS/PS1.g",
+        "PAN-STARRS/PS1.r",
+        "PAN-STARRS/PS1.i",
+        "PAN-STARRS/PS1.z",
+        "PAN-STARRS/PS1.y",
+    ]
+
+    @classmethod
+    def load(cls, *args, **kwargs):
+        """Raise an error since there is no instrument cache file to load.
+
+        Args:
+            *args: Ignored.
+            **kwargs: Ignored.
+
+        Raises:
+            NotImplementedError: Always, this instrument can only be
+                instantiated directly.
+        """
+        raise NotImplementedError(
+            "PanSTARRS1 does not support loading from an instrument "
+            "cache file. Please instantiate it directly using "
+            "PanSTARRS1(...)."
+        )
+
+    def __init__(
+        self,
+        label="PanSTARRS1",
+        filter_lams=None,
+        depth=None,
+        depth_app_radius=None,
+        snrs=None,
+        psfs=None,
+        noise_maps=None,
+        filter_subset=(),
+        **kwargs,
+    ):
+        """Initialise the PanSTARRS1 instrument.
+
+        Args:
+            label (str):
+                The label of the instrument. Default is "PanSTARRS1".
+            filter_lams (unyt_array):
+                An optional wavelength array to resample the filter
+                transmission curves to. This should be a unyt array. Default
+                is None.
+            depth (dict/float):
+                The depth of the instrument in apparent mags. If filters are
+                passed depth must be a dictionary of depths with an entry
+                per filter. Default is None.
+            depth_app_radius (unyt_quantity):
+                The depth aperture radius of the instrument (with units). If
+                this is omitted but SNRs and depths are provided, it is assumed
+                that the depth is a point source depth. Default is None.
+            snrs (unyt_array):
+                The signal-to-noise ratios of the instrument. Default is None.
+            psfs (dict):
+                The PSFs of the instrument. This should be a dictionary of PSFs
+                with an entry for each filter. Default is None.
+            noise_maps (dict):
+                The noise maps of the instrument. This should be a dictionary
+                of noise maps with an entry for each filter. Default is None.
+            filter_subset (list/tuple):
+                A list of filters defining a subset of the filters to include
+                in the instrument. This should be a list of strings with the
+                filter names. If this is not provided, all filters defined in
+                this class will be included.
+            **kwargs: Keyword arguments to pass to the Instrument class.
+        """
+        # Create the list of SVO filters to get
+        filter_codes = filter_subset or self.available_filters
+
+        # Get the filters from SVO
+        filters = FilterCollection(
+            filter_codes=filter_codes,
+            new_lam=filter_lams,
+        )
+
+        # Call the parent constructor with the appropriate parameters
+        PhotometricImager.__init__(
+            self,
+            label=label,
+            filters=filters,
+            resolution=0.258 * arcsecond,
+            depth=depth,
+            depth_app_radius=depth_app_radius,
+            snrs=snrs,
+            psfs=psfs,
+            noise_maps=noise_maps,
+            **kwargs,
+        )
+
+
+class TwoMASS(PhotometricImager):
+    """A class containing the properties of the 2MASS cameras.
+
+    Default label: "2MASS"
+
+    Resolution: 1.0"
+
+    Available filters:
+        - J
+        - H
+        - Ks
+
+    The resolution is the pixel scale of the 2MASS Atlas images rather than
+    the native detector pixel scale.
+
+    For further details see :class:`PhotometricImager`.
+    """
+
+    # Define the available filters
+    available_filters = [
+        "2MASS/2MASS.J",
+        "2MASS/2MASS.H",
+        "2MASS/2MASS.Ks",
+    ]
+
+    @classmethod
+    def load(cls, *args, **kwargs):
+        """Raise an error since there is no instrument cache file to load.
+
+        Args:
+            *args: Ignored.
+            **kwargs: Ignored.
+
+        Raises:
+            NotImplementedError: Always, this instrument can only be
+                instantiated directly.
+        """
+        raise NotImplementedError(
+            "TwoMASS does not support loading from an instrument "
+            "cache file. Please instantiate it directly using "
+            "TwoMASS(...)."
+        )
+
+    def __init__(
+        self,
+        label="2MASS",
+        filter_lams=None,
+        depth=None,
+        depth_app_radius=None,
+        snrs=None,
+        psfs=None,
+        noise_maps=None,
+        filter_subset=(),
+        **kwargs,
+    ):
+        """Initialise the TwoMASS instrument.
+
+        Args:
+            label (str):
+                The label of the instrument. Default is "2MASS".
+            filter_lams (unyt_array):
+                An optional wavelength array to resample the filter
+                transmission curves to. This should be a unyt array. Default
+                is None.
+            depth (dict/float):
+                The depth of the instrument in apparent mags. If filters are
+                passed depth must be a dictionary of depths with an entry
+                per filter. Default is None.
+            depth_app_radius (unyt_quantity):
+                The depth aperture radius of the instrument (with units). If
+                this is omitted but SNRs and depths are provided, it is assumed
+                that the depth is a point source depth. Default is None.
+            snrs (unyt_array):
+                The signal-to-noise ratios of the instrument. Default is None.
+            psfs (dict):
+                The PSFs of the instrument. This should be a dictionary of PSFs
+                with an entry for each filter. Default is None.
+            noise_maps (dict):
+                The noise maps of the instrument. This should be a dictionary
+                of noise maps with an entry for each filter. Default is None.
+            filter_subset (list/tuple):
+                A list of filters defining a subset of the filters to include
+                in the instrument. This should be a list of strings with the
+                filter names. If this is not provided, all filters defined in
+                this class will be included.
+            **kwargs: Keyword arguments to pass to the Instrument class.
+        """
+        # Create the list of SVO filters to get
+        filter_codes = filter_subset or self.available_filters
+
+        # Get the filters from SVO
+        filters = FilterCollection(
+            filter_codes=filter_codes,
+            new_lam=filter_lams,
+        )
+
+        # Call the parent constructor with the appropriate parameters
+        PhotometricImager.__init__(
+            self,
+            label=label,
+            filters=filters,
+            resolution=1.0 * arcsecond,
+            depth=depth,
+            depth_app_radius=depth_app_radius,
+            snrs=snrs,
+            psfs=psfs,
+            noise_maps=noise_maps,
+            **kwargs,
+        )
+
+
+class VISTAVIRCAM(PhotometricImager):
+    """A class containing the properties of VISTA's VIRCAM instrument.
+
+    Default label: "VISTA.VIRCAM"
+
+    Resolution: 0.34"
+
+    Available filters:
+        - Z
+        - Y
+        - J
+        - H
+        - Ks
+
+    For further details see :class:`PhotometricImager`.
+    """
+
+    # Define the available filters
+    available_filters = [
+        "Paranal/VISTA.Z",
+        "Paranal/VISTA.Y",
+        "Paranal/VISTA.J",
+        "Paranal/VISTA.H",
+        "Paranal/VISTA.Ks",
+    ]
+
+    @classmethod
+    def load(cls, *args, **kwargs):
+        """Raise an error since there is no instrument cache file to load.
+
+        Args:
+            *args: Ignored.
+            **kwargs: Ignored.
+
+        Raises:
+            NotImplementedError: Always, this instrument can only be
+                instantiated directly.
+        """
+        raise NotImplementedError(
+            "VISTAVIRCAM does not support loading from an instrument "
+            "cache file. Please instantiate it directly using "
+            "VISTAVIRCAM(...)."
+        )
+
+    def __init__(
+        self,
+        label="VISTA.VIRCAM",
+        filter_lams=None,
+        depth=None,
+        depth_app_radius=None,
+        snrs=None,
+        psfs=None,
+        noise_maps=None,
+        filter_subset=(),
+        **kwargs,
+    ):
+        """Initialise the VISTAVIRCAM instrument.
+
+        Args:
+            label (str):
+                The label of the instrument. Default is "VISTA.VIRCAM".
+            filter_lams (unyt_array):
+                An optional wavelength array to resample the filter
+                transmission curves to. This should be a unyt array. Default
+                is None.
+            depth (dict/float):
+                The depth of the instrument in apparent mags. If filters are
+                passed depth must be a dictionary of depths with an entry
+                per filter. Default is None.
+            depth_app_radius (unyt_quantity):
+                The depth aperture radius of the instrument (with units). If
+                this is omitted but SNRs and depths are provided, it is assumed
+                that the depth is a point source depth. Default is None.
+            snrs (unyt_array):
+                The signal-to-noise ratios of the instrument. Default is None.
+            psfs (dict):
+                The PSFs of the instrument. This should be a dictionary of PSFs
+                with an entry for each filter. Default is None.
+            noise_maps (dict):
+                The noise maps of the instrument. This should be a dictionary
+                of noise maps with an entry for each filter. Default is None.
+            filter_subset (list/tuple):
+                A list of filters defining a subset of the filters to include
+                in the instrument. This should be a list of strings with the
+                filter names. If this is not provided, all filters defined in
+                this class will be included.
+            **kwargs: Keyword arguments to pass to the Instrument class.
+        """
+        # Create the list of SVO filters to get
+        filter_codes = filter_subset or self.available_filters
+
+        # Get the filters from SVO
+        filters = FilterCollection(
+            filter_codes=filter_codes,
+            new_lam=filter_lams,
+        )
+
+        # Call the parent constructor with the appropriate parameters
+        PhotometricImager.__init__(
+            self,
+            label=label,
+            filters=filters,
+            resolution=0.34 * arcsecond,
             depth=depth,
             depth_app_radius=depth_app_radius,
             snrs=snrs,
@@ -2895,6 +4126,7 @@ for _cached_premade_class in (
     JWSTNIRCamNarrow,
     JWSTNIRCam,
     JWSTMIRI,
+    JWSTNIRISSImager,
     HSTWFC3UVISWide,
     HSTWFC3UVISMedium,
     HSTWFC3UVISNarrow,
@@ -2909,5 +4141,8 @@ for _cached_premade_class in (
     HSTACSWFC,
     EuclidNISP,
     EuclidVIS,
+    RomanWFIImager,
+    SpitzerIRAC,
+    WISE,
 ):
     _cached_premade_class.load = classmethod(_load_cached_premade_imager)
