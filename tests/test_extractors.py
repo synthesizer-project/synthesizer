@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from unyt import Hz, Msun, deg, erg, s, yr
+from unyt import Hz, Msun, Myr, deg, erg, s, yr
 
 from synthesizer.emission_models import IncidentEmission
 from synthesizer.emission_models.extractors.extractor import (
@@ -735,6 +735,27 @@ class TestGridCheck:
         # The logged ages derived from the model aren't stored on the stars
         assert np.array_equal(stars.log10ages, log10ages)
         assert stars.get_fraction_outside_grid(test_grid) == 0.0
+
+    def test_model_override_in_other_units(self, test_grid):
+        """A model's unlogged override needn't be in the grid's units.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = ParticleStars(
+            initial_masses=np.full(2, 1e6) * Msun,
+            ages=np.array([1e7, 1e8]) * yr,
+            metallicities=np.full(2, 0.01),
+        )
+
+        # The same override as above (one particle beyond the grid) in Myr
+        model = MagicMock(
+            fixed_parameters={"ages": np.array([1e1, 1e6]) * Myr}
+        )
+        assert np.isclose(
+            stars.get_fraction_outside_grid(test_grid, model), 0.5
+        )
 
     def test_galaxy_components(self, test_grid):
         """A galaxy reports each component with the grid's axes.

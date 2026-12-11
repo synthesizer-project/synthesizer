@@ -443,9 +443,20 @@ class Component(ABC):
                 and axis_name not in fixed
                 and (axis in fixed or not hasattr(self, axis_name))
             ):
-                value = np.log10(
-                    get_param(axis, model, None, self, preserve_units=True)
-                )
+                value = get_param(axis, model, None, self, preserve_units=True)
+
+                # The unlogged values may not be in the grid's units, shift
+                # the grid's logged range into theirs before logging
+                units = grid._axes_units[axis]
+                if (
+                    isinstance(value, (unyt_array, unyt_quantity))
+                    and units != "dimensionless"
+                ):
+                    shift = np.log10(
+                        get_attr_unit_conversion(units, value.units)
+                    )
+                    lo, hi = lo + shift, hi + shift
+                value = np.log10(value)
             else:
                 value = get_param(
                     axis_name, model, None, self, preserve_units=True
