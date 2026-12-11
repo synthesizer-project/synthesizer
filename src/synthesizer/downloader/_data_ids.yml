@@ -59,6 +59,14 @@ InstrumentData:
     dataset: jwst-nircam-narrow
   JWST_NIRCamWide.hdf5:
     dataset: jwst-nircam-wide
+  JWST_NIRISSImager.hdf5:
+    dataset: jwst-niriss-imager
+  Roman_WFIImager.hdf5:
+    dataset: roman-wfi-imager
+  Spitzer_IRAC.hdf5:
+    dataset: spitzer-irac
+  WISE.hdf5:
+    dataset: wise
 GenerationData:
   sed.ssz0001.bhb:
     dataset: generation-sed-ssz0001-bhb
