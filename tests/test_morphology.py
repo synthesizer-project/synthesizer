@@ -1505,6 +1505,41 @@ class TestImagingExtension:
         np.testing.assert_allclose(img.arr[20, ny // 2], 2.0, rtol=1e-6)
         np.testing.assert_allclose(img.arr[nx - 20, ny // 2], 5.0, rtol=1e-6)
 
+    def test_unknown_profile_can_not_be_imaged(self):
+        """Imaging a profile the extension doesn't know says so.
+
+        A child changing the profile itself (here by overriding
+        compute_density_grid) no longer has a profile the extension knows.
+        """
+
+        class Custom(Sersic2D):
+            """A Sersic profile the extension won't image."""
+
+            def compute_density_grid(self, x, y):
+                """Compute the density grid.
+
+                Args:
+                    x (unyt_array): x values on a 2D grid.
+                    y (unyt_array): y values on a 2D grid.
+
+                Returns:
+                    tuple: The density grid and its normalisation.
+                """
+                return super().compute_density_grid(x, y)
+
+        # On its own or alongside a profile the extension does know
+        img = Image(resolution=0.1 * kpc, fov=(4, 3) * kpc)
+        custom = Custom(r_eff=1 * kpc)
+        with pytest.raises(exceptions.UnimplementedFunctionality):
+            img.generate_img_smoothed(
+                unyt_quantity(1.0, units="Msun"), morphology=custom
+            )
+        with pytest.raises(exceptions.UnimplementedFunctionality):
+            img.generate_img_smoothed(
+                unyt_array([1.0, 2.0], "Msun"),
+                morphology=PerPopulation([Sersic2D(r_eff=1 * kpc), custom]),
+            )
+
     def test_images_from_morphology(self):
         """An ImageCollection can be made straight from a morphology.
 

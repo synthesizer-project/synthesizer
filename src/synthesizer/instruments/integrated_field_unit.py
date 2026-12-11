@@ -541,7 +541,7 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
 
         Args:
             component (Component): The parametric component providing the
-                morphology density grid.
+                morphology.
             sed (Sed): The saved spectra to turn into a data cube.
             fov (unyt_quantity): Width of the requested data cube.
             lam (unyt_array): Wavelength array defining the cube sampling.

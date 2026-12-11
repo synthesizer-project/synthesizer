@@ -3,7 +3,7 @@
 This file contains the definitions for the SpectralCube class. This class
 is used to generate and store spectral data cubes. This can be done in two
 ways: by sorting particle spectra into the data cube or by smoothing
-particles/a density grid over the data cube.
+particles/a morphology over the data cube.
 
 This file is part of the synthesizer package and is distributed under the
 terms of the MIT license. See the LICENSE.md file for details.
@@ -61,7 +61,7 @@ class SpectralCube(ImagingBase):
 
     This object is used to generate and store spectral data cube. This can be
     done in two ways: by sorting particle spectra into the data cube or by
-    smoothing particles/a density grid over the data cube.
+    smoothing particles/a morphology over the data cube.
 
     Attributes:
         lam (unyt_array, float):
