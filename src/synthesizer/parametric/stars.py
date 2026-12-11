@@ -732,11 +732,14 @@ class Stars(StarsComponent):
         return new_mask
 
     def get_fraction_outside_grid(self, grid, model=None):
-        """Get the fraction of the mass outside a grid's axes.
+        """Get the fraction of the SFZH mass outside a grid's ranges.
 
-        Mass outside the grid is clamped onto the grid's edges when the
-        emission is extracted, so this is the fraction of the mass in the
-        SFZH whose emission is only approximate.
+        This is the fraction of the mass in the SFZH at ages and
+        metallicities outside the grid's age and metallicity ranges. Unlike
+        particles, this mass is not clamped onto the grid's edges when the
+        emission is extracted. Extraction instead raises
+        InconsistentArguments if the SFZH axes differ from the grid's axes,
+        use get_sfzh to remap the SFZH onto the grid first.
 
         Args:
             grid (Grid):
@@ -746,7 +749,8 @@ class Stars(StarsComponent):
 
         Returns:
             float:
-                The fraction of the mass outside the grid's axes.
+                The fraction of the SFZH mass outside the grid's age and
+                metallicity ranges.
         """
         # Nothing is outside the grid if there is no mass
         total = np.sum(self.sfzh)
