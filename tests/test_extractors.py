@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from unyt import Hz, Msun, erg, s, yr
+from unyt import Hz, Msun, deg, erg, s, yr
 
 from synthesizer.emission_models import IncidentEmission
 from synthesizer.emission_models.extractors.extractor import (
@@ -17,6 +17,8 @@ from synthesizer.emission_models.extractors.extractor import (
 )
 from synthesizer.emissions import Sed
 from synthesizer.exceptions import InconsistentArguments, MissingAttribute
+from synthesizer.grid import Grid
+from synthesizer.parametric import BlackHole as ParametricBlackHole
 from synthesizer.parametric import Stars as ParametricStars
 from synthesizer.particle import Stars as ParticleStars
 
@@ -663,6 +665,50 @@ class TestGridCheck:
         grid = MagicMock(axes=["mass", "accretion_rates"], grid_name="agn")
         with pytest.raises(MissingAttribute):
             stars.get_fraction_outside_grid(grid)
+
+    def test_parametric_black_hole(self):
+        """A parametric black hole is compared along every axis of the grid.
+
+        The black hole's single values go through the base component's
+        check, with the model mapping the narrow line region's parameters
+        onto the grid's axes.
+        """
+        grid = Grid("test_grid_agn-nlr.hdf5")
+
+        # A model pointing the grid's axes at the narrow line region
+        model = MagicMock(
+            fixed_parameters={
+                "ionisation_parameter": "ionisation_parameter_nlr",
+                "hydrogen_density": "hydrogen_density_nlr",
+            }
+        )
+
+        def make_black_hole(mass):
+            """Make a black hole inside the grid on all but the mass axis.
+
+            Args:
+                mass (unyt_quantity):
+                    The mass of the black hole.
+
+            Returns:
+                ParametricBlackHole:
+                    The black hole.
+            """
+            return ParametricBlackHole(
+                mass=mass,
+                accretion_rate=1 * Msun / yr,
+                inclination=75 * deg,
+                metallicity=0.005,
+                ionisation_parameter_nlr=0.05,
+            )
+
+        # A black hole inside the grid along every axis isn't reported
+        inside = make_black_hole(3e8 * Msun)
+        assert inside.get_fraction_outside_grid(grid, model) == 0.0
+
+        # One more massive than the grid is entirely outside
+        outside = make_black_hole(1e12 * Msun)
+        assert outside.get_fraction_outside_grid(grid, model) == 1.0
 
     def test_model_override_not_stored(self, test_grid):
         """A model's unlogged override is used but not left on the stars.
