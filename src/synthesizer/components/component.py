@@ -27,6 +27,7 @@ from synthesizer.imaging.data_cube_generators import (
 )
 from synthesizer.imaging.image_generators import (
     _combine_image_collections,
+    _has_population_morphology,
     _prepare_component_image_labels,
 )
 from synthesizer.imaging.postprocess import (
@@ -705,10 +706,13 @@ class Component(ABC):
         # Define dictionary to hold the images we are generating
         out_images = {}
 
-        # Get the appropriate photometry
-        if is_param and phot_type == "lnu":
+        # Get the appropriate photometry. A parametric component whose
+        # populations each have their own morphology needs the photometry of
+        # each population, like a particle component.
+        per_population = is_param and _has_population_morphology(self)
+        if is_param and not per_population and phot_type == "lnu":
             photometry_dict = self.photo_lnu
-        elif is_param and phot_type == "fnu":
+        elif is_param and not per_population and phot_type == "fnu":
             photometry_dict = self.photo_fnu
         elif phot_type == "lnu":
             photometry_dict = self.particle_photo_lnu
@@ -722,6 +726,16 @@ class Component(ABC):
 
         # Get the images
         for label in generate_labels:
+            # Are we missing the photometry of each population?
+            if label not in photometry_dict and per_population:
+                raise exceptions.MissingPhotometryType(
+                    f"The populations of the {self.component_type} "
+                    "component each have their own morphology, so we need "
+                    f"the photometry of each population for model {label}. "
+                    "Did you forget to use a per_population model and call "
+                    f"get_population_photo_{phot_type}?"
+                )
+
             # If label isn't in the photometry dict raise an exception
             if label not in photometry_dict:
                 available_keys = list(photometry_dict.keys())
@@ -1101,13 +1115,25 @@ class Component(ABC):
 
         out_maps = {}
 
-        # Get the appropriate lines dict
-        if is_param:
+        # Get the appropriate lines dict. A parametric component whose
+        # populations each have their own morphology needs the lines of each
+        # population, like a particle component.
+        per_population = is_param and _has_population_morphology(self)
+        if is_param and not per_population:
             lines_dict = self.lines
         else:
             lines_dict = self.particle_lines
 
         for label in generate_labels:
+            # Are we missing the lines of each population?
+            if label not in lines_dict and per_population:
+                raise exceptions.MissingLines(
+                    f"The populations of the {self.component_type} "
+                    "component each have their own morphology, so we need "
+                    f"the lines of each population for model {label}. Did "
+                    "you forget to use a per_population model?"
+                )
+
             if label not in lines_dict:
                 raise exceptions.MissingLines(
                     f"Lines for model {label} not found on the "

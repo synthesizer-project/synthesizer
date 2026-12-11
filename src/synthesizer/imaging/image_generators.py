@@ -17,6 +17,7 @@ from copy import deepcopy
 
 import numpy as np
 from unyt import unyt_array, unyt_quantity
+from unyt.exceptions import UnitConversionError
 
 from synthesizer import exceptions
 from synthesizer.conversions import (
@@ -24,11 +25,296 @@ from synthesizer.conversions import (
     spatial_to_angular_at_z,
 )
 from synthesizer.imaging.extensions.image import make_img
+from synthesizer.imaging.extensions.parametric_image import (
+    make_parametric_images,
+)
 from synthesizer.synth_warnings import warn
 from synthesizer.units import convert_in_place, unit_is_compatible
 from synthesizer.utils.operation_timers import timed, timer
+from synthesizer.utils.util_funcs import get_attr_unit_conversion
 
 _CENTERING_TOLERANCE = 1e-6
+
+# The relative tolerance each pixel of a parametric image is integrated to
+# (pixels at a cusp or straddling an annulus edge are instead integrated in
+# a fixed number of shells, good to a few times this)
+# (see synthesizer.imaging.extensions.parametric_image)
+IMAGE_TOLERANCE = 1e-4
+
+# The outer radius the imaging extension treats as unbounded (it can't use
+# infinities, see parametric_image.cpp)
+_UNBOUNDED = 1e300
+
+# The profiles the imaging extension knows (see parametric_image.cpp)
+_SERSIC, _GAUSSIAN, _POINT = range(3)
+
+# The indices of the parameters in an imaging extension profile row (see
+# parametric_image.cpp)
+(
+    _TYPE,
+    _X0,
+    _Y0,
+    _COS,
+    _SIN,
+    _Q,
+    _SCALE,
+    _INDEX,
+    _BN,
+    _RLO,
+    _RHI,
+    _CUSP,
+    _IMGNORM,
+    _NPARAMS,
+) = range(14)
+
+
+def _has_population_morphology(emitter):
+    """Does a parametric emitter give each population its own morphology?
+
+    An emitter holding a single population (e.g. one annulus taken from an
+    Annuli) is imaged like any other single morphology.
+
+    Args:
+        emitter (Component):
+            The emitter.
+
+    Returns:
+        bool:
+            Whether the emitter holds several populations and its morphology
+            describes each of them.
+    """
+    from synthesizer.parametric.morphology import PopulationMorphology
+
+    return (
+        isinstance(getattr(emitter, "morphology", None), PopulationMorphology)
+        and getattr(emitter, "npop", 1) > 1
+    )
+
+
+def _new_image_row(
+    profile_type,
+    x0,
+    y0,
+    angle=0.0,
+    axis_ratio=1.0,
+    scale=0.0,
+    index=0.0,
+    b_n=0.0,
+    cusp=False,
+):
+    """Make an imaging extension profile row.
+
+    Args:
+        profile_type (int): _SERSIC, _GAUSSIAN or _POINT.
+        x0 (float): The x coordinate of the centre.
+        y0 (float): The y coordinate of the centre.
+        angle (float): The angle of the major axis (radians).
+        axis_ratio (float): The minor to major axis ratio.
+        scale (float): The effective radius (Sersic) or the standard
+            deviation along the major axis (Gaussian).
+        index (float): The Sersic index.
+        b_n (float): The Sersic b_n.
+        cusp (bool): Whether the centre is integrated in shells.
+
+    Returns:
+        np.ndarray: The row, covering the whole profile (no annulus).
+    """
+    # Lay the parameters out as the extension expects them
+    row = np.zeros(_NPARAMS)
+    row[_TYPE] = profile_type
+    row[_X0], row[_Y0] = x0, y0
+    row[_COS], row[_SIN] = np.cos(angle), np.sin(angle)
+    row[_Q] = axis_ratio
+    row[_SCALE] = scale
+    row[_INDEX], row[_BN] = index, b_n
+    row[_RHI] = _UNBOUNDED
+    row[_CUSP] = float(cusp)
+    return row
+
+
+def _restrict_image_row(row, inner, outer, image_norm=False):
+    """Restrict an imaging extension profile row to an annulus.
+
+    Args:
+        row (np.ndarray): The profile row (see _new_image_row).
+        inner (float): The inner (elliptical) radius of the annulus.
+        outer (float): The outer (elliptical) radius of the annulus (an
+            infinite radius is unbounded).
+        image_norm (bool): Whether the annulus is normalised by its light
+            within the image (so all of its signal ends up in the image)
+            rather than by all of its light.
+
+    Returns:
+        np.ndarray: A copy of the row covering only the annulus.
+    """
+    # The extension can't use infinities, so an unbounded annulus is capped
+    row = row.copy()
+    row[_RLO], row[_RHI] = inner, min(outer, _UNBOUNDED)
+    row[_IMGNORM] = float(image_norm)
+    return row
+
+
+def _get_image_rows(morphology, resolution):
+    """Get the imaging extension's profile parameters of a morphology.
+
+    Args:
+        morphology (MorphologyBase):
+            The morphology (a single profile, Annuli or PerPopulation).
+        resolution (unyt_quantity):
+            The resolution of the grid (whose units the parameters are in).
+
+    Returns:
+        list of np.ndarray or None:
+            The parameters of each population, or None if the extension
+            can't image the morphology (e.g. a custom profile).
+
+    Raises:
+        InconsistentUnits:
+            If the morphology can't be converted to the units of the
+            resolution.
+    """
+    # Avoid cyclic imports
+    from synthesizer.parametric.morphology import Annuli, PerPopulation
+
+    # A morphology per population is the rows of each of them in turn
+    if isinstance(morphology, PerPopulation):
+        rows = []
+        for morph in morphology.morphologies:
+            morph_rows = _get_image_rows(morph, resolution)
+            if morph_rows is None:
+                return None
+            rows.extend(morph_rows)
+        return rows
+
+    # Annuli are their profile's row repeated with the edges of each annulus
+    if isinstance(morphology, Annuli):
+        profile_rows = _get_image_rows(morphology.profile, resolution)
+        if profile_rows is None or len(profile_rows) != 1:
+            return None
+
+        # Get the edges in the units of the image
+        if morphology.radii.units.dimensions != resolution.units.dimensions:
+            raise exceptions.InconsistentUnits(
+                f"The annulus radii ({morphology.radii.units}) are "
+                f"incompatible with the resolution ({resolution.units})."
+            )
+        radii = morphology.radii.ndview * get_attr_unit_conversion(
+            morphology.radii.units, resolution.units
+        )
+
+        # Restrict the profile to each annulus in turn
+        return [
+            _restrict_image_row(profile_rows[0], lo, hi)
+            for lo, hi in zip(radii[:-1], radii[1:])
+        ]
+
+    # Anything else is a single profile, which the extension can only image
+    # if it knows it (and a child hasn't changed it)
+    get_params = getattr(morphology, "_get_image_params", None)
+    if get_params is None or not morphology._keeps_profile(
+        "_get_image_params"
+    ):
+        return None
+
+    # Get the profile's parameters in the units of the image
+    try:
+        return [get_params(resolution)]
+    except UnitConversionError as error:
+        raise exceptions.InconsistentUnits(
+            f"The {morphology.__class__.__name__} morphology can't be "
+            f"imaged at a resolution in {resolution.units}: {error}"
+        ) from error
+
+
+def _get_image_profiles(morphology, resolution):
+    """Get the profile of each population for the parametric imaging extension.
+
+    Args:
+        morphology (MorphologyBase):
+            The morphology (a single profile, Annuli or PerPopulation).
+        resolution (unyt_quantity):
+            The resolution of the image (whose units the profiles are in).
+
+    Returns:
+        np.ndarray:
+            The profile parameters of each population, (npop, NPARAMS).
+
+    Raises:
+        UnimplementedFunctionality:
+            If the extension doesn't know one of the profiles.
+        InconsistentUnits:
+            If the morphology can't be converted to the units of the
+            resolution.
+    """
+    # We can only image the profiles the extension knows
+    rows = _get_image_rows(morphology, resolution)
+    if rows is None:
+        raise exceptions.UnimplementedFunctionality(
+            "The parametric imaging extension doesn't know the profile of "
+            f"a {morphology.__class__.__name__} morphology (or of one of "
+            "the morphologies it holds), so we can't make an image of it. "
+            "Sersic2D, Gaussian2D and PointSource are implemented (on their "
+            "own, split into Annuli or combined in a PerPopulation), any "
+            "other profile needs adding to "
+            "synthesizer/imaging/extensions/parametric_image.cpp."
+        )
+    return np.ascontiguousarray(rows, dtype=np.float64)
+
+
+def _make_parametric_images(rows, signals, resolution, npix, nthreads=1):
+    """Make the images of populations with the parametric imaging extension.
+
+    Each pixel is integrated to a relative tolerance of IMAGE_TOLERANCE.
+
+    Args:
+        rows (list of np.ndarray):
+            The profile parameters of each population (see
+            _get_image_rows), in the units of the resolution.
+        signals (np.ndarray):
+            The signal of each population, with shape (npop, ...).
+        resolution (unyt_quantity):
+            The resolution of the grid.
+        npix (tuple, int):
+            The number of pixels in each dimension.
+        nthreads (int):
+            The number of threads to use.
+
+    Returns:
+        np.ndarray:
+            The images, with shape (npix[0], npix[1], ...).
+
+    Raises:
+        InconsistentArguments:
+            If there isn't a signal for each population.
+    """
+    # The extension works in single or double precision
+    signals = np.asarray(signals)
+    if signals.dtype not in (np.float32, np.float64):
+        signals = signals.astype(np.float64)
+
+    # We need a signal for each population the morphology describes
+    if len(signals) != len(rows):
+        raise exceptions.InconsistentArguments(
+            f"The morphology describes {len(rows)} populations but got "
+            f"signals for {len(signals)}."
+        )
+
+    # The signal axes follow the image's
+    shape = (int(npix[0]), int(npix[1])) + signals.shape[1:]
+    signals = signals.reshape(len(rows), -1)
+
+    # Make every image at once
+    return make_parametric_images(
+        np.ascontiguousarray(signals),
+        np.ascontiguousarray(rows, dtype=np.float64),
+        float(resolution.value),
+        int(npix[0]),
+        int(npix[1]),
+        len(rows),
+        IMAGE_TOLERANCE,
+        signals.shape[1],
+        nthreads,
+    ).reshape(shape)
 
 
 def _standardize_sph_kernel(kernel):
@@ -833,62 +1119,216 @@ def _generate_images_particle_smoothed(
 @timed("_generate_image_parametric_smoothed")
 def _generate_image_parametric_smoothed(
     img,
-    density_grid,
     signal,
+    morphology,
+    nthreads,
+    normalisation=None,
 ):
     """Generate a smoothed image for a parametric emitter.
 
+    This is the parametric parallel of _generate_image_particle_smoothed,
+    with the profile of each population standing in for the coordinates and
+    smoothing lengths of each particle.
+
     Args:
         img (Image):
-            The image to create.
-        density_grid (unyt_array of float):
-            The density grid to be smoothed over.
+            The image object to populate with the image.
         signal (unyt_array of float):
-            The signal to be sorted into pixels.
+            The signal of each population to be sorted into pixels (a single
+            value for a single population).
+        morphology (MorphologyBase):
+            The morphology of the populations. These will be converted to
+            the image resolution units.
+        nthreads (int):
+            The number of threads to use when smoothing the image.
+        normalisation (unyt_quantity of float):
+            The optional normalisation to apply to the image.
 
     Returns:
-        ImageCollection: An image collection containing the smoothed images.
+        Image: The smoothed image.
     """
-    # Multiply the density grid by the sed to get the image
-    img.arr = density_grid[:, :] * signal.value
-    img.units = signal.units
+    with timer("_generate_image_parametric_smoothed.setup"):
+        # Avoid cyclic imports
+        from synthesizer.imaging import Image
+
+        # Get the profile of each population in the image's units
+        profiles = _get_image_profiles(morphology, img.resolution)
+        npop = profiles.shape[0]
+
+        # Ensure the signal is a 1D array with an entry for each population
+        signal = signal.reshape(-1)
+        if signal.size != npop:
+            raise exceptions.InconsistentArguments(
+                "Signal and morphology must describe the same number of "
+                f"populations for a smoothed image (got {signal.size} "
+                f"and {npop})."
+            )
+
+        # Unpack the image properties we need
+        res = img.resolution.value
+
+        # Apply normalisation to original signal if needed
+        if normalisation is not None:
+            # Make sure we are working on a copy of the signal so as not to
+            # modify the original
+            signal = signal.copy()
+            signal *= normalisation.value
+
+    # Get the (npix_x, npix_y, Nimg) array of images
+    imgs_arr = make_parametric_images(
+        np.ascontiguousarray(signal.reshape(npop, 1)),
+        profiles,
+        res,
+        img.npix[0],
+        img.npix[1],
+        npop,
+        IMAGE_TOLERANCE,
+        1,
+        nthreads,
+    )
+
+    # Store the image array into the image object
+    img.arr = imgs_arr[:, :, 0]
+    img.units = (
+        signal.units
+        if isinstance(signal, (unyt_quantity, unyt_array))
+        else None
+    )
+
+    # Apply the normalisation if needed
+    if normalisation is not None:
+        with timer("_generate_image_parametric_smoothed.normalise"):
+            norm_img = Image(resolution=img.resolution, fov=img.fov)
+            norm_img = _generate_image_parametric_smoothed(
+                norm_img,
+                signal=normalisation,
+                morphology=morphology,
+                nthreads=nthreads,
+            )
+
+            # Normalise the image by the normalisation property
+            img.arr /= norm_img.arr
 
     return img
 
 
+@timed("_generate_images_parametric_smoothed")
 def _generate_images_parametric_smoothed(
     imgs,
-    density_grid,
     signals,
+    morphology,
+    labels,
+    nthreads,
+    normalisations=None,
 ):
     """Generate smoothed images for a parametric emitter.
+
+    This is the parametric parallel of _generate_images_particle_smoothed,
+    with the profile of each population standing in for the coordinates and
+    smoothing lengths of each particle.
 
     Args:
         imgs (ImageCollection):
             The image collection to populate with the images.
-        density_grid (unyt_array of float):
-            The density grid to be smoothed over.
-        signals (dict/PhotometryCollection):
-            The signals to be sorted into pixels. Each entry in the dict should
-            be a single "integrated" signal to smooth over the density grid.
+        signals (unyt_array of float):
+            The signals to be sorted into pixels, with shape (Nimg, Npop),
+            or (Nimg,) for a single population.
+        morphology (MorphologyBase):
+            The morphology of the populations. These will be converted to
+            the image resolution units.
+        labels (list of str):
+            The labels of the signals. The resulting Images will be
+            labelled with these.
+        nthreads (int):
+            The number of threads to use when smoothing the image.
+        normalisations (dict):
+            The normalisations to use for the images. The keys must match the
+            labels of the signals. If not provided, normalisation is set to
+            None.
 
     Returns:
         ImageCollection: An image collection containing the smoothed images.
     """
-    # Avoid cyclic imports
-    from synthesizer.imaging import Image
+    with timer("_generate_images_parametric_smoothed.setup"):
+        # Avoid cyclic imports
+        from synthesizer.imaging import Image
 
-    # Loop over the signals and create the images
-    for key, signal in signals.items():
-        # Create an Image object for this filter
-        img = Image(imgs.resolution, imgs.fov)
+        # Get the profile of each population in the image's units
+        profiles = _get_image_profiles(morphology, imgs.resolution)
+        npop = profiles.shape[0]
 
-        # Get the image for this filter
-        imgs[key] = _generate_image_parametric_smoothed(
-            img,
-            density_grid=density_grid,
-            signal=signal,
-        )
+        # Ensure we have a signal for each label and each population
+        if signals.shape[0] != len(labels):
+            raise exceptions.InconsistentArguments(
+                "Signals should have an entry for each signal "
+                f"label (got {signals.shape[0]} and {len(labels)})."
+            )
+        signals = signals.reshape(len(labels), -1)
+        if signals.shape[1] != npop:
+            raise exceptions.InconsistentArguments(
+                "Signals and morphology must describe the same number of "
+                f"populations for a smoothed image (got {signals.shape[1]} "
+                f"and {npop})."
+            )
+
+        # Unpack the image properties we need
+        res = imgs.resolution.value
+
+        # Apply normalisation to original signal if needed
+        if normalisations is not None:
+            # Make sure we are working on a copy of the signals so as not to
+            # modify the original
+            signals = signals.copy()
+
+            # Apply the normalisation to the corresponding signal
+            for ind, key in enumerate(labels):
+                signals[ind, :] *= normalisations[key].value
+
+        # In the C++ extension we want to be dealing with (Npop, Nimg)
+        # signals to make the most of cache locality, so we transpose them.
+        signals = signals.T
+
+    # Get the (npix_x, npix_y, Nimg) array of images
+    imgs_arr = make_parametric_images(
+        np.ascontiguousarray(signals),
+        profiles,
+        res,
+        imgs.npix[0],
+        imgs.npix[1],
+        npop,
+        IMAGE_TOLERANCE,
+        signals.shape[1],
+        nthreads,
+    )
+
+    # Apply units if needs be
+    if isinstance(signals, (unyt_quantity, unyt_array)):
+        with timer("_generate_images_parametric_smoothed.apply_units"):
+            imgs_arr = unyt_array(
+                imgs_arr,
+                units=signals.units,
+            )
+
+    # Store the image arrays on the image collection (this will
+    # automatically convert them to Image objects)
+    with timer("_generate_images_parametric_smoothed.unpack"):
+        for ind, key in enumerate(labels):
+            imgs[key] = imgs_arr[:, :, ind]
+
+    # Apply normalisation if needed
+    if normalisations is not None:
+        with timer("_generate_images_parametric_smoothed.normalise"):
+            for ind, key in enumerate(labels):
+                norm_img = Image(resolution=imgs.resolution, fov=imgs.fov)
+                norm_img = _generate_image_parametric_smoothed(
+                    norm_img,
+                    signal=normalisations[key],
+                    morphology=morphology,
+                    nthreads=nthreads,
+                )
+
+                # Normalise the image by the normalisation property
+                imgs[key].arr /= norm_img.arr
 
     return imgs
 
@@ -952,7 +1392,7 @@ def _generate_image_collection_generic(
     # For particle emitters, standardize units to ensure resolution, fov,
     # and emitter data are all in the same system (both angular or both
     # Cartesian). Parametric emitters handle their own geometry via
-    # morphology.get_density_grid() and don't need this standardization.
+    # their morphology and don't need this standardization.
     # NOTE: This does NOT modify the emitter's underlying data
     if isinstance(emitter, Particles):
         needs_smoothing_lengths = img_type == "smoothed"
@@ -1020,11 +1460,11 @@ def _generate_image_collection_generic(
         # FYI, the parametric imaging handles the angular vs cartesian
         # image properties internally so we don't need to worry about it here
         return _generate_images_parametric_smoothed(
-            imgs,
-            density_grid=emitter.morphology.get_density_grid(
-                imgs.resolution, imgs.npix
-            ),
-            signals=photometry,
+            imgs=imgs,
+            signals=photometry.photometry,
+            morphology=emitter.morphology,
+            labels=photometry.filter_codes,
+            nthreads=nthreads,
         )
 
     else:
@@ -1115,7 +1555,7 @@ def _generate_line_map_collection_generic(
     # For particle emitters, standardize units to ensure resolution, fov,
     # and emitter data are all in the same system (both angular or both
     # Cartesian). Parametric emitters handle their own geometry via
-    # morphology.get_density_grid() and don't need this standardization.
+    # their morphology and don't need this standardization.
     if isinstance(emitter, Particles):
         needs_smoothing_lengths = img_type == "smoothed"
         resolution, fov, coords, smls = _standardize_imaging_units(
@@ -1178,15 +1618,14 @@ def _generate_line_map_collection_generic(
         )
 
     elif img_type == "smoothed":
-        signal_dict = {
-            line_id: signal[i] for i, line_id in enumerate(line_ids)
-        }
+        # The C++ backend expects the signal axis first, (Nlines, Npop),
+        # whereas LineCollection stores it with the line axis last.
         return _generate_images_parametric_smoothed(
-            imgs,
-            density_grid=emitter.morphology.get_density_grid(
-                imgs.resolution, imgs.npix
-            ),
-            signals=signal_dict,
+            imgs=imgs,
+            signals=signal.T,
+            morphology=emitter.morphology,
+            labels=line_ids,
+            nthreads=nthreads,
         )
 
     else:
