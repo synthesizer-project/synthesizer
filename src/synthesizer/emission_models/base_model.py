@@ -312,13 +312,6 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 "Emitter must be either 'stellar', 'gas', 'blackhole', or "
                 f"'galaxy' (got {self._emitter})."
             )
-        elif self._emitter == "gas":
-            raise exceptions.UnimplementedFunctionality(
-                "The 'gas' emitter is not yet implemented."
-            )
-        else:
-            # All good, as you were
-            pass
 
         # Are we making per particle emission?
         self._per_particle = per_particle
@@ -3178,6 +3171,23 @@ class BlackHoleEmissionModel(EmissionModel):
     def __init__(self, *args, **kwargs):
         """Instantiate a BlackHoleEmissionModel instance."""
         kwargs.setdefault("emitter", "blackhole")
+        EmissionModel.__init__(self, *args, **kwargs)
+
+
+class GasEmissionModel(EmissionModel):
+    """An emission model for gas components.
+
+    This is a simple wrapper to quickly apply that the emitter a model
+    should act on is gas.
+
+    Attributes:
+        emitter (str):
+            The emitter this model is for.
+    """
+
+    def __init__(self, *args, **kwargs):
+        """Instantiate a GasEmissionModel instance."""
+        kwargs.setdefault("emitter", "gas")
         EmissionModel.__init__(self, *args, **kwargs)
 
 

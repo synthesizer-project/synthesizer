@@ -18,6 +18,7 @@ from synthesizer.emission_models.base_model import (
     BlackHoleEmissionModel,
     EmissionModel,
     GalaxyEmissionModel,
+    GasEmissionModel,
     StellarEmissionModel,
 )
 from synthesizer.emission_models.generators.dust import (

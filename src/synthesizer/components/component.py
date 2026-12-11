@@ -199,6 +199,18 @@ class Component(ABC):
         pass
 
     @property
+    def _emitter_type(self):
+        """Return the EmissionModel emitter type of this component.
+
+        Returns:
+            str
+                The emitter type ("stellar", "blackhole" or "gas").
+        """
+        return {"Stars": "stellar", "Gas": "gas"}.get(
+            self.component_type, "blackhole"
+        )
+
+    @property
     def is_parametric(self):
         """Return whether the component is parametric.
 
@@ -472,9 +484,7 @@ class Component(ABC):
 
         # Get the spectra
         spectra, particle_spectra = emission_model._get_spectra(
-            emitters={"stellar": self}
-            if self.component_type == "Stars"
-            else {"blackhole": self},
+            emitters={self._emitter_type: self},
             verbose=verbose,
             nr_model_threads=nr_model_threads,
             nthreads=nthreads,
@@ -564,9 +574,7 @@ class Component(ABC):
         # Get the lines
         lines, particle_lines = emission_model._get_lines(
             line_ids=line_ids,
-            emitters={"stellar": self}
-            if self.component_type == "Stars"
-            else {"blackhole": self},
+            emitters={self._emitter_type: self},
             verbose=verbose,
             nr_model_threads=nr_model_threads,
             out_dtype=out_dtype,

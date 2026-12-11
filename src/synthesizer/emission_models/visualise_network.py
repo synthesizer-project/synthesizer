@@ -72,17 +72,19 @@ _EMITTER_COLORS = {
     "stellar": ("#936400", "#eda100"),
     "blackhole": ("#1a4a85", "#74a7e4"),
     "galaxy": ("#116c4c", "#3ab88b"),
+    "gas": ("#8a3a6e", "#dc86bd"),
 }
 
 # The order roots are clustered in, left to right, so a network of several
 # components separates cleanly instead of interleaving
-_EMITTER_ORDER = ("blackhole", "galaxy", "stellar")
+_EMITTER_ORDER = ("blackhole", "galaxy", "gas", "stellar")
 
 # The label used for each emitter in the legend
 _EMITTER_LABELS = {
     "stellar": "Stellar",
     "blackhole": "Black Hole",
     "galaxy": "Galaxy",
+    "gas": "Gas",
 }
 
 # The line style used for each kind of dependency, and its legend label
