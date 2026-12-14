@@ -136,6 +136,30 @@ class TestImageGeneration:
         )
         assert np.sum(img.arr) >= 0
 
+    def test_coarse_kernel_table_conserves_signal(self):
+        """Test the kernel table lookup spans the whole support.
+
+        The table has binsize + 1 entries spanning q in [0, 1], so indexing
+        it with q * kdim (rather than q * (kdim - 1)) shrinks the kernel and
+        loses signal, which is obvious with a coarse table.
+        """
+        # A centred pair of particles with kernels well resolved by pixels
+        coords = unyt_array([[0.01, 0.0, 0.0], [-0.01, 0.0, 0.0]], "kpc")
+        signal = unyt_array([1.0, 1.0], "erg/s")
+        smls = unyt_array([0.2, 0.2], "kpc")
+
+        # Make the image with a coarse kernel table
+        img = Image(resolution=0.005 * kpc, fov=1.0 * kpc)
+        img.generate_img_smoothed(
+            signal,
+            coordinates=coords,
+            smoothing_lengths=smls,
+            kernel=Kernel(binsize=10).get_kernel(),
+        )
+
+        # The signal should be conserved (to the accuracy of a 10 bin table)
+        np.testing.assert_allclose(img.arr.sum(), 2.0, rtol=0.02)
+
     def test_get_img_smoothed_warns_and_delegates(self, mock_particles):
         """Deprecated image wrapper should warn and still generate."""
         coords, signal, smoothing_lengths = mock_particles
