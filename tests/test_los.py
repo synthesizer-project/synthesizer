@@ -9,9 +9,8 @@ from synthesizer.extensions.timers import (
 )
 from unyt import Mpc, Msun, Myr, pc, unyt_array
 
-from synthesizer import check_atomic_timing
+from synthesizer import check_atomic_timing, exceptions
 from synthesizer.exceptions import InconsistentArguments
-from synthesizer.imaging.image import Image
 from synthesizer.kernel_functions import Kernel
 from synthesizer.particle import Galaxy, Gas, Stars
 from synthesizer.units import unyt_to_ndview
@@ -918,133 +917,16 @@ class TestLOSColumnDensity:
         assert np.all(np.isfinite(tau))
         assert np.all(tau > 0.0)
 
-    @pytest.mark.parametrize("force_loop", [1, 0], ids=["loop", "tree"])
-    @pytest.mark.parametrize("threshold", [1.0, 0.5])
-    def test_truncated_point_los_conserves_mass(self, force_loop, threshold):
-        """Test a truncated kernel still holds all of a particle's mass.
-
-        A grid of stars far behind a single gas particle should, summed over
-        their cells, recover the gas mass whether or not the kernel is
-        truncated (the truncation is renormalised).
-
-        Args:
-            force_loop (int):
-                Whether to force the loop rather than the tree.
-            threshold (float):
-                The truncation radius as a fraction of the support radius.
-        """
-        # Put a grid of stars (cell centres) far behind the gas particle,
-        # covering the whole support
-        ncell, half = 100, 1.0
-        edges = np.linspace(-half, half, ncell + 1)
-        centres = 0.5 * (edges[1:] + edges[:-1])
-        xx, yy = np.meshgrid(centres, centres, indexing="ij")
-        coords = np.column_stack(
-            [xx.ravel(), yy.ravel(), np.full(xx.size, 10.0)]
-        )
-        nstars = coords.shape[0]
-        stars = Stars(
-            initial_masses=unyt_array(np.ones(nstars), "Msun"),
-            ages=unyt_array(np.full(nstars, 10.0), "Myr"),
-            metallicities=np.full(nstars, 0.01),
-            redshift=0.0,
-            coordinates=unyt_array(coords, "Mpc"),
-        )
-
-        # A single gas particle with a 1 Mpc support radius
-        gas = Gas(
-            masses=unyt_array([1e6], "Msun"),
-            metallicities=np.array([0.01]),
-            redshift=0.0,
-            coordinates=unyt_array(np.zeros((1, 3)), "Mpc"),
-            smoothing_lengths=unyt_array([1.0], "Mpc"),
-            dust_to_metal_ratio=0.3,
-        )
-
-        # Get the columns and integrate them over the cells
-        col = stars.get_los_column_density(
-            gas,
-            "masses",
-            Kernel(name="cubic", binsize=2000),
-            threshold=threshold,
-            force_loop=force_loop,
-            min_count=1,
-        )
-        cell_area = (edges[1] - edges[0]) ** 2
-        total = np.sum(col.value) * cell_area
-
-        # The mass should be conserved and nothing beyond the cut
-        b = np.sqrt(coords[:, 0] ** 2 + coords[:, 1] ** 2)
-        assert np.all(col.value[b >= threshold] == 0.0)
-        np.testing.assert_allclose(total, 1e6, rtol=1e-2)
-
-    def test_truncated_point_los_matches_imaging(self):
-        """Test LOS truncation matches imaging's kernel_threshold truncation.
-
-        A star far behind a gas particle should see the same surface density
-        as the smoothed image of that gas particle at the star's position,
-        both truncated at the same fraction of the support and renormalised.
-        """
-        # One gas particle at the origin with a 1 Mpc support radius
-        kernel = Kernel(name="cubic", binsize=2000)
-        thresh = 0.5
-        gas = Gas(
-            masses=unyt_array([1e6], "Msun"),
-            metallicities=np.array([0.01]),
-            redshift=0.0,
-            coordinates=unyt_array(np.zeros((1, 3)), "Mpc"),
-            smoothing_lengths=unyt_array([1.0], "Mpc"),
-            dust_to_metal_ratio=0.3,
-        )
-
-        # Image it with the same truncation
-        res, fov = 0.01, 2.5
-        img = Image(resolution=res * Mpc, fov=fov * Mpc)
-        img.generate_img_smoothed(
-            unyt_array([1e6], "Msun"),
-            coordinates=unyt_array(np.zeros((1, 3)), "Mpc"),
-            smoothing_lengths=unyt_array([1.0], "Mpc"),
-            kernel=kernel,
-            kernel_threshold=thresh,
-        )
-
-        # Put stars far behind at the centres of a few pixels inside the cut
-        ipix = np.array([135, 145, 155])
-        jpix = 125
-        x = -fov / 2 + (ipix + 0.5) * res
-        y = -fov / 2 + (jpix + 0.5) * res
-        coords = np.column_stack(
-            [x, np.full(x.size, y), np.full(x.size, 10.0)]
-        )
-        stars = Stars(
-            initial_masses=unyt_array(np.ones(x.size), "Msun"),
-            ages=unyt_array(np.full(x.size, 10.0), "Myr"),
-            metallicities=np.full(x.size, 0.01),
-            redshift=0.0,
-            coordinates=unyt_array(coords, "Mpc"),
-        )
-        col = stars.get_los_column_density(
-            gas, "masses", kernel, threshold=thresh, force_loop=1
-        )
-
-        # The image's surface density should match the LOS column
-        np.testing.assert_allclose(
-            img.arr[ipix, jpix] / res**2, col.value, rtol=1e-2
-        )
-
-    def test_column_density_smoothed_input_rejects_truncation(
-        self, one_star, one_gas_front
+    @pytest.mark.parametrize("as_points", [True, False])
+    def test_column_density_rejects_threshold(
+        self, one_star, one_gas_front, as_points
     ):
-        """Test smoothed-input LOS refuses a truncated kernel.
-
-        The overlap table is built for the full kernel, so only threshold=1
-        is supported on this path.
+        """Test LOS rejects kernel truncation (threshold != 1).
 
         Args:
-            one_star (Stars):
-                A single star.
-            one_gas_front (Gas):
-                A single gas particle in front of the star.
+            one_star: A single star fixture.
+            one_gas_front: A single gas particle in front of the star.
+            as_points: Whether the stars are treated as points.
         """
         gal = Galaxy(
             stars=one_star,
@@ -1053,26 +935,13 @@ class TestLOSColumnDensity:
             centre=None,
         )
 
-        # The full kernel is fine
-        tau_full = gal.get_stellar_los_tau_v(
-            kappa=2.0,
-            kernel=Kernel(name="uniform", binsize=32),
-            as_points=False,
-            threshold=1.0,
-            force_loop=1,
-            min_count=10,
-        )
-        assert np.all(np.isfinite(tau_full))
-
-        # A truncated kernel should be refused
-        with pytest.raises(InconsistentArguments):
+        with pytest.raises(exceptions.InconsistentArguments):
             gal.get_stellar_los_tau_v(
                 kappa=2.0,
                 kernel=Kernel(name="uniform", binsize=32),
-                as_points=False,
+                as_points=as_points,
                 threshold=0.5,
                 force_loop=1,
-                min_count=10,
             )
 
     def test_column_density_smoothed_input_tree_matches_force_loop(self):

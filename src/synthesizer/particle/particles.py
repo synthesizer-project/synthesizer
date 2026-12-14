@@ -1194,8 +1194,9 @@ class Particles:
                 A mask to be applied to the stars. Surface densities will only
                 be computed and returned for stars with True in the mask.
             threshold (float):
-                The threshold above which the SPH kernel is 0. Only 1 is
-                supported since the overlap table is built for the full kernel.
+                The threshold above which the SPH kernel is 0. This sets the
+                effective support radius used when mapping particle pairs onto
+                the overlap table at runtime.
             force_loop (bool):
                 Whether to force the use of a simple loop rather than the tree.
             min_count (int):
@@ -1207,12 +1208,6 @@ class Particles:
             out_dtype (np.dtype):
                 The dtype for the output column densities.
         """
-        # The overlap table is built for the full kernel so can't be truncated
-        if threshold != 1:
-            raise exceptions.InconsistentArguments(
-                "Smoothed input particles (as_points=False) only support "
-                f"threshold=1 (got {threshold})."
-            )
         if self.coordinates is None:
             raise exceptions.InconsistentArguments(
                 f"{self.name} object is missing coordinates!"
@@ -1511,6 +1506,14 @@ class Particles:
                 np.zeros(
                     (len(density_attrs), masked_nparticles), dtype=output_dtype
                 )
+            )
+
+        # The kernels always end at the support radius (see kernel_gamma)
+        if threshold != 1:
+            raise exceptions.InconsistentArguments(
+                "Kernel truncation isn't supported, threshold must be 1 "
+                f"(got {threshold}). The kernel size comes from the "
+                "particles' kernel_gamma."
             )
 
         # Compute the column density. Smoothed input particles use a dedicated

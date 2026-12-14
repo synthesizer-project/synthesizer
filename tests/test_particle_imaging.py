@@ -2068,43 +2068,6 @@ class TestComprehensiveImagingCoverage:
             f"FLUX MUST BE CONSERVED!"
         )
 
-    def test_different_kernel_thresholds(self):
-        """Test that different kernel thresholds don't break flux conservation.
-
-        The kernel threshold determines the support radius. Different
-        thresholds should still conserve flux properly.
-        """
-        # Create a single particle at center (use all zeros since it's
-        # a single point and np.all(np.isclose(coords, 0)) will be True)
-        coords = unyt_array([[0.0, 0.0, 0.0]], kpc)
-        smoothing_lengths = unyt_array([1.0], kpc)
-        signal = unyt_array([1e30], erg / s)
-
-        # Test different thresholds
-        for threshold in [0.5, 1.0, 1.5, 2.0]:
-            kernel = Kernel().get_kernel()
-
-            resolution = 0.2 * kpc
-            fov = 10.0 * kpc
-
-            img = Image(resolution=resolution, fov=fov)
-            img.generate_img_smoothed(
-                signal=signal,
-                coordinates=coords,
-                smoothing_lengths=smoothing_lengths,
-                kernel=kernel,
-                kernel_threshold=threshold,
-            )
-
-            image_flux = np.sum(img.arr)
-
-            # Flux MUST be conserved regardless of kernel threshold
-            # 1% tolerance for numerical precision only
-            assert np.isclose(image_flux, signal[0], rtol=0.01), (
-                f"Kernel threshold {threshold} gives flux {image_flux}, "
-                f"expected {signal[0]} - FLUX MUST BE CONSERVED!"
-            )
-
     def test_multifilter_imaging_flux_conservation(
         self,
         random_part_stars,
@@ -2541,3 +2504,20 @@ class TestImageDtypeInheritance:
         # positions are rounded to float32, so compare the total flux rather
         # than pixel-by-pixel values.
         assert np.isclose(img32.arr.sum(), img64.arr.sum(), rtol=1e-4)
+
+
+def test_smoothed_imaging_rejects_kernel_threshold():
+    """Test smoothed imaging rejects kernel truncation (threshold != 1)."""
+    from synthesizer import exceptions
+    from synthesizer.imaging import Image
+    from synthesizer.kernel_functions import Kernel
+
+    img = Image(resolution=0.1 * kpc, fov=1.0 * kpc)
+    with pytest.raises(exceptions.InconsistentArguments):
+        img.generate_img_smoothed(
+            signal=unyt_array(np.ones(3), "erg/s/Hz"),
+            coordinates=unyt_array(np.zeros((3, 3)), "kpc"),
+            smoothing_lengths=unyt_array(np.full(3, 0.2), "kpc"),
+            kernel=Kernel().get_kernel(),
+            kernel_threshold=0.5,
+        )

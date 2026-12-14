@@ -19,7 +19,6 @@
 #include <Python.h>
 
 /* Local includes. */
-#include "../imaging/extensions/kernel_smoothing_funcs.h"
 #include "cpp_to_python.h"
 #include "kernel_extensions/kernel_utils.h"
 #include "octree.h"
@@ -178,9 +177,8 @@ static void los_loop_serial(
       PartReal sml = smls[j];
 
       /* Skip straight away if the source kernel lies entirely behind the
-       * input position (the truncation is in projected radius so the full
-       * support counts along the line of sight). */
-      if ((zj - sml) > z) {
+       * input position. */
+      if ((zj - threshold * sml) > z) {
         continue;
       }
 
@@ -193,7 +191,7 @@ static void los_loop_serial(
 
       /* Early skip if the star's line of sight doesn't fall in the gas
        * particles kernel. */
-      if (b >= (threshold * sml)) continue;
+      if (b > (threshold * sml)) continue;
 
       /* Find fraction of smoothing length. */
       PartReal q = b / sml;
@@ -201,14 +199,15 @@ static void los_loop_serial(
       /* If the input lies inside the source kernel we need the truncated LOS
        * contribution. Otherwise the input sees the full projected kernel. */
       KernelReal kvalue = static_cast<KernelReal>(0.0);
-      if (z < (zj + sml)) {
-        const PartReal z_trunc = (z - zj) / sml;
+      if (z < (zj + threshold * sml)) {
+        const PartReal z_trunc = (z - zj) / (threshold * sml);
         kvalue = get_truncated_kernel_value<KernelReal>(
-            truncated_kernel, trunc_qdim, zdim, static_cast<KernelReal>(q),
+            truncated_kernel, trunc_qdim, zdim,
+            static_cast<KernelReal>(q / threshold),
             static_cast<KernelReal>(z_trunc));
       } else {
-        kvalue = get_kernel_value<KernelReal>(kernel, kdim,
-                                              static_cast<KernelReal>(q));
+        kvalue = get_kernel_value<KernelReal>(
+            kernel, kdim, static_cast<KernelReal>(q / threshold));
       }
 
       const double weight =
@@ -302,9 +301,8 @@ static void los_loop_omp(const FloatView pos_i, const PartReal *pos_j,
         PartReal sml = smls[j];
 
         /* Skip straight away if the source kernel lies entirely behind the
-         * input position (the truncation is in projected radius so the full
-         * support counts along the line of sight). */
-        if ((zj - sml) > z) {
+         * input position. */
+        if ((zj - threshold * sml) > z) {
           continue;
         }
 
@@ -317,7 +315,7 @@ static void los_loop_omp(const FloatView pos_i, const PartReal *pos_j,
 
         /* Early skip if the star's line of sight doesn't fall in the gas
          * particles kernel. */
-        if (b >= (threshold * sml)) continue;
+        if (b > (threshold * sml)) continue;
 
         /* Find fraction of smoothing length. */
         PartReal q = b / sml;
@@ -325,14 +323,15 @@ static void los_loop_omp(const FloatView pos_i, const PartReal *pos_j,
         /* If the input lies inside the source kernel we need the truncated LOS
          * contribution. Otherwise the input sees the full projected kernel. */
         KernelReal kvalue = static_cast<KernelReal>(0.0);
-        if (z < (zj + sml)) {
-          const PartReal z_trunc = (z - zj) / sml;
+        if (z < (zj + threshold * sml)) {
+          const PartReal z_trunc = (z - zj) / (threshold * sml);
           kvalue = get_truncated_kernel_value<KernelReal>(
-              truncated_kernel, trunc_qdim, zdim, static_cast<KernelReal>(q),
+              truncated_kernel, trunc_qdim, zdim,
+              static_cast<KernelReal>(q / threshold),
               static_cast<KernelReal>(z_trunc));
         } else {
-          kvalue = get_kernel_value<KernelReal>(kernel, kdim,
-                                                static_cast<KernelReal>(q));
+          kvalue = get_kernel_value<KernelReal>(
+              kernel, kdim, static_cast<KernelReal>(q / threshold));
         }
 
         const double weight =
@@ -460,10 +459,8 @@ static void calculate_los_recursive(
     const std::vector<const ValueReal *> &surf_den_vals, double *surf_dens,
     const int output_index, const int output_stride) {
 
-  /* Early exit if the cell is entirely behind the position (the truncation
-   * is in projected radius so the full support counts along the line of
-   * sight). */
-  if ((c->loc[2] - sqrt(c->max_sml_squ)) > z) {
+  /* Early exit if the cell is entirely behind the position. */
+  if ((c->loc[2] - threshold * sqrt(c->max_sml_squ)) > z) {
     return;
   }
 
@@ -507,7 +504,7 @@ static void calculate_los_recursive(
 
       /* Skip straight away if the source kernel lies entirely behind the
        * input position. */
-      if ((part->pos[2] - part->sml) > z) {
+      if ((part->pos[2] - threshold * part->sml) > z) {
         continue;
       }
 
@@ -520,7 +517,7 @@ static void calculate_los_recursive(
 
       /* Early skip if the star's line of sight doesn't fall in the gas
        * particles kernel. */
-      if (b >= (threshold * part->sml)) {
+      if (b > (threshold * part->sml)) {
         continue;
       }
 
@@ -530,14 +527,15 @@ static void calculate_los_recursive(
       /* If the input lies inside the source kernel we need the truncated LOS
        * contribution. Otherwise the input sees the full projected kernel. */
       KernelReal kvalue = static_cast<KernelReal>(0.0);
-      if (z < (part->pos[2] + part->sml)) {
-        const PartReal z_trunc = (z - part->pos[2]) / part->sml;
+      if (z < (part->pos[2] + threshold * part->sml)) {
+        const PartReal z_trunc = (z - part->pos[2]) / (threshold * part->sml);
         kvalue = get_truncated_kernel_value<KernelReal>(
-            truncated_kernel, trunc_qdim, zdim, static_cast<KernelReal>(q),
+            truncated_kernel, trunc_qdim, zdim,
+            static_cast<KernelReal>(q / threshold),
             static_cast<KernelReal>(z_trunc));
       } else {
-        kvalue = get_kernel_value<KernelReal>(kernel, kdim,
-                                              static_cast<KernelReal>(q));
+        kvalue = get_kernel_value<KernelReal>(
+            kernel, kdim, static_cast<KernelReal>(q / threshold));
       }
 
       const double weight = static_cast<double>(kvalue) /
@@ -819,14 +817,9 @@ static PyObject *compute_column_density_impl(
     toc("column_density.point.tree_cleanup");
   }
 
-  /* Renormalise for the truncation of the kernel at threshold (the weights
-   * are linear so we can apply this once here rather than per pair). */
-  const double norm_factor =
-      compute_kernel_norm<KernelReal>(kernel, kdim, threshold_double);
-
   tic("column_density.point.pack_output");
   for (int i = 0; i < nattrs * npart_i; i++) {
-    surf_dens[i] = static_cast<OutT>(surf_dens_accum[i] * norm_factor);
+    surf_dens[i] = static_cast<OutT>(surf_dens_accum[i]);
   }
   toc("column_density.point.pack_output");
 

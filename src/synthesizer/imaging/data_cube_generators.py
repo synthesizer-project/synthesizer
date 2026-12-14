@@ -359,6 +359,14 @@ def _generate_ifu_particle_smoothed(
 
     # Convert the public kernel input into the lookup array used by the
     # smoothing backend.
+    # The kernels always end at the support radius (see kernel_gamma)
+    if kernel_threshold != 1:
+        raise exceptions.InconsistentArguments(
+            "Kernel truncation isn't supported, kernel_threshold must be 1 "
+            f"(got {kernel_threshold}). The kernel size comes from the "
+            "particles' kernel_gamma."
+        )
+
     kernel_arr = _standardize_sph_kernel(kernel)
 
     # Generate the smoothed IFU from the prepared particle inputs
