@@ -481,7 +481,10 @@ class SpectralCube(ImagingBase):
                 The kernel lookup table, or a ``Kernel`` instance to extract
                 the lookup table from. (particle case only)
             kernel_threshold (float):
-                The threshold for the kernel. (particle case only)
+                The projected radius, as a fraction of the kernel support
+                radius (the smoothing length), at which the kernel is truncated
+                (the truncated kernel is renormalised to conserve the total).
+                Default is 1, i.e. the full kernel. (particle case only)
             density_grid (array_like, float):
                 The density grid to smooth over. (parametric case only)
             quantity (str):

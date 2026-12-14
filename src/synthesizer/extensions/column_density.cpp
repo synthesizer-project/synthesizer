@@ -19,6 +19,7 @@
 #include <Python.h>
 
 /* Local includes. */
+#include "../imaging/extensions/kernel_smoothing_funcs.h"
 #include "cpp_to_python.h"
 #include "kernel_extensions/kernel_utils.h"
 #include "octree.h"
@@ -145,7 +146,8 @@ static bool unpack_density_arrays(PyObject *values, const int npart,
  * @param trunc_qdim The number of projected-separation entries in the
  *        truncated kernel table.
  * @param zdim The number of LOS-coordinate entries in the truncated table.
- * @param threshold The threshold for the kernel.
+ * @param threshold The projected radius, as a fraction of the support radius,
+ *        at which the kernel is truncated.
  *
  * Accumulation happens in double precision regardless of Real so that
  * summing many (potentially float32) gas particle contributions along a
@@ -177,8 +179,9 @@ static void los_loop_serial(
       PartReal sml = smls[j];
 
       /* Skip straight away if the source kernel lies entirely behind the
-       * input position. */
-      if ((zj - threshold * sml) > z) {
+       * input position (the truncation is in projected radius so the full
+       * support counts along the line of sight). */
+      if ((zj - sml) > z) {
         continue;
       }
 
@@ -190,8 +193,8 @@ static void los_loop_serial(
       PartReal b = sqrt(dx * dx + dy * dy);
 
       /* Early skip if the star's line of sight doesn't fall in the gas
-       * particles kernel. */
-      if (b > (threshold * sml)) continue;
+       * particles (truncated) kernel. */
+      if (b >= (threshold * sml)) continue;
 
       /* Find fraction of smoothing length. */
       PartReal q = b / sml;
@@ -199,15 +202,14 @@ static void los_loop_serial(
       /* If the input lies inside the source kernel we need the truncated LOS
        * contribution. Otherwise the input sees the full projected kernel. */
       KernelReal kvalue = static_cast<KernelReal>(0.0);
-      if (z < (zj + threshold * sml)) {
-        const PartReal z_trunc = (z - zj) / (threshold * sml);
+      if (z < (zj + sml)) {
+        const PartReal z_trunc = (z - zj) / sml;
         kvalue = get_truncated_kernel_value<KernelReal>(
-            truncated_kernel, trunc_qdim, zdim,
-            static_cast<KernelReal>(q / threshold),
+            truncated_kernel, trunc_qdim, zdim, static_cast<KernelReal>(q),
             static_cast<KernelReal>(z_trunc));
       } else {
-        kvalue = get_kernel_value<KernelReal>(
-            kernel, kdim, static_cast<KernelReal>(q / threshold));
+        kvalue = get_kernel_value<KernelReal>(kernel, kdim,
+                                              static_cast<KernelReal>(q));
       }
 
       const double weight =
@@ -248,7 +250,8 @@ static void los_loop_serial(
  * @param trunc_qdim The number of projected-separation entries in the
  *        truncated kernel table.
  * @param zdim The number of LOS-coordinate entries in the truncated table.
- * @param threshold The threshold for the kernel.
+ * @param threshold The projected radius, as a fraction of the support radius,
+ *        at which the kernel is truncated.
  * @param nthreads The number of threads to use.
  */
 #ifdef WITH_OPENMP
@@ -301,8 +304,9 @@ static void los_loop_omp(const FloatView pos_i, const PartReal *pos_j,
         PartReal sml = smls[j];
 
         /* Skip straight away if the source kernel lies entirely behind the
-         * input position. */
-        if ((zj - threshold * sml) > z) {
+         * input position (the truncation is in projected radius so the full
+         * support counts along the line of sight). */
+        if ((zj - sml) > z) {
           continue;
         }
 
@@ -314,8 +318,8 @@ static void los_loop_omp(const FloatView pos_i, const PartReal *pos_j,
         PartReal b = sqrt(dx * dx + dy * dy);
 
         /* Early skip if the star's line of sight doesn't fall in the gas
-         * particles kernel. */
-        if (b > (threshold * sml)) continue;
+         * particles (truncated) kernel. */
+        if (b >= (threshold * sml)) continue;
 
         /* Find fraction of smoothing length. */
         PartReal q = b / sml;
@@ -323,15 +327,14 @@ static void los_loop_omp(const FloatView pos_i, const PartReal *pos_j,
         /* If the input lies inside the source kernel we need the truncated LOS
          * contribution. Otherwise the input sees the full projected kernel. */
         KernelReal kvalue = static_cast<KernelReal>(0.0);
-        if (z < (zj + threshold * sml)) {
-          const PartReal z_trunc = (z - zj) / (threshold * sml);
+        if (z < (zj + sml)) {
+          const PartReal z_trunc = (z - zj) / sml;
           kvalue = get_truncated_kernel_value<KernelReal>(
-              truncated_kernel, trunc_qdim, zdim,
-              static_cast<KernelReal>(q / threshold),
+              truncated_kernel, trunc_qdim, zdim, static_cast<KernelReal>(q),
               static_cast<KernelReal>(z_trunc));
         } else {
-          kvalue = get_kernel_value<KernelReal>(
-              kernel, kdim, static_cast<KernelReal>(q / threshold));
+          kvalue = get_kernel_value<KernelReal>(kernel, kdim,
+                                                static_cast<KernelReal>(q));
         }
 
         const double weight =
@@ -380,7 +383,8 @@ static void los_loop_omp(const FloatView pos_i, const PartReal *pos_j,
  * @param trunc_qdim The number of projected-separation entries in the
  *        truncated kernel table.
  * @param zdim The number of LOS-coordinate entries in the truncated table.
- * @param threshold The threshold for the kernel.
+ * @param threshold The projected radius, as a fraction of the support radius,
+ *        at which the kernel is truncated.
  * @param nthreads The number of threads to use.
  */
 template <typename PartReal, typename KernelReal, typename ValueReal>
@@ -434,7 +438,8 @@ static void los_loop(const FloatView pos_i, const PartReal *pos_j,
  * @param x The x position of the star particle.
  * @param y The y position of the star particle.
  * @param z The z position of the star particle.
- * @param threshold The threshold for the kernel.
+ * @param threshold The projected radius, as a fraction of the support radius,
+ *        at which the kernel is truncated.
  * @param kdim The number of projected-kernel entries.
  * @param trunc_qdim The number of projected-separation entries in the
  *        truncated kernel table.
@@ -459,8 +464,10 @@ static void calculate_los_recursive(
     const std::vector<const ValueReal *> &surf_den_vals, double *surf_dens,
     const int output_index, const int output_stride) {
 
-  /* Early exit if the cell is entirely behind the position. */
-  if ((c->loc[2] - threshold * sqrt(c->max_sml_squ)) > z) {
+  /* Early exit if the cell is entirely behind the position (the truncation
+   * is in projected radius so the full support counts along the line of
+   * sight). */
+  if ((c->loc[2] - sqrt(c->max_sml_squ)) > z) {
     return;
   }
 
@@ -504,7 +511,7 @@ static void calculate_los_recursive(
 
       /* Skip straight away if the source kernel lies entirely behind the
        * input position. */
-      if ((part->pos[2] - threshold * part->sml) > z) {
+      if ((part->pos[2] - part->sml) > z) {
         continue;
       }
 
@@ -516,8 +523,8 @@ static void calculate_los_recursive(
       PartReal b = sqrt(dx * dx + dy * dy);
 
       /* Early skip if the star's line of sight doesn't fall in the gas
-       * particles kernel. */
-      if (b > (threshold * part->sml)) {
+       * particles (truncated) kernel. */
+      if (b >= (threshold * part->sml)) {
         continue;
       }
 
@@ -527,15 +534,14 @@ static void calculate_los_recursive(
       /* If the input lies inside the source kernel we need the truncated LOS
        * contribution. Otherwise the input sees the full projected kernel. */
       KernelReal kvalue = static_cast<KernelReal>(0.0);
-      if (z < (part->pos[2] + threshold * part->sml)) {
-        const PartReal z_trunc = (z - part->pos[2]) / (threshold * part->sml);
+      if (z < (part->pos[2] + part->sml)) {
+        const PartReal z_trunc = (z - part->pos[2]) / part->sml;
         kvalue = get_truncated_kernel_value<KernelReal>(
-            truncated_kernel, trunc_qdim, zdim,
-            static_cast<KernelReal>(q / threshold),
+            truncated_kernel, trunc_qdim, zdim, static_cast<KernelReal>(q),
             static_cast<KernelReal>(z_trunc));
       } else {
-        kvalue = get_kernel_value<KernelReal>(
-            kernel, kdim, static_cast<KernelReal>(q / threshold));
+        kvalue = get_kernel_value<KernelReal>(kernel, kdim,
+                                              static_cast<KernelReal>(q));
       }
 
       const double weight = static_cast<double>(kvalue) /
@@ -570,7 +576,8 @@ static void calculate_los_recursive(
  * @param trunc_qdim The number of projected-separation entries in the
  *        truncated kernel table.
  * @param zdim The number of LOS-coordinate entries in the truncated table.
- * @param threshold The threshold for the kernel.
+ * @param threshold The projected radius, as a fraction of the support radius,
+ *        at which the kernel is truncated.
  */
 template <typename PartReal, typename KernelReal, typename ValueReal>
 static void los_tree_serial(
@@ -614,7 +621,8 @@ static void los_tree_serial(
  * @param trunc_qdim The number of projected-separation entries in the
  *        truncated kernel table.
  * @param zdim The number of LOS-coordinate entries in the truncated table.
- * @param threshold The threshold for the kernel.
+ * @param threshold The projected radius, as a fraction of the support radius,
+ *        at which the kernel is truncated.
  * @param nthreads The number of threads to use.
  */
 #ifdef WITH_OPENMP
@@ -694,7 +702,8 @@ static void los_tree_omp(struct cell<PartReal> *root, const FloatView pos_i,
  * @param trunc_qdim The number of projected-separation entries in the
  *        truncated kernel table.
  * @param zdim The number of LOS-coordinate entries in the truncated table.
- * @param threshold The threshold for the kernel.
+ * @param threshold The projected radius, as a fraction of the support radius,
+ *        at which the kernel is truncated.
  * @param nthreads The number of threads to use.
  */
 template <typename PartReal, typename KernelReal, typename ValueReal>
@@ -817,9 +826,14 @@ static PyObject *compute_column_density_impl(
     toc("column_density.point.tree_cleanup");
   }
 
+  /* Renormalise for the truncation of the kernel at threshold (the weights
+   * are linear so we can apply this once here rather than per pair). */
+  const double norm_factor =
+      compute_kernel_norm<KernelReal>(kernel, kdim, threshold_double);
+
   tic("column_density.point.pack_output");
   for (int i = 0; i < nattrs * npart_i; i++) {
-    surf_dens[i] = static_cast<OutT>(surf_dens_accum[i]);
+    surf_dens[i] = static_cast<OutT>(surf_dens_accum[i] * norm_factor);
   }
   toc("column_density.point.pack_output");
 

@@ -118,13 +118,15 @@ inline void calculate_pixel_kernel_overlap(double part_x, double part_y,
  * the truncated kernel integral (up to threshold), allowing us to rescale
  * kernel values to ensure flux conservation when using a finite support.
  *
+ * @tparam KernelReal The floating-point type of the kernel table.
  * @param kernel The precomputed kernel look up table.
  * @param kdim The dimension of the kernel array.
  * @param threshold The threshold value for kernel truncation.
  *
  * @return Normalization factor to multiply kernel values by.
  */
-inline double compute_kernel_norm(const double *kernel, int kdim,
+template <typename KernelReal>
+inline double compute_kernel_norm(const KernelReal *kernel, int kdim,
                                   double threshold) {
   double dq = 1.0 / (kdim - 1);
   double full_integral = 0.0;

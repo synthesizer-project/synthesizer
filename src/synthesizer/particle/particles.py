@@ -1114,8 +1114,10 @@ class Particles:
                 A mask to be applied to the stars. Surface densities will only
                 be computed and returned for stars with True in the mask.
             threshold (float):
-                The threshold above which the SPH kernel is 0. This is normally
-                at a value of the impact parameter of q = r / h = 1.
+                The projected radius, as a fraction of the kernel support
+                radius (the smoothing length), at which the kernel is truncated
+                (the truncated kernel is renormalised to conserve the total).
+                Default is 1, i.e. the full kernel.
             force_loop (bool):
                 Whether to force the use of a simple loop rather than the tree.
             min_count (int):
@@ -1219,9 +1221,9 @@ class Particles:
                 A mask to be applied to the stars. Surface densities will only
                 be computed and returned for stars with True in the mask.
             threshold (float):
-                The threshold above which the SPH kernel is 0. This sets the
-                effective support radius used when mapping particle pairs onto
-                the overlap table at runtime.
+                The truncation radius as a fraction of the kernel support
+                radius. This must be 1 here because the overlap table is
+                built for the full kernel.
             force_loop (bool):
                 Whether to force the use of a simple loop rather than the tree.
             min_count (int):
@@ -1233,6 +1235,16 @@ class Particles:
             out_dtype (np.dtype):
                 The dtype for the output column densities.
         """
+        # Truncating the kernel isn't possible here since the overlap table
+        # is built for the full kernel
+        if threshold != 1:
+            raise exceptions.InconsistentArguments(
+                "Kernel truncation (threshold != 1, got "
+                f"threshold={threshold}) isn't supported for smoothed input "
+                "particles (as_points=False) because the overlap kernel table "
+                "is built for the full kernel. Use threshold=1, or "
+                "as_points=True if you need a truncated kernel."
+            )
         if self.coordinates is None:
             raise exceptions.InconsistentArguments(
                 f"{self.name} object is missing coordinates!"
@@ -1396,8 +1408,11 @@ class Particles:
                 A mask to be applied to the stars. Surface densities will only
                 be computed and returned for stars with True in the mask.
             threshold (float):
-                The threshold above which the SPH kernel is 0. This is normally
-                at a value of the impact parameter of q = r / h = 1.
+                The projected radius, as a fraction of the kernel support
+                radius (the smoothing length), at which the kernel is truncated
+                (the truncated kernel is renormalised to conserve the total).
+                Default is 1, i.e. the full kernel. Only 1 is supported when
+                ``as_points=False``.
             force_loop (bool):
                 Whether to force the use of a simple loop rather than the tree.
             min_count (int):
