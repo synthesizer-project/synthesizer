@@ -1435,6 +1435,14 @@ class Particles:
                 "column_density_attr must match density_attr."
             )
 
+        # The kernels always end at the support radius (see kernel_gamma)
+        if threshold != 1:
+            raise exceptions.InconsistentArguments(
+                "Kernel truncation isn't supported, threshold must be 1 "
+                f"(got {threshold}). The kernel size comes from the "
+                "particles' kernel_gamma."
+            )
+
         # If we don't have a mask make a fake one for consistency
         if mask is None:
             mask = np.ones(self.nparticles, dtype=bool)
@@ -1506,14 +1514,6 @@ class Particles:
                 np.zeros(
                     (len(density_attrs), masked_nparticles), dtype=output_dtype
                 )
-            )
-
-        # The kernels always end at the support radius (see kernel_gamma)
-        if threshold != 1:
-            raise exceptions.InconsistentArguments(
-                "Kernel truncation isn't supported, threshold must be 1 "
-                f"(got {threshold}). The kernel size comes from the "
-                "particles' kernel_gamma."
             )
 
         # Compute the column density. Smoothed input particles use a dedicated
