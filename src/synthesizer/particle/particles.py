@@ -58,6 +58,11 @@ class Particles:
             The V band optical depth.
         radii (np.ndarray of float):
             The radii of the particles.
+        kernel_gamma (float):
+            The ratio of the SPH kernel's support radius to the smoothing
+            length (H / h) that the smoothing lengths were scaled by at
+            construction. This is kept for reference only, the stored
+            smoothing lengths are always the support radius.
         _grid_weights (dict, np.ndarray of float):
             Weights for each particle sorted onto a grid. This dictionary takes
             the form of {<method>: {grid_name: weights}} where weights is an
@@ -95,6 +100,7 @@ class Particles:
         metallicity_floor=1e-5,
         tau_v=None,
         name="Particles",
+        kernel_gamma=1.0,
     ):
         """Initialise the Particles.
 
@@ -120,6 +126,11 @@ class Particles:
                 The V band optical depth.
             name (str):
                 The name of the particle type.
+            kernel_gamma (float):
+                The ratio of the SPH kernel's support radius to the smoothing
+                length (H / h). Subclasses scale their smoothing lengths by
+                this (in place) to the support radius, here it is only
+                recorded. Default is 1.0.
         """
         # Set phase space coordinates
         self.coordinates = coordinates
@@ -165,6 +176,10 @@ class Particles:
 
         # Attach the name of the particle type
         self.name = name
+
+        # Record the kernel gamma the smoothing lengths are scaled by (for
+        # reference only, the stored lengths are the support radius)
+        self.kernel_gamma = kernel_gamma
 
         # Track names of any extra attributes set via **kwargs by subclasses.
         # Populated by _register_custom_attrs; used by spatially_resample.
@@ -467,8 +482,13 @@ class Particles:
                     kwargs[key] = value
 
             # Reconstruct the child from constructor inputs only, ensuring the
-            # split object starts with fresh output containers.
+            # split object starts with fresh output containers. Our smoothing
+            # lengths are already the support radius (and the child's are
+            # views of them) so the child mustn't scale them again, we just
+            # copy over the record of our kernel gamma afterwards.
+            kwargs["kernel_gamma"] = 1.0
             child = self.__class__(**kwargs)
+            child.kernel_gamma = self.kernel_gamma
 
             children.append(child)
             start = stop
@@ -822,8 +842,13 @@ class Particles:
                 lengths. If None, the particle coordinates are used.
             **kwargs (dict):
                 Additional keyword arguments passed to
-                `calculate_smoothing_lengths`.
+                `calculate_smoothing_lengths`. Any ``kernel_gamma`` is
+                ignored, the stored lengths are always the kernel support
+                radius (the kth neighbour distance).
         """
+        # We store support radii, which is what the function returns with
+        # kernel_gamma=1 (it returns h = r_k / kernel_gamma)
+        kwargs["kernel_gamma"] = 1.0
         self.smoothing_lengths = calculate_smoothing_lengths(
             coordinates=self.coordinates,
             source_coords=source_coords,

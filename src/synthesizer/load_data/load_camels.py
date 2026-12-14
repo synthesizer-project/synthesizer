@@ -627,6 +627,10 @@ def load_CAMELS_SwiftEAGLE_subfind(
 ):
     """Load CAMELS-Swift-EAGLE galaxies.
 
+    SWIFT writes smoothing lengths as h rather than the kernel support radius
+    H, so the stars and gas are given the snapshot's kernel gamma (H / h, the
+    ``HydroScheme`` attribute "Kernel gamma") as their ``kernel_gamma``.
+
     Args:
         dir (string):
             data location
@@ -691,6 +695,10 @@ def load_CAMELS_SwiftEAGLE_subfind(
         redshift = hf["Cosmology"].attrs["Redshift"][0]
         Om0 = hf["Cosmology"].attrs["Omega_m"][0]
         h = hf["Cosmology"].attrs["h"][0]
+
+        # SWIFT writes smoothing lengths as h rather than the kernel support
+        # radius H, so we need the kernel's H / h to interpret them
+        kernel_gamma = float(hf["HydroScheme"].attrs["Kernel gamma"][0])
 
     # get subfind particle info (lens and IDs) for subsetting snapshot info
     with h5py.File(f"{group_dir}/{group_name}", "r") as hf:
@@ -791,6 +799,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
         g_metals,
         g_coods,
         g_hsml,
+        kernel_gamma,
     ):
         gal = Galaxy(name=idx)
         gal.redshift = redshift
@@ -816,7 +825,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
         uppi = lowi + lentype[idx, ptype] + 1
 
         # Filter particle IDs for this subhalo
-        part_ids = np.where(np.in1d(star_ids, ids[lowi:uppi]))[0]
+        part_ids = np.where(np.isin(star_ids, ids[lowi:uppi]))[0]
 
         # Filter particle arrays for this subhalo
         sh_ages = ages[part_ids]
@@ -849,6 +858,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
             .in_base("galactic")
             .astype(dtype),
             smoothing_lengths=smoothing_lengths,
+            kernel_gamma=kernel_gamma,
         )
 
         # Check there are gas particles in this subhalo
@@ -863,7 +873,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
             uppi = lowi + lentype[idx, ptype] + 1
 
             # Filter particle IDs for this subhalo
-            part_ids = np.where(np.in1d(gas_ids, ids[lowi:uppi]))[0]
+            part_ids = np.where(np.isin(gas_ids, ids[lowi:uppi]))[0]
 
             sh_g_sfr = g_sfr[part_ids]
             sh_g_masses = g_masses[part_ids]
@@ -880,6 +890,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
                 star_forming=star_forming,
                 smoothing_lengths=(sh_g_hsml * Mpc).astype(dtype),
                 dust_to_metal_ratio=dtm,
+                kernel_gamma=kernel_gamma,
             )
 
         return gal
@@ -906,6 +917,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
         g_metals=g_metals,
         g_coods=g_coods,
         g_hsml=g_hsml,
+        kernel_gamma=kernel_gamma,
     )
 
     galaxies = list(pool.map(_f, mask))

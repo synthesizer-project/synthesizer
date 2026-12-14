@@ -158,7 +158,11 @@ class Stars(Particles, StarsComponent):
             The current mass of each stellar particle in Msun.
         smoothing_lengths (np.ndarray of float):
             The smoothing lengths (describing the sph kernel) of each stellar
-            particle in simulation length units.
+            particle in simulation length units. These are the kernel
+            support radius (scaled by ``kernel_gamma`` at construction).
+        kernel_gamma (float):
+            The kernel gamma (H / h) the smoothing lengths were scaled by at
+            construction (for reference only).
         s_oxygen (np.ndarray of float):
             fractional oxygen abundance.
         s_hydrogen (np.ndarray of float):
@@ -230,6 +234,7 @@ class Stars(Particles, StarsComponent):
         metallicity_floor=1e-5,
         fesc=None,
         fesc_ly_alpha=None,
+        kernel_gamma=1.0,
         **kwargs,
     ):
         """Intialise the Stars instance.
@@ -258,7 +263,9 @@ class Stars(Particles, StarsComponent):
                 The current mass of each stellar particle in Msun.
             smoothing_lengths (np.ndarray of float):
                 The smoothing lengths (describing the sph kernel) of each
-                stellar particle in simulation length units.
+                stellar particle in simulation length units. These are scaled
+                in place to the kernel support radius (``smoothing_lengths *
+                kernel_gamma``).
             s_oxygen (np.ndarray of float):
                 The fractional oxygen abundance.
             s_hydrogen (np.ndarray of float):
@@ -280,6 +287,19 @@ class Stars(Particles, StarsComponent):
                 particle, i.e. the fraction of incident Ly-alpha photons
                 that escape the galaxy unreprocessed by the interstellar
                 medium.
+            kernel_gamma (float):
+                The ratio of the kernel support radius to the smoothing
+                length (H / h). Synthesizer's kernels end at the support
+                radius, so the smoothing lengths are multiplied by this, in
+                place, at construction. NOTE: This scales the array you pass
+                (no copy is made), so pass a copy if you need to keep h.
+                Default is 1.0, i.e. the smoothing lengths are already the
+                support radius (as written by Gadget, EAGLE and FLARES).
+                SWIFT writes h, so pass the kernel's gamma for SWIFT data
+                (the snapshot's ``HydroScheme`` attribute "Kernel gamma",
+                e.g. 1.825 cubic, 1.936 Wendland C2, 2.018932 quartic).
+                Smoothing lengths from ``calculate_smoothing_lengths`` need
+                the same ``kernel_gamma`` that was passed to it.
             **kwargs (dict):
                 Additional keyword arguments to be set as attributes.
         """
@@ -299,6 +319,7 @@ class Stars(Particles, StarsComponent):
             metallicity_floor=metallicity_floor,
             tau_v=tau_v,
             name="Stars",
+            kernel_gamma=kernel_gamma,
         )
         StarsComponent.__init__(
             self,
@@ -349,6 +370,13 @@ class Stars(Particles, StarsComponent):
 
         # Set the SPH kernel smoothing lengths
         self.smoothing_lengths = smoothing_lengths
+
+        # Scale the smoothing lengths to the kernel support radius, in place
+        # so we never hold a second copy (NOTE: this also scales the caller's
+        # array, which the stored value wraps)
+        if self.smoothing_lengths is not None and kernel_gamma != 1.0:
+            smls = self.smoothing_lengths
+            smls *= kernel_gamma
 
         # Stellar particles also have a current mass, set it
         self.current_masses = self.masses
@@ -590,6 +618,13 @@ class Stars(Particles, StarsComponent):
             "softening_lengths": softening_lengths,
             "centre": centre,
             "metallicity_floor": metallicity_floor,
+            # Both sets of smoothing lengths are already the support radius,
+            # we only carry the record (None if they disagree)
+            "kernel_gamma": (
+                self.kernel_gamma
+                if self.kernel_gamma == other.kernel_gamma
+                else None
+            ),
         }
 
         # Handle the extra keyword arguments
@@ -650,7 +685,13 @@ class Stars(Particles, StarsComponent):
         """
         kwargs = self._concatenate_stars_arrays(other)
 
-        return Stars(**kwargs)
+        # The combined smoothing lengths are already the support radius so
+        # don't let the constructor scale them again, just keep the record
+        kernel_gamma = kwargs.pop("kernel_gamma")
+        new_stars = Stars(**kwargs)
+        new_stars.kernel_gamma = kernel_gamma
+
+        return new_stars
 
     def _remove_stars(self, pmask):
         """Update stars attribute arrays based on a mask, `pmask`.
