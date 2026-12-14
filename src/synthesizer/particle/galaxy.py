@@ -207,10 +207,7 @@ class Galaxy(BaseGalaxy):
             fov (unyt_quantity): Output field of view.
             img_type (str): Either ``"hist"`` or ``"smoothed"``.
             kernel (np.ndarray, optional): Kernel for smoothed imaging.
-            kernel_threshold (float): The projected radius, as a fraction of
-                the kernel support radius (the smoothing length), at which the
-                kernel is truncated (the truncated kernel is renormalised to
-                conserve the total). Default is 1, i.e. the full kernel.
+            kernel_threshold (float): Kernel impact-parameter threshold.
             nthreads (int): Number of threads for smoothed imaging.
             smoothing_lengths (unyt_array, optional): Per-particle smoothing
                 lengths used by the smoothed imaging path.
@@ -575,10 +572,8 @@ class Galaxy(BaseGalaxy):
                 A mask to be applied to the stars. Surface densities will only
                 be computed and returned for stars with True in the mask.
             threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The threshold above which the SPH kernel is 0. This is normally
+                at a value of the impact parameter of q = r / h = 1.
             force_loop (bool):
                 By default (False) the C function will only loop over nearby
                 gas particles to search for contributions to the LOS surface
@@ -685,10 +680,8 @@ class Galaxy(BaseGalaxy):
                 only be computed and returned for black holes with True in the
                 mask.
             threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The threshold above which the SPH kernel is 0. This is normally
+                at a value of the impact parameter of q = r / h = 1.
             force_loop (bool):
                 By default (False) the C function will only loop over nearby
                 gas particles to search for contributions to the LOS surface
@@ -936,10 +929,7 @@ class Galaxy(BaseGalaxy):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed images.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             nthreads (int):
                 The number of threads to use in the tree search. Default is 1.
 
@@ -981,10 +971,7 @@ class Galaxy(BaseGalaxy):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed images.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             nthreads (int):
                 The number of threads to use in the tree search. Default is 1.
 
@@ -1029,10 +1016,7 @@ class Galaxy(BaseGalaxy):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed images.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             nthreads (int):
                 The number of threads to use in the tree search. Default is 1.
 
@@ -1075,10 +1059,7 @@ class Galaxy(BaseGalaxy):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed images.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             nthreads (int):
                 The number of threads to use in the tree search. Default is 1.
 
@@ -1122,10 +1103,7 @@ class Galaxy(BaseGalaxy):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed images.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             nthreads (int):
                 The number of threads to use in the tree search. Default is 1.
 
@@ -1170,10 +1148,7 @@ class Galaxy(BaseGalaxy):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed images.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             nthreads (int):
                 The number of threads to use in the tree search. Default is 1.
 
@@ -1234,10 +1209,7 @@ class Galaxy(BaseGalaxy):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed images.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             nthreads (int):
                 The number of threads to use in the tree search. Default is 1.
 
@@ -1298,10 +1270,7 @@ class Galaxy(BaseGalaxy):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed images.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             age_bin (unyt_quantity/float):
                 The size of the age bin used to calculate the star formation
                 rate. If supplied without units, the unit system is assumed.
@@ -1373,10 +1342,7 @@ class Galaxy(BaseGalaxy):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed images.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             age_bin (unyt_quantity/float):
                 The size of the age bin used to calculate the star formation
                 rate. If supplied without units, the unit system is assumed.
@@ -1487,10 +1453,7 @@ class Galaxy(BaseGalaxy):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed images.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             quantity (str):
                 The Sed attribute/quantity to sort into the data cube, i.e.
                 "lnu", "llam", "luminosity", "fnu", "flam" or "flux".

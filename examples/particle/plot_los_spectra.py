@@ -90,9 +90,6 @@ stars = sample_sfzh(
     coordinates=coords,
     current_masses=np.full(nstars, 10**8.7 / nstars) * Msun,
     smoothing_lengths=smls,
-    # calculate_smoothing_lengths returns h = r_k / kernel_gamma (1.4 by
-    # default) so we need to pass the matching kernel_gamma
-    kernel_gamma=1.4,
     redshift=1,
 )
 
@@ -109,9 +106,6 @@ gas = Gas(
     metallicities=np.random.uniform(0.01, 0.05, ngas),
     coordinates=coords,
     smoothing_lengths=smls,
-    # calculate_smoothing_lengths returns h = r_k / kernel_gamma (1.4 by
-    # default) so we need to pass the matching kernel_gamma
-    kernel_gamma=1.4,
     dust_to_metal_ratio=0.2,
 )
 

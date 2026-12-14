@@ -14,7 +14,7 @@ from unyt import Mpc, unyt_array
 from synthesizer.kernel_functions import Kernel
 from synthesizer.particle import Galaxy, Gas, Stars
 
-# The Wendland C2 gamma (the default SWIFT kernel), anything != 1 would do
+# The Wendland C2 gamma, anything != 1 would do
 GAMMA = 1.936
 
 
@@ -86,7 +86,6 @@ def test_construction_scales_in_place_to_support_radius():
     np.testing.assert_allclose(stars.smoothing_lengths.value, expected)
     assert np.shares_memory(stars._smoothing_lengths, smls)
     np.testing.assert_allclose(smls, expected)
-    assert stars.kernel_gamma == GAMMA
 
 
 @pytest.mark.parametrize("force_loop", [1, 0], ids=["loop", "tree"])
@@ -156,7 +155,6 @@ def test_split_does_not_scale_twice():
         np.concatenate([c.smoothing_lengths.value for c in children]),
         expected,
     )
-    assert all(child.kernel_gamma == GAMMA for child in children)
 
 
 def test_camels_swift_loader_reads_kernel_gamma(tmp_path):
@@ -221,9 +219,7 @@ def test_camels_swift_loader_reads_kernel_gamma(tmp_path):
         num_threads=1,
     )[0]
 
-    # Both components should record the gamma and hold support radii
-    np.testing.assert_allclose(gal.stars.kernel_gamma, GAMMA, rtol=1e-6)
-    np.testing.assert_allclose(gal.gas.kernel_gamma, GAMMA, rtol=1e-6)
+    # Both components should hold support radii
     np.testing.assert_allclose(
         gal.stars.smoothing_lengths.to_value("Mpc"),
         0.1 * 0.5 * GAMMA,
@@ -234,3 +230,19 @@ def test_camels_swift_loader_reads_kernel_gamma(tmp_path):
         0.2 * 0.5 * GAMMA,
         rtol=1e-6,
     )
+
+
+def test_calculate_smoothing_lengths_returns_support_radius():
+    """Test the default lengths are the (corrected) kth neighbour distance."""
+    from scipy.spatial import cKDTree
+
+    from synthesizer.particle.utils import calculate_smoothing_lengths
+
+    # Some random coordinates
+    coords = np.random.default_rng(7).uniform(0.0, 1.0, (200, 3))
+    smls = calculate_smoothing_lengths(unyt_array(coords, "Mpc"))
+
+    # With the defaults (32 neighbours, a speedup factor of 2) this is the
+    # 16th neighbour distance (counting the particle itself) times 2^(1/3)
+    dist, _ = cKDTree(coords).query(coords, k=16)
+    np.testing.assert_allclose(smls.value, dist[:, -1] * 2 ** (1 / 3))

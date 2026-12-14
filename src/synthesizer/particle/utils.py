@@ -66,7 +66,7 @@ def rotate(
 def calculate_smoothing_lengths(
     coordinates: unyt_array,
     source_coords: unyt_array = None,
-    kernel_gamma: np.float32 = 1.4,
+    kernel_gamma: np.float32 = 1.0,
     num_neighbours: int = 32,
     speedup_fac: int = 2,
     dimension: int = 3,
@@ -78,15 +78,6 @@ def calculate_smoothing_lengths(
     This is approximately what is done in SPH codes to calculate the smoothing
     length for each particle.
 
-    NOTE: This follows the SWIFT convention and returns h = r_k / kernel_gamma,
-    where r_k is the (corrected) distance to the kth nearest neighbour, i.e.
-    the kernel support radius. Synthesizer's kernels end at the support
-    radius, so the particles these lengths are attached to need the same
-    ``kernel_gamma`` (e.g. ``Stars(..., smoothing_lengths=h,
-    kernel_gamma=1.4)`` for the default), which scales them back to r_k at
-    construction. Pass ``kernel_gamma=1`` to get the support radius
-    directly.
-
     Adapted from the Swiftsimio implementation
     (https://github.com/SWIFTSIM/swiftsimio)
 
@@ -97,10 +88,9 @@ def calculate_smoothing_lengths(
             The source coordinates to query against. If None, smoothing
             lengths are calculated from `coordinates` themselves.
         kernel_gamma (float, optional):
-            The kernel gamma (support radius over smoothing length, H / h) of
-            the kernel being used. The returned lengths are divided by this,
-            so the particles must be given the same ``kernel_gamma``.
-            (default: 1.4)
+            The kernel gamma of the kernel being used. The default of 1
+            returns the kernel support radius, as Synthesizer expects.
+            (default: 1.0)
         num_neighbours (int, optional):
             The number of neighbours to encompass.
         speedup_fac (int, optional):
@@ -123,8 +113,7 @@ def calculate_smoothing_lengths(
             is 1.
 
     Returns:
-        unyt_array: An unyt array of smoothing lengths, h = r_k /
-            kernel_gamma.
+        unyt_array: An unyt array of smoothing lengths.
     """
     nparts: int = coordinates.shape[0]
     source_coords = coordinates if source_coords is None else source_coords

@@ -734,10 +734,7 @@ class Component(ABC):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed images.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             nthreads (int):
                 The number of threads to use in the tree search. Default is 1.
             cosmo (astropy.cosmology):
@@ -948,10 +945,7 @@ class Component(ABC):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed images.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             nthreads (int):
                 The number of threads to use in the tree search. Default is 1.
             cosmo (astropy.cosmology):
@@ -1031,10 +1025,7 @@ class Component(ABC):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed images.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             nthreads (int):
                 The number of threads to use in the tree search. Default is 1.
             cosmo (astropy.cosmology):
@@ -1123,10 +1114,7 @@ class Component(ABC):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed maps.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             nthreads (int):
                 The number of threads to use in the tree search. Default is 1.
             cosmo (astropy.cosmology):
@@ -1344,10 +1332,7 @@ class Component(ABC):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed maps.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             nthreads (int):
                 The number of threads to use in the tree search. Default is 1.
             cosmo (astropy.cosmology):
@@ -1427,10 +1412,7 @@ class Component(ABC):
                 The values from one of the kernels from the kernel_functions
                 module. Only used for smoothed maps.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The kernel's impact parameter threshold (by default 1).
             nthreads (int):
                 The number of threads to use in the tree search. Default is 1.
             cosmo (astropy.cosmology):
@@ -2062,10 +2044,7 @@ class Component(ABC):
             cube_type (str): Either ``"smoothed"`` or ``"hist"``.
             kernel (array-like, optional): Kernel used for smoothed particle
                 cubes.
-            kernel_threshold (float): The projected radius, as a fraction of
-                the kernel support radius (the smoothing length), at which the
-                kernel is truncated (the truncated kernel is renormalised to
-                conserve the total). Default is 1, i.e. the full kernel.
+            kernel_threshold (float): Kernel impact-parameter threshold.
             quantity (str): Spectral quantity to store in the cube.
             nthreads (int): Number of threads to use for particle cube
                 generation.
@@ -2117,10 +2096,7 @@ class Component(ABC):
             kernel (array-like, optional):
                 Kernel used for smoothed particle cubes.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                Kernel impact-parameter threshold.
             quantity (str):
                 Spectral quantity to store in the cube.
             nthreads (int):

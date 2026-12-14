@@ -51,11 +51,6 @@ class BlackHoles(Particles, BlackholesComponent):
             The number of black hole particles in the object.
         smoothing_lengths (np.ndarray of float):
             The smoothing length describing the black holes neighbour kernel.
-            These are the kernel support radius (scaled by ``kernel_gamma``
-            at construction).
-        kernel_gamma (float):
-            The kernel gamma (H / h) the smoothing lengths were scaled by at
-            construction (for reference only).
         particle_spectra (dict):
             A dictionary of Sed objects containing any of the generated
             particle spectra.
@@ -139,8 +134,13 @@ class BlackHoles(Particles, BlackholesComponent):
                 The physical gravitational softening length.
             smoothing_lengths (np.ndarray of float):
                 The smoothing length describing the black holes neighbour
-                kernel. These are scaled in place to the kernel support
-                radius (``smoothing_lengths * kernel_gamma``).
+                kernel.
+            kernel_gamma (float):
+                The kernel support radius over the smoothing length
+                (H / h). The smoothing lengths are multiplied by this in
+                place (so the array passed is modified). Default is 1
+                (Gadget convention), SWIFT data needs the snapshot's
+                "Kernel gamma".
             centre (np.ndarray of float):
                 The centre of the black hole particles. This will be used for
                 centered calculations (e.g. imaging or angular momentum).
@@ -168,19 +168,6 @@ class BlackHoles(Particles, BlackholesComponent):
                 The optical depth of the dust model.
             fesc (np.ndarray of float):
                 The escape fraction of the black hole emission.
-            kernel_gamma (float):
-                The ratio of the kernel support radius to the smoothing
-                length (H / h). Synthesizer's kernels end at the support
-                radius, so the smoothing lengths are multiplied by this, in
-                place, at construction. NOTE: This scales the array you pass
-                (no copy is made), so pass a copy if you need to keep h.
-                Default is 1.0, i.e. the smoothing lengths are already the
-                support radius (as written by Gadget, EAGLE and FLARES).
-                SWIFT writes h, so pass the kernel's gamma for SWIFT data
-                (the snapshot's ``HydroScheme`` attribute "Kernel gamma",
-                e.g. 1.825 cubic, 1.936 Wendland C2, 2.018932 quartic).
-                Smoothing lengths from ``calculate_smoothing_lengths`` need
-                the same ``kernel_gamma`` that was passed to it.
             **kwargs (dict):
                 Any parameter for the emission models can be provided as kwargs
                 here to override the defaults of the emission models.
@@ -206,7 +193,6 @@ class BlackHoles(Particles, BlackholesComponent):
             centre=centre,
             tau_v=tau_v,
             name="Black Holes",
-            kernel_gamma=kernel_gamma,
         )
         BlackholesComponent.__init__(
             self,
@@ -258,10 +244,8 @@ class BlackHoles(Particles, BlackholesComponent):
         # Set the smoothing lengths
         self.smoothing_lengths = smoothing_lengths
 
-        # Scale the smoothing lengths to the kernel support radius, in place
-        # so we never hold a second copy (NOTE: this also scales the caller's
-        # array, which the stored value wraps)
-        if self.smoothing_lengths is not None and kernel_gamma != 1.0:
+        # Convert the smoothing lengths to the kernel support radius
+        if smoothing_lengths is not None and kernel_gamma != 1.0:
             smls = self.smoothing_lengths
             smls *= kernel_gamma
 

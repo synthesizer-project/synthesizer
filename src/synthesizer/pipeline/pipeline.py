@@ -1689,10 +1689,7 @@ class Pipeline:
                 A `synthesizer.kernel_functions.Kernel` instance used for the
                 LOS gas kernel evaluation.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The threshold of the kernel. Default is 1.0.
             kappa (float):
                 The dust opacity coefficient in units of Msun / pc**2. Default
                 is 0.0795.
@@ -3216,10 +3213,7 @@ class Pipeline:
                 The kernel to use for smoothing the image. Default is None.
                 Required for 'smoothed' images from a particle distribution.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The threshold of the kernel. Default is 1.0.
             labels (list/str):
                 The type of spectra to generate images for. By default this
                 is None and all saved spectra types will be used. This can
@@ -3431,10 +3425,7 @@ class Pipeline:
                 The kernel to use for smoothing the image. Default is None.
                 Required for 'smoothed' images from a particle distribution.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The threshold of the kernel. Default is 1.0.
             cosmo (astropy.cosmology.Cosmology):
                 If get_spectra_observed has not been called explicitly, then
                 we will need the cosmology to compute the observed spectra
@@ -3671,10 +3662,7 @@ class Pipeline:
                 The kernel to use for smoothing the image. Default is None.
                 Required for 'smoothed' images from a particle distribution.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The threshold of the kernel. Default is 1.0.
             labels (list/str):
                 The emission models to generate line maps for. By default
                 this is None and all saved labels will be used.
@@ -3874,10 +3862,7 @@ class Pipeline:
                 The kernel to use for smoothing the image. Default is None.
                 Required for 'smoothed' images from a particle distribution.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The threshold of the kernel. Default is 1.0.
             cosmo (astropy.cosmology.Cosmology):
                 If get_observed_lines has not been called explicitly, then we
                 will need the cosmology to compute the observed lines first.
@@ -4090,10 +4075,7 @@ class Pipeline:
                 The kernel to use for smoothing. Default is None.
                 Required for 'smoothed' cubes from a particle distribution.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The threshold of the kernel. Default is 1.0.
             cosmo (astropy.cosmology.Cosmology):
                 The cosmology to use for unit conversions between angular
                 and Cartesian coordinates. Only needed when resolution and
@@ -4285,10 +4267,7 @@ class Pipeline:
                 The kernel to use for smoothing. Default is None.
                 Required for 'smoothed' cubes from a particle distribution.
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel.
+                The threshold of the kernel. Default is 1.0.
             cosmo (astropy.cosmology):
                 The cosmology object to use for the redshift conversion.
                 Default is None.

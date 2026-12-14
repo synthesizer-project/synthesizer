@@ -627,10 +627,6 @@ def load_CAMELS_SwiftEAGLE_subfind(
 ):
     """Load CAMELS-Swift-EAGLE galaxies.
 
-    SWIFT writes smoothing lengths as h rather than the kernel support radius
-    H, so the stars and gas are given the snapshot's kernel gamma (H / h, the
-    ``HydroScheme`` attribute "Kernel gamma") as their ``kernel_gamma``.
-
     Args:
         dir (string):
             data location
@@ -696,8 +692,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
         Om0 = hf["Cosmology"].attrs["Omega_m"][0]
         h = hf["Cosmology"].attrs["h"][0]
 
-        # SWIFT writes smoothing lengths as h rather than the kernel support
-        # radius H, so we need the kernel's H / h to interpret them
+        # SWIFT smoothing lengths are h, the kernel support is gamma * h
         kernel_gamma = float(hf["HydroScheme"].attrs["Kernel gamma"][0])
 
     # get subfind particle info (lens and IDs) for subsetting snapshot info

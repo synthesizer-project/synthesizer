@@ -76,9 +76,6 @@ stars = Stars(
     redshift=redshift,
     centre=centre,
     smoothing_lengths=smoothing_lengths,
-    # calculate_smoothing_lengths returns h = r_k / kernel_gamma (1.4 by
-    # default) so we need to pass the matching kernel_gamma
-    kernel_gamma=1.4,
 )
 
 print(f"Angular momentum before rotation: {stars.angular_momentum}")
@@ -139,9 +136,6 @@ gas = Gas(
     centre=centre,
     dust_to_metal_ratio=0.3,
     smoothing_lengths=calculate_smoothing_lengths(gas_coords),
-    # calculate_smoothing_lengths returns h = r_k / kernel_gamma (1.4 by
-    # default) so we need to pass the matching kernel_gamma
-    kernel_gamma=1.4,
 )
 
 # Make the galaxy

@@ -398,10 +398,7 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
             cube_type (str): Either ``"smoothed"`` or ``"hist"``.
             kernel (array-like, optional): Kernel used for smoothed particle
                 cubes.
-            kernel_threshold (float): The projected radius, as a fraction of
-                the kernel support radius (the smoothing length), at which the
-                kernel is truncated (the truncated kernel is renormalised to
-                conserve the total). Default is 1, i.e. the full kernel.
+            kernel_threshold (float): Kernel impact-parameter threshold.
             quantity (str): Spectral quantity to store in the cube.
             nthreads (int): Number of threads to use for particle cube
                 generation.
@@ -482,10 +479,7 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
             cube_type (str): Either ``"smoothed"`` or ``"hist"``.
             kernel (array-like, optional): Kernel used for smoothed particle
                 cubes.
-            kernel_threshold (float): The projected radius, as a fraction of
-                the kernel support radius (the smoothing length), at which the
-                kernel is truncated (the truncated kernel is renormalised to
-                conserve the total). Default is 1, i.e. the full kernel.
+            kernel_threshold (float): Kernel impact-parameter threshold.
             quantity (str): Spectral quantity to store in the cube.
             nthreads (int): Number of threads to use for particle cube
                 generation.

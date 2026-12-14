@@ -524,11 +524,9 @@ class ImageCollection(ImagingBase):
                 The kernel lookup table, or a ``Kernel`` instance to extract
                 the lookup table from. (Only applicable to particle imaging)
             kernel_threshold (float):
-                The projected radius, as a fraction of the kernel support
-                radius (the smoothing length), at which the kernel is truncated
-                (the truncated kernel is renormalised to conserve the total).
-                Default is 1, i.e. the full kernel. (Only applicable to
-                particle imaging)
+                The threshold for the kernel. Particles with a kernel value
+                below this threshold are included in the image. (Only
+                applicable to particle imaging)
             density_grid (np.ndarray of float):
                 The density grid to be smoothed over. (Only applicable to
                 parametric imaging).

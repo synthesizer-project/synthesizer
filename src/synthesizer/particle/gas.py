@@ -66,11 +66,7 @@ class Gas(Particles, Component):
             Convenience attribute containing log10(metallicity).
         smoothing_lengths (np.ndarray of float):
             The smoothing lengths (describing the sph kernel) of each gas
-            particle in simulation length units. These are the kernel
-            support radius (scaled by ``kernel_gamma`` at construction).
-        kernel_gamma (float):
-            The kernel gamma (H / h) the smoothing lengths were scaled by at
-            construction (for reference only).
+            particle in simulation length units.
         dust_to_metal_ratio (np.ndarray of float):
             The ratio between dust and total metal content in a gas
             particle. This can either be a single float or an array of
@@ -146,9 +142,13 @@ class Gas(Particles, Component):
                 The 3D velocities of the particles.
             smoothing_lengths (np.ndarray of float):
                 The smoothing lengths (describing the sph kernel) of each
-                gas particle in simulation length units. These are scaled in
-                place to the kernel support radius (``smoothing_lengths *
-                kernel_gamma``).
+                gas particle in simulation length units.
+            kernel_gamma (float):
+                The kernel support radius over the smoothing length
+                (H / h). The smoothing lengths are multiplied by this in
+                place (so the array passed is modified). Default is 1
+                (Gadget convention), SWIFT data needs the snapshot's
+                "Kernel gamma".
             softening_lengths (np.ndarray of float):
                 The softening lengths of each gas particle in simulation
                 length units.
@@ -167,19 +167,6 @@ class Gas(Particles, Component):
                 for baryons). This is used to avoid log(0) errors.
             tau_v (float):
                 The dust optical depth in the V band.
-            kernel_gamma (float):
-                The ratio of the kernel support radius to the smoothing
-                length (H / h). Synthesizer's kernels end at the support
-                radius, so the smoothing lengths are multiplied by this, in
-                place, at construction. NOTE: This scales the array you pass
-                (no copy is made), so pass a copy if you need to keep h.
-                Default is 1.0, i.e. the smoothing lengths are already the
-                support radius (as written by Gadget, EAGLE and FLARES).
-                SWIFT writes h, so pass the kernel's gamma for SWIFT data
-                (the snapshot's ``HydroScheme`` attribute "Kernel gamma",
-                e.g. 1.825 cubic, 1.936 Wendland C2, 2.018932 quartic).
-                Smoothing lengths from ``calculate_smoothing_lengths`` need
-                the same ``kernel_gamma`` that was passed to it.
             **kwargs (dict):
                 Extra optional properties to set on the gas object.
         """
@@ -199,7 +186,6 @@ class Gas(Particles, Component):
             metallicity_floor=metallicity_floor,
             tau_v=tau_v,
             name="Gas",
-            kernel_gamma=kernel_gamma,
         )
         Component.__init__(self, component_type="Gas", fesc=0.0)
 
@@ -213,10 +199,8 @@ class Gas(Particles, Component):
         # Set the smoothing lengths for these gas particles
         self.smoothing_lengths = smoothing_lengths
 
-        # Scale the smoothing lengths to the kernel support radius, in place
-        # so we never hold a second copy (NOTE: this also scales the caller's
-        # array, which the stored value wraps)
-        if self.smoothing_lengths is not None and kernel_gamma != 1.0:
+        # Convert the smoothing lengths to the kernel support radius
+        if smoothing_lengths is not None and kernel_gamma != 1.0:
             smls = self.smoothing_lengths
             smls *= kernel_gamma
 
@@ -765,15 +749,6 @@ class Gas(Particles, Component):
             "metallicity_floor": metallicity_floor,
         }
 
-        # Both sets of smoothing lengths are already the support radius so
-        # the constructor mustn't scale them again, we only carry the record
-        # (None if they disagree)
-        kernel_gamma = (
-            self.kernel_gamma
-            if self.kernel_gamma == other.kernel_gamma
-            else None
-        )
-
         # Handle the extra keyword arguments
         for key in self.__dict__.keys():
             # Skip methods
@@ -809,7 +784,4 @@ class Gas(Particles, Component):
                 ) and isinstance(getattr(other, key), (int, float)):
                     kwargs[key] = getattr(self, key) + getattr(other, key)
 
-        new_gas = Gas(**kwargs)
-        new_gas.kernel_gamma = kernel_gamma
-
-        return new_gas
+        return Gas(**kwargs)

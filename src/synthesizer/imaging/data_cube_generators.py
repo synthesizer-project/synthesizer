@@ -267,10 +267,8 @@ def _generate_ifu_particle_smoothed(
             The kernel lookup table, or a ``Kernel`` instance to extract it
             from.
         kernel_threshold (float):
-            The projected radius, as a fraction of the kernel support radius
-            (the smoothing length), at which the kernel is truncated (the
-            truncated kernel is renormalised to conserve the total). Default is
-            1, i.e. the full kernel.
+            The threshold for the kernel. Particles with a kernel value
+            below this threshold are included in the image.
         nthreads (int):
             The number of threads to use when smoothing the image.
 
@@ -485,10 +483,9 @@ def _generate_ifu_generic(
             The array describing the kernel. This is dervied from the
             kernel_functions module. (Only applicable to particle imaging)
         kernel_threshold (float):
-            The projected radius, as a fraction of the kernel support radius
-            (the smoothing length), at which the kernel is truncated (the
-            truncated kernel is renormalised to conserve the total). Default is
-            1, i.e. the full kernel. (Only applicable to particle imaging)
+            The threshold for the kernel. Particles with a kernel value
+            below this threshold are included in the image. (Only
+            applicable to particle imaging)
         nthreads (int):
             The number of threads to use when smoothing the image. This
             only applies to particle imaging.

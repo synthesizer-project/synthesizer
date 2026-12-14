@@ -129,16 +129,9 @@ class Kernel:
     kernels. This table is returned by `get_overlap_kernel()` and is the lookup
     used by the smoothed-input LOS path.
 
-    NOTE: Every kernel here is normalised to its support radius, i.e. it falls
-    to zero at q = 1, so the h above (and everywhere a kernel is applied) is
-    the support radius H. Simulation codes differ in what they write as a
-    smoothing length: Gadget, EAGLE and FLARES write H, while SWIFT writes
-    h = H / gamma (gamma is the kernel's H / h from Dehnen & Aly 2012, e.g.
-    1.825 cubic, 2.018932 quartic, 1.936 Wendland C2). Particle components
-    therefore take a ``kernel_gamma`` and scale their smoothing lengths by it
-    (in place) at construction, so every kernel consumer sees the support
-    radius. The default ``kernel_gamma=1`` means the smoothing lengths are
-    already H.
+    NOTE: The kernels end at q = r / h = 1, i.e. h is the support radius.
+    SWIFT writes h with the support at gamma * h, see ``kernel_gamma`` on the
+    particle classes.
     """
 
     _HDF5_FORMAT_VERSION = 1

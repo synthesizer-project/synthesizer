@@ -146,8 +146,7 @@ static bool unpack_density_arrays(PyObject *values, const int npart,
  * @param trunc_qdim The number of projected-separation entries in the
  *        truncated kernel table.
  * @param zdim The number of LOS-coordinate entries in the truncated table.
- * @param threshold The projected radius, as a fraction of the support radius,
- *        at which the kernel is truncated.
+ * @param threshold The threshold for the kernel.
  *
  * Accumulation happens in double precision regardless of Real so that
  * summing many (potentially float32) gas particle contributions along a
@@ -193,7 +192,7 @@ static void los_loop_serial(
       PartReal b = sqrt(dx * dx + dy * dy);
 
       /* Early skip if the star's line of sight doesn't fall in the gas
-       * particles (truncated) kernel. */
+       * particles kernel. */
       if (b >= (threshold * sml)) continue;
 
       /* Find fraction of smoothing length. */
@@ -250,8 +249,7 @@ static void los_loop_serial(
  * @param trunc_qdim The number of projected-separation entries in the
  *        truncated kernel table.
  * @param zdim The number of LOS-coordinate entries in the truncated table.
- * @param threshold The projected radius, as a fraction of the support radius,
- *        at which the kernel is truncated.
+ * @param threshold The threshold for the kernel.
  * @param nthreads The number of threads to use.
  */
 #ifdef WITH_OPENMP
@@ -318,7 +316,7 @@ static void los_loop_omp(const FloatView pos_i, const PartReal *pos_j,
         PartReal b = sqrt(dx * dx + dy * dy);
 
         /* Early skip if the star's line of sight doesn't fall in the gas
-         * particles (truncated) kernel. */
+         * particles kernel. */
         if (b >= (threshold * sml)) continue;
 
         /* Find fraction of smoothing length. */
@@ -383,8 +381,7 @@ static void los_loop_omp(const FloatView pos_i, const PartReal *pos_j,
  * @param trunc_qdim The number of projected-separation entries in the
  *        truncated kernel table.
  * @param zdim The number of LOS-coordinate entries in the truncated table.
- * @param threshold The projected radius, as a fraction of the support radius,
- *        at which the kernel is truncated.
+ * @param threshold The threshold for the kernel.
  * @param nthreads The number of threads to use.
  */
 template <typename PartReal, typename KernelReal, typename ValueReal>
@@ -438,8 +435,7 @@ static void los_loop(const FloatView pos_i, const PartReal *pos_j,
  * @param x The x position of the star particle.
  * @param y The y position of the star particle.
  * @param z The z position of the star particle.
- * @param threshold The projected radius, as a fraction of the support radius,
- *        at which the kernel is truncated.
+ * @param threshold The threshold for the kernel.
  * @param kdim The number of projected-kernel entries.
  * @param trunc_qdim The number of projected-separation entries in the
  *        truncated kernel table.
@@ -523,7 +519,7 @@ static void calculate_los_recursive(
       PartReal b = sqrt(dx * dx + dy * dy);
 
       /* Early skip if the star's line of sight doesn't fall in the gas
-       * particles (truncated) kernel. */
+       * particles kernel. */
       if (b >= (threshold * part->sml)) {
         continue;
       }
@@ -576,8 +572,7 @@ static void calculate_los_recursive(
  * @param trunc_qdim The number of projected-separation entries in the
  *        truncated kernel table.
  * @param zdim The number of LOS-coordinate entries in the truncated table.
- * @param threshold The projected radius, as a fraction of the support radius,
- *        at which the kernel is truncated.
+ * @param threshold The threshold for the kernel.
  */
 template <typename PartReal, typename KernelReal, typename ValueReal>
 static void los_tree_serial(
@@ -621,8 +616,7 @@ static void los_tree_serial(
  * @param trunc_qdim The number of projected-separation entries in the
  *        truncated kernel table.
  * @param zdim The number of LOS-coordinate entries in the truncated table.
- * @param threshold The projected radius, as a fraction of the support radius,
- *        at which the kernel is truncated.
+ * @param threshold The threshold for the kernel.
  * @param nthreads The number of threads to use.
  */
 #ifdef WITH_OPENMP
@@ -702,8 +696,7 @@ static void los_tree_omp(struct cell<PartReal> *root, const FloatView pos_i,
  * @param trunc_qdim The number of projected-separation entries in the
  *        truncated kernel table.
  * @param zdim The number of LOS-coordinate entries in the truncated table.
- * @param threshold The projected radius, as a fraction of the support radius,
- *        at which the kernel is truncated.
+ * @param threshold The threshold for the kernel.
  * @param nthreads The number of threads to use.
  */
 template <typename PartReal, typename KernelReal, typename ValueReal>
