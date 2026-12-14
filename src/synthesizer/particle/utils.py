@@ -4,6 +4,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 from unyt import Mpc, rad, unyt_array
 
+from synthesizer.synth_warnings import warn
 from synthesizer.units import accepts, convert_in_place
 
 
@@ -119,6 +120,15 @@ def calculate_smoothing_lengths(
     source_coords = coordinates if source_coords is None else source_coords
     query_coords = coordinates.ndview
     source_values = convert_in_place(source_coords, coordinates.units).ndview
+
+    # Anything but 1 returns h rather than the support radius Synthesizer's
+    # kernels expect
+    if kernel_gamma != 1.0:
+        warn(
+            f"kernel_gamma={kernel_gamma} returns h = r_k / kernel_gamma, but "
+            "Synthesizer's smoothing lengths are the kernel support radius. "
+            "Pass the same kernel_gamma to the particles to convert them."
+        )
 
     # Ensure the number of neighbours and speedup factor are valid
     if num_neighbours < 1:

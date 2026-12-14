@@ -246,3 +246,14 @@ def test_calculate_smoothing_lengths_returns_support_radius():
     # 16th neighbour distance (counting the particle itself) times 2^(1/3)
     dist, _ = cKDTree(coords).query(coords, k=16)
     np.testing.assert_allclose(smls.value, dist[:, -1] * 2 ** (1 / 3))
+
+
+def test_calculate_smoothing_lengths_warns_for_h():
+    """Test asking for h (kernel_gamma != 1) warns about the convention."""
+    from synthesizer.particle.utils import calculate_smoothing_lengths
+
+    coords = np.random.default_rng(8).uniform(0.0, 1.0, (50, 3))
+    with pytest.warns(RuntimeWarning, match="support radius"):
+        calculate_smoothing_lengths(
+            unyt_array(coords, "Mpc"), kernel_gamma=1.4
+        )
