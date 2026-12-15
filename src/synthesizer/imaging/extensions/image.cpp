@@ -36,358 +36,397 @@
 #include <omp.h>
 #endif
 
+/* The most memory (bytes) a tile's accumulation buffer should use, so it
+ * stays in a core's L2 cache. This sets the starting tile size. */
+#define TILE_BUFFER_BYTES 262144
+
+/* The smallest and largest tile side (pixels). */
+#define MIN_TILE_SIDE 4
+#define MAX_TILE_SIDE 128
+
+/* How many tiles per thread we aim for when splitting expensive tiles, so
+ * the dynamic schedule can balance them. */
+#define TILES_PER_THREAD 8
+
 /**
- * @brief Structure to hold cell with its computational cost
+ * @brief A rectangle of image pixels populated by a single task.
+ *
+ * The tile covers pixels [i_min, i_max) along x and [j_min, j_max) along y.
+ * Only the task processing a tile writes to its pixels, so no atomics are
+ * needed when it adds its contributions to the image.
  */
-template <typename GeomReal>
-struct weighted_cell {
+struct image_tile {
 
-  /*! Pointer to the cell */
-  cell<GeomReal> *cell_ptr;
+  /*! The pixel bounds of the tile. */
+  int i_min, i_max, j_min, j_max;
 
-  /*! Cost of the cell, calculated as max_smoothing_length * particle_count */
+  /*! The estimated cost of the tile (particle-pixel pairs to evaluate). */
   double cost;
-
-  /*! Whether the cell can be subdivided, i.e. if the cell is split */
-  bool can_subdivide;
-
-  /**
-   * @brief Constructor to initialize a weighted cell
-   *
-   * @param c Pointer to the cell to be weighted
-   */
-  weighted_cell(cell<GeomReal> *c) : cell_ptr(c) {
-    // Cost = max_smoothing_length * particle_count
-    // This represents kernel area × work per kernel
-    double max_sml = sqrt(c->max_sml_squ);
-    cost = max_sml * c->part_count;
-    can_subdivide = c->split;
-  }
 };
 
 /**
- * @brief Comparison function for finding most expensive cell.
+ * @brief Calculate the weight of a particle's kernel in one pixel.
  *
- * This function compares two weighted cells based on their cost.
+ * @param part The particle.
+ * @param iii The pixel's index along x.
+ * @param jjj The pixel's index along y.
+ * @param kernel The kernel to use for the calculation.
+ * @param kdim The dimension of the kernel.
+ * @param threshold The threshold for the kernel.
+ * @param norm_factor The normalisation conserving flux when truncating.
+ * @param res The pixel resolution.
  *
- * It is used to sort the cells in descending order of cost,
- * so that the most expensive cells are processed first.
- *
- * @param a First weighted cell to compare
- * @param b Second weighted cell to compare
- *
- * @return True if the cost of cell `a` is greater than that of cell `b`,
- *         false otherwise.
+ * @return The fraction of the particle's kernel in the pixel (0 if the
+ *         kernel doesn't reach it).
  */
 template <typename GeomReal>
-inline bool compare_by_cost(const weighted_cell<GeomReal> &a,
-                            const weighted_cell<GeomReal> &b) {
-  return a.cost > b.cost;  // Descending order
+static inline double pixel_kernel_weight(const particle<GeomReal> *part,
+                                         int iii, int jjj,
+                                         const double *kernel, int kdim,
+                                         double threshold, double norm_factor,
+                                         double res) {
+
+  /* Calculate the pixel bounds. */
+  double pix_x_min = iii * res;
+  double pix_x_max = (iii + 1) * res;
+  double pix_y_min = jjj * res;
+  double pix_y_max = (jjj + 1) * res;
+
+  /* Calculate kernel support radius */
+  double kernel_radius = part->sml * threshold;
+
+  /* Fast path: kernel wholly inside this pixel. */
+  double kvalue;
+  if (kernel_fully_inside_pixel(part, pix_x_min, pix_x_max, pix_y_min,
+                                pix_y_max, kernel_radius)) {
+    kvalue = 1.0; /* Entire kernel mass inside this pixel */
+  } else {
+    /* Determine overlap of kernel and pixel. */
+    double q_min, q_max, q_center;
+    calculate_pixel_kernel_overlap(part->pos[0], part->pos[1], pix_x_min,
+                                   pix_x_max, pix_y_min, pix_y_max, part->sml,
+                                   q_min, q_max, q_center);
+
+    /* Pixels that don't overlap with the kernel at all get nothing. */
+    if (q_min >= threshold) {
+      return 0.0;
+    }
+
+    if (q_max < threshold) {
+      /* Pixel wholly inside kernel: center-sample with SPH
+       * normalization (fast path). */
+      kvalue = pixel_inside_kernel_contribution(pix_x_min, pix_y_min, res,
+                                                part, kernel, kdim, threshold);
+    } else {
+      /* Partial overlap: integrate over pixel area. */
+      kvalue = pixel_kernel_partial_overlap_contribution(
+          part, pix_x_min, pix_y_min, kernel, kdim, threshold, res);
+    }
+  }
+
+  /* Apply kernel normalization to conserve flux when truncated. */
+  return kvalue * norm_factor;
 }
 
 /**
- * @brief Build balanced work list using adaptive subdivision
+ * @brief Get the range of a particle's kernel pixels inside a tile.
+ *
+ * @param part The particle.
+ * @param tile The tile.
+ * @param threshold The threshold for the kernel.
+ * @param res The pixel resolution.
+ * @param i_lo The first pixel along x (output).
+ * @param i_hi The last pixel along x, inclusive (output).
+ * @param j_lo The first pixel along y (output).
+ * @param j_hi The last pixel along y, inclusive (output).
+ *
+ * @return Whether the kernel reaches the tile at all.
  */
 template <typename GeomReal>
-static std::vector<weighted_cell<GeomReal>> build_balanced_work_list(
-    cell<GeomReal> *root, int nthreads, double balance_tolerance = 2.0) {
+static inline bool kernel_pixels_in_tile(const particle<GeomReal> *part,
+                                         const image_tile &tile,
+                                         double threshold, double res,
+                                         int &i_lo, int &i_hi, int &j_lo,
+                                         int &j_hi) {
 
-  tic("build_balanced_work_list");
+  /* Get the particle position in terms of pixels. */
+  int i = (int)floor(part->pos[0] / res);
+  int j = (int)floor(part->pos[1] / res);
 
-  std::vector<weighted_cell<GeomReal>> work_list;
-  work_list.emplace_back(root);
+  /* How many pixels do we need to walk out in the kernel? (with a
+   * buffer of 1 pixel to ensure we cover the kernel). */
+  int delta_pix = (int)ceil(part->sml * threshold / res) + 1;
 
-  int target_cells =
-      std::max(2 * nthreads, 8);  // At least 2x threads, minimum 8
+  /* Clip the kernel's pixels to the tile. */
+  i_lo = std::max(i - delta_pix, tile.i_min);
+  i_hi = std::min(i + delta_pix, tile.i_max - 1);
+  j_lo = std::max(j - delta_pix, tile.j_min);
+  j_hi = std::min(j + delta_pix, tile.j_max - 1);
 
-  while (true) {
-    // Calculate statistics
-    double total_cost = 0.0;
-    double max_cost = 0.0;
-    int subdividable_cells = 0;
+  return i_lo <= i_hi && j_lo <= j_hi;
+}
 
-    for (const auto &wc : work_list) {
-      total_cost += wc.cost;
-      max_cost = std::max(max_cost, wc.cost);
-      if (wc.can_subdivide) subdividable_cells++;
-    }
+/**
+ * @brief Check whether any kernel in a cell can reach a tile.
+ *
+ * @param c The cell.
+ * @param tile The tile.
+ * @param threshold The threshold for the kernel.
+ * @param res The pixel resolution.
+ *
+ * @return Whether the cell's area of influence overlaps the tile.
+ */
+template <typename GeomReal>
+static inline bool cell_reaches_tile(const cell<GeomReal> *c,
+                                     const image_tile &tile, double threshold,
+                                     double res) {
 
-    double avg_cost = total_cost / work_list.size();
+  /* The cell's area of influence is the cell plus its widest kernel (and a
+   * pixel to match the kernel walk). */
+  double reach = sqrt(c->max_sml_squ) * threshold + res;
 
-    // Check termination conditions
-    bool enough_cells = work_list.size() >= static_cast<size_t>(target_cells);
-    bool balanced = (max_cost / avg_cost) <= balance_tolerance;
-    bool can_continue = subdividable_cells > 0;
+  return c->loc[0] - reach < tile.i_max * res &&
+         c->loc[0] + c->width + reach > tile.i_min * res &&
+         c->loc[1] - reach < tile.j_max * res &&
+         c->loc[1] + c->width + reach > tile.j_min * res;
+}
 
-    // Condition 1: Need more cells than threads (with reasonable minimum)
-    // Condition 2: Cells should be roughly balanced in cost
-    if ((enough_cells && balanced) || !can_continue) {
-      break;
-    }
+/**
+ * @brief Recursively count the particle-pixel pairs falling in a tile.
+ *
+ * This is the tile's cost, used to split expensive tiles and to schedule
+ * the most expensive tiles first.
+ *
+ * @param c The cell to count.
+ * @param tile The tile.
+ * @param threshold The threshold for the kernel.
+ * @param res The pixel resolution.
+ *
+ * @return The number of particle-pixel pairs in the tile.
+ */
+template <typename GeomReal>
+static double count_tile_pairs(const cell<GeomReal> *c, const image_tile &tile,
+                               double threshold, double res) {
 
-    // Find the most expensive cell that can be subdivided
-    auto most_expensive =
-        std::max_element(work_list.begin(), work_list.end(),
-                         [](const weighted_cell<GeomReal> &a,
-                            const weighted_cell<GeomReal> &b) {
-                           if (!a.can_subdivide && b.can_subdivide)
-                             return true;
-                           if (a.can_subdivide && !b.can_subdivide)
-                             return false;
-                           return a.cost < b.cost;
-                         });
+  /* Skip cells whose kernels can't reach the tile. */
+  if (!cell_reaches_tile(c, tile, threshold, res)) {
+    return 0.0;
+  }
 
-    if (!most_expensive->can_subdivide) {
-      printf("  No more cells can be subdivided\n");
-      break;
-    }
-
-    // Subdivide the most expensive cell
-    cell<GeomReal> *expensive_cell = most_expensive->cell_ptr;
-
-    // Remove the expensive cell from the list
-    work_list.erase(most_expensive);
-
-    // Add its children
+  /* Recurse through split cells. */
+  double cost = 0.0;
+  if (c->split) {
     for (int ip = 0; ip < 8; ip++) {
-      cell<GeomReal> *child = &expensive_cell->progeny[ip];
-      if (child->part_count > 0) {
-        work_list.emplace_back(child);
+      const cell<GeomReal> *cp = &c->progeny[ip];
+      if (cp->part_count > 0) {
+        cost += count_tile_pairs(cp, tile, threshold, res);
       }
     }
+    return cost;
   }
 
-  // Final statistics
-  double final_total_cost = 0.0;
-  double final_max_cost = 0.0;
-  double final_min_cost = 1e99;
-
-  for (const auto &wc : work_list) {
-    final_total_cost += wc.cost;
-    final_max_cost = std::max(final_max_cost, wc.cost);
-    final_min_cost = std::min(final_min_cost, wc.cost);
+  /* In a leaf, add up the pixels each kernel covers in the tile. */
+  for (int p = 0; p < c->part_count; p++) {
+    int i_lo, i_hi, j_lo, j_hi;
+    if (kernel_pixels_in_tile(&c->particles[p], tile, threshold, res, i_lo,
+                              i_hi, j_lo, j_hi)) {
+      cost += (double)(i_hi - i_lo + 1) * (j_hi - j_lo + 1);
+    }
   }
-
-  toc("build_balanced_work_list");
-
-  return work_list;
+  return cost;
 }
 
 /**
- * @brief Recursively populate a pixel.
+ * @brief Estimate the cost of a set of tiles.
  *
- * This will recurse to the leaves of the cell tree, any cells further than the
- * maximum smoothing length from the position will be skipped. Once in the
- * leaves the particles themselves will be checked to see if their SPH kernel
- * overlaps with the line of sight of the star particle.
+ * @param tiles The tiles to estimate (their costs are set in place).
+ * @param start The first tile to estimate.
+ * @param root The root of the tree.
+ * @param threshold The threshold for the kernel.
+ * @param res The pixel resolution.
+ * @param nthreads The number of threads to use.
+ */
+template <typename GeomReal>
+static void estimate_tile_costs(std::vector<image_tile> &tiles, size_t start,
+                                const cell<GeomReal> *root, double threshold,
+                                double res, int nthreads) {
+  (void)nthreads;
+
+#ifdef WITH_OPENMP
+#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 16)
+#endif
+  for (size_t t = start; t < tiles.size(); t++) {
+    tiles[t].cost = count_tile_pairs(root, tiles[t], threshold, res);
+  }
+}
+
+/**
+ * @brief Build the tiles to populate the image with.
  *
- * @param c The cell to calculate the surface densities for.
- * @param pix_x The x position of the pixel.
- * @param pix_y The y position of the pixel.
+ * The image is first cut into square tiles whose accumulation buffers fit in
+ * a core's cache. Tiles much more expensive than the average are then
+ * split into quarters (down to MIN_TILE_SIDE) until the work is spread
+ * evenly enough for the threads. Tiles with nothing to do are dropped, and
+ * the rest are sorted most expensive first for the dynamic schedule.
+ *
+ * @param root The root of the tree.
+ * @param threshold The threshold for the kernel.
+ * @param res The pixel resolution.
+ * @param npix_x The number of pixels along the x axis.
+ * @param npix_y The number of pixels along the y axis.
+ * @param nimgs The number of images to populate.
+ * @param nthreads The number of threads to use.
+ *
+ * @return The tiles to populate.
+ */
+template <typename GeomReal>
+static std::vector<image_tile> build_image_tiles(const cell<GeomReal> *root,
+                                                 double threshold, double res,
+                                                 int npix_x, int npix_y,
+                                                 int nimgs, int nthreads) {
+
+  tic("build_image_tiles");
+
+  /* Choose a starting tile side so its buffer fits in the cache. */
+  int side = (int)sqrt((double)TILE_BUFFER_BYTES / (sizeof(double) * nimgs));
+  side = std::min(std::max(side, MIN_TILE_SIDE), MAX_TILE_SIDE);
+
+  /* Cut the image into tiles of that side. */
+  std::vector<image_tile> tiles;
+  for (int i = 0; i < npix_x; i += side) {
+    for (int j = 0; j < npix_y; j += side) {
+      tiles.push_back(
+          {i, std::min(i + side, npix_x), j, std::min(j + side, npix_y), 0.0});
+    }
+  }
+  estimate_tile_costs(tiles, 0, root, threshold, res, nthreads);
+
+  /* Drop the tiles with nothing to do. */
+  tiles.erase(
+      std::remove_if(tiles.begin(), tiles.end(),
+                     [](const image_tile &t) { return t.cost == 0.0; }),
+      tiles.end());
+
+  /* Split any tile costing more than its share of the work into quarters,
+   * repeating until no tile is too expensive (or too small to split). */
+  double total = 0.0;
+  for (const image_tile &t : tiles) total += t.cost;
+  double target = total / (TILES_PER_THREAD * std::max(nthreads, 1));
+  bool split_any = true;
+  while (split_any) {
+    split_any = false;
+
+    /* Replace each expensive tile by its quarters. */
+    std::vector<image_tile> next;
+    size_t nkept = 0;
+    std::vector<image_tile> quarters;
+    for (const image_tile &t : tiles) {
+      int w = t.i_max - t.i_min, h = t.j_max - t.j_min;
+      if (t.cost > target && w >= 2 * MIN_TILE_SIDE &&
+          h >= 2 * MIN_TILE_SIDE) {
+        int i_mid = t.i_min + w / 2, j_mid = t.j_min + h / 2;
+        quarters.push_back({t.i_min, i_mid, t.j_min, j_mid, 0.0});
+        quarters.push_back({t.i_min, i_mid, j_mid, t.j_max, 0.0});
+        quarters.push_back({i_mid, t.i_max, t.j_min, j_mid, 0.0});
+        quarters.push_back({i_mid, t.i_max, j_mid, t.j_max, 0.0});
+        split_any = true;
+      } else {
+        next.push_back(t);
+        nkept++;
+      }
+    }
+
+    /* Cost the new quarters, keeping only those with work to do. */
+    next.insert(next.end(), quarters.begin(), quarters.end());
+    estimate_tile_costs(next, nkept, root, threshold, res, nthreads);
+    next.erase(
+        std::remove_if(next.begin() + nkept, next.end(),
+                       [](const image_tile &t) { return t.cost == 0.0; }),
+        next.end());
+    tiles.swap(next);
+  }
+
+  /* Most expensive first, so the cheap tiles fill in at the end. */
+  std::sort(tiles.begin(), tiles.end(),
+            [](const image_tile &a, const image_tile &b) {
+              return a.cost > b.cost;
+            });
+
+  toc("build_image_tiles");
+
+  return tiles;
+}
+
+/**
+ * @brief Recursively add the kernels reaching a tile to its buffer.
+ *
+ * Only the pixels of each kernel inside the tile are evaluated, so a kernel
+ * spanning several tiles has each of its pixels evaluated exactly once.
+ *
+ * @param c The cell to add.
+ * @param tile The tile.
+ * @param buf The tile's accumulation buffer (tile pixels x nimgs).
  * @param threshold The threshold for the kernel.
  * @param kdim The dimension of the kernel.
  * @param kernel The kernel to use for the calculation.
- * @param out The output array to populate with the pixel values.
+ * @param norm_factor The normalisation conserving flux when truncating.
  * @param nimgs The number of images to populate.
  * @param pix_values The pixel values to use for each image.
+ * @param res The pixel resolution.
  */
 template <typename GeomReal, typename SigReal>
-static void populate_pixel_recursive(const cell<GeomReal> *c, double threshold,
-                                     int kdim, const double *kernel,
-                                     double norm_factor, int npart,
-                                     SigReal *out, int nimgs,
-                                     const SigReal *pix_values,
-                                     const double res, const int npix_x,
-                                     const int npix_y) {
+static void populate_tile_recursive(const cell<GeomReal> *c,
+                                    const image_tile &tile, double *buf,
+                                    double threshold, int kdim,
+                                    const double *kernel, double norm_factor,
+                                    int nimgs, const SigReal *pix_values,
+                                    double res) {
 
-  /* Is the cell split? */
+  /* Skip cells whose kernels can't reach the tile. */
+  if (!cell_reaches_tile(c, tile, threshold, res)) {
+    return;
+  }
+
+  /* Recurse through split cells. */
   if (c->split) {
-
-    /* Ok, so we recurse... */
     for (int ip = 0; ip < 8; ip++) {
-      cell<GeomReal> *cp = &c->progeny[ip];
-
-      /* Skip empty progeny. */
-      if (cp->part_count == 0) {
-        continue;
+      const cell<GeomReal> *cp = &c->progeny[ip];
+      if (cp->part_count > 0) {
+        populate_tile_recursive(cp, tile, buf, threshold, kdim, kernel,
+                                norm_factor, nimgs, pix_values, res);
       }
+    }
+    return;
+  }
 
-      /* Recurse... */
-      populate_pixel_recursive(cp, threshold, kdim, kernel, norm_factor, npart,
-                               out, nimgs, pix_values, res, npix_x, npix_y);
+  /* In a leaf, add each particle's kernel pixels inside the tile. */
+  int tile_height = tile.j_max - tile.j_min;
+  for (int p = 0; p < c->part_count; p++) {
+    const particle<GeomReal> *part = &c->particles[p];
+
+    /* Get the kernel's pixels in this tile (if any). */
+    int i_lo, i_hi, j_lo, j_hi;
+    if (!kernel_pixels_in_tile(part, tile, threshold, res, i_lo, i_hi, j_lo,
+                               j_hi)) {
+      continue;
     }
 
-  } else {
-
-    /* We're in a leaf if we get here. To avoid memory contention between
-     * threads, we'll allocate a local image buffer for just the region
-     * this leaf cell affects, process all particles into that buffer,
-     * then copy the results back to the global image at the end. */
-
-    /* Calculate the maximum kernel radius for particles in this cell. */
-    double max_sml = sqrt(c->max_sml_squ);
-    double max_kernel_radius = max_sml * threshold;
-
-    /* Add a buffer around the cell to account for kernel overlap. We need
-     * to include the maximum kernel radius plus an extra pixel buffer to
-     * ensure we capture all affected pixels. */
-    double buffer = max_kernel_radius + res;
-
-    /* Calculate the world coordinate bounds of the region this cell affects.
-     */
-    double x_min_world = c->loc[0] - buffer;
-    double x_max_world = c->loc[0] + c->width + buffer;
-    double y_min_world = c->loc[1] - buffer;
-    double y_max_world = c->loc[1] + c->width + buffer;
-
-    /* Convert world coordinates to pixel indices, clamping to image bounds. */
-    int i_min = std::max(0, (int)floor(x_min_world / res));
-    int i_max = std::min(npix_x, (int)ceil(x_max_world / res));
-    int j_min = std::max(0, (int)floor(y_min_world / res));
-    int j_max = std::min(npix_y, (int)ceil(y_max_world / res));
-
-    /* Calculate the dimensions of our local image buffer. */
-    int local_width = i_max - i_min;
-    int local_height = j_max - j_min;
-
-    /* Safety check: ensure we have valid dimensions. */
-    if (local_width <= 0 || local_height <= 0) {
-      return;
-    }
-
-    /* Allocate and zero-initialize the local image buffer. This will store
-     * contributions from all particles in this cell before we copy them
-     * back to the global image. */
-    std::vector<double> local_img(local_width * local_height * nimgs, 0.0);
-
-    /* Unpack the particles from this leaf cell. */
-    particle<GeomReal> *parts = c->particles;
-
-    /* Loop over the particles adding their contribution to the local buffer.
-     */
-    for (int p = 0; p < c->part_count; p++) {
-
-      /* Get the particle. */
-      particle<GeomReal> *part = &parts[p];
-
-      /* Get the particle position in terms of pixels. */
-      int i = (int)floor(part->pos[0] / res);
-      int j = (int)floor(part->pos[1] / res);
-
-      /* How many pixels do we need to walk out in the kernel? (with a
-       * buffer of 1 pixel to ensure we cover the kernel). */
-      int delta_pix = (int)ceil(part->sml * threshold / res) + 1;
-
-      /* Loop over the pixels in the kernel. */
-      for (int ii = -delta_pix; ii <= delta_pix; ii++) {
-        for (int jj = -delta_pix; jj <= delta_pix; jj++) {
-
-          /* Get this pixel's global indices. */
-          int iii = i + ii;
-          int jjj = j + jj;
-
-          /* Skip pixels that are outside our local region. This includes
-           * pixels that are out of bounds of the global image as well as
-           * pixels that fall outside the region this cell affects. */
-          if (iii < i_min || iii >= i_max || jjj < j_min || jjj >= j_max) {
-            continue;
-          }
-
-          /* Calculate the pixel bounds. */
-          double pix_x_min = iii * res;
-          double pix_x_max = (iii + 1) * res;
-          double pix_y_min = jjj * res;
-          double pix_y_max = (jjj + 1) * res;
-
-          /* Calculate kernel support radius */
-          double kernel_radius = part->sml * threshold;
-
-          /* Fast path: kernel wholly inside this pixel. */
-          double kvalue;
-          if (kernel_fully_inside_pixel(part, pix_x_min, pix_x_max, pix_y_min,
-                                        pix_y_max, kernel_radius)) {
-            kvalue = 1.0; /* Entire kernel mass inside this pixel */
-          } else {
-            /* Determine overlap of kernel and pixel. */
-            double q_min, q_max, q_center;
-            calculate_pixel_kernel_overlap(
-                part->pos[0], part->pos[1], pix_x_min, pix_x_max, pix_y_min,
-                pix_y_max, part->sml, q_min, q_max, q_center);
-
-            /* Skip pixels that don't overlap with the kernel at all. */
-            if (q_min >= threshold) {
-              continue;
-            }
-
-            if (q_max < threshold) {
-              /* Pixel wholly inside kernel: center-sample with SPH
-               * normalization (fast path). */
-              kvalue = pixel_inside_kernel_contribution(
-                  pix_x_min, pix_y_min, res, part, kernel, kdim, threshold);
-            } else {
-              /* Partial overlap: integrate over pixel area. */
-              kvalue = pixel_kernel_partial_overlap_contribution(
-                  part, pix_x_min, pix_y_min, kernel, kdim, threshold, res);
-            }
-          }
-
-          /* Apply kernel normalization to conserve flux when truncated. */
-          kvalue *= norm_factor;
-
-          /* Convert global pixel coordinates to local buffer coordinates. */
-          int local_i = iii - i_min;
-          int local_j = jjj - j_min;
-
-          /* Safety check bounds. */
-          if (local_i >= 0 && local_i < local_width && local_j >= 0 &&
-              local_j < local_height) {
-
-            /* Loop over images and add the contribution to the local buffer.
-             */
-            for (int nimg = 0; nimg < nimgs; nimg++) {
-              int local_idx =
-                  local_i * local_height * nimgs + local_j * nimgs + nimg;
-              if (local_idx >= 0 &&
-                  static_cast<size_t>(local_idx) < local_img.size()) {
-                local_img[local_idx] +=
-                    kvalue * static_cast<double>(
-                                 pix_values[part->index * nimgs + nimg]);
-              }
-            }
-          }
+    /* Loop over those pixels adding the particle's contribution. */
+    const SigReal *values = &pix_values[part->index * nimgs];
+    for (int iii = i_lo; iii <= i_hi; iii++) {
+      for (int jjj = j_lo; jjj <= j_hi; jjj++) {
+        double kvalue = pixel_kernel_weight(part, iii, jjj, kernel, kdim,
+                                            threshold, norm_factor, res);
+        if (kvalue == 0.0) {
+          continue;
         }
-      }
-    }
 
-    /* Now copy the local buffer contents back to the global image. We need
-     * to use atomic operations here because multiple threads may be writing
-     * to overlapping regions of the global image due to kernel overlap
-     * between neighboring cells. */
-    for (int local_i = 0; local_i < local_width; local_i++) {
-      for (int local_j = 0; local_j < local_height; local_j++) {
-
-        /* Convert local coordinates back to global pixel indices. */
-        int global_i = i_min + local_i;
-        int global_j = j_min + local_j;
-
-        /* Safety check global bounds. */
-        if (global_i >= 0 && global_i < npix_x && global_j >= 0 &&
-            global_j < npix_y) {
-
-          /* Copy contributions for all images. */
-          for (int nimg = 0; nimg < nimgs; nimg++) {
-            int local_idx =
-                local_i * local_height * nimgs + local_j * nimgs + nimg;
-            int global_idx =
-                global_i * npix_y * nimgs + global_j * nimgs + nimg;
-
-            /* Atomically add the local contribution to the global image to
-             * handle potential race conditions from overlapping kernels. */
-#ifdef WITH_OPENMP
-#pragma omp atomic
-#endif
-            out[global_idx] += static_cast<SigReal>(local_img[local_idx]);
-          }
+        /* Add the contribution to every image. */
+        double *pix =
+            &buf[((iii - tile.i_min) * tile_height + (jjj - tile.j_min)) *
+                 nimgs];
+        for (int nimg = 0; nimg < nimgs; nimg++) {
+          pix[nimg] += kvalue * static_cast<double>(values[nimg]);
         }
       }
     }
@@ -395,104 +434,78 @@ static void populate_pixel_recursive(const cell<GeomReal> *c, double threshold,
 }
 
 /**
- * @brief Populate the image across all threads.
+ * @brief Populate the image tile by tile.
  *
- * This function will first divide the cell tree to optimally balance work
- * across threads, and then it will populate the image by recursively
- * processing each cell in the partitioned work list.
+ * The image is cut into tiles (see build_image_tiles) which the threads take
+ * in turn. Each tile walks the tree for the kernels reaching it and
+ * accumulates them in a cache sized buffer, which is then added to the image.
+ * Since a tile's pixels belong to it alone, no thread ever writes where
+ * another does.
  *
  * @param pix_values: The particle data to be sorted into pixels
- *                   (luminosity/flux/mass etc.).
+ *                    (luminosity/flux/mass etc.).
  * @param kernel: The kernel data (integrated along the z axis and softed by
  *                impact parameter).
  * @param res: The pixel resolution.
  * @param npix_x: The number of pixels along the x axis.
  * @param npix_y: The number of pixels along the y axis.
- * @param npart: The number of particles.
  * @param threshold: The threshold of the SPH kernel.
  * @param kdim: The number of elements in the kernel.
+ * @param norm_factor: The normalisation conserving flux when truncating.
  * @param img: The image to be populated.
  * @param nimgs: The number of images to populate.
  * @param root: The root of the tree.
  * @param nthreads: The number of threads to use.
- * @return void
  */
-#ifdef WITH_OPENMP
 template <typename GeomReal, typename SigReal>
-void populate_smoothed_image_parallel(
+static void populate_smoothed_image_tiled(
     const SigReal *pix_values, const double *kernel, const double res,
-    const int npix_x, const int npix_y, const int npart,
-    const double threshold, const int kdim, double norm_factor, SigReal *img,
-    const int nimgs, cell<GeomReal> *root, const int nthreads) {
+    const int npix_x, const int npix_y, const double threshold, const int kdim,
+    double norm_factor, SigReal *img, const int nimgs, cell<GeomReal> *root,
+    const int nthreads) {
 
-  /* Build a balanced work list. */
-  std::vector<weighted_cell<GeomReal>> work_list =
-      build_balanced_work_list(root, nthreads);
+  /* Cut the image into tiles. */
+  std::vector<image_tile> tiles =
+      build_image_tiles(root, threshold, res, npix_x, npix_y, nimgs, nthreads);
 
-  /* Parallel loop over the work list. */
-#pragma omp parallel for num_threads(nthreads) schedule(dynamic)
-  for (size_t i = 0; i < work_list.size(); i++) {
-    const weighted_cell<GeomReal> &wc = work_list[i];
-    cell<GeomReal> *c = wc.cell_ptr;
-
-    /* Populate the pixel recursively. */
-    populate_pixel_recursive(c, threshold, kdim, kernel, norm_factor, npart,
-                             img, nimgs, pix_values, res, npix_x, npix_y);
+  /* The largest tile sets the size of each thread's buffer. */
+  size_t max_tile_pix = 0;
+  for (const image_tile &t : tiles) {
+    max_tile_pix = std::max(max_tile_pix,
+                            (size_t)(t.i_max - t.i_min) * (t.j_max - t.j_min));
   }
-}
+
+#ifdef WITH_OPENMP
+#pragma omp parallel num_threads(nthreads) if (nthreads > 1)
 #endif
+  {
+    /* Each thread reuses one buffer for all its tiles. */
+    std::vector<double> buf(max_tile_pix * nimgs);
 
-/**
- * @brief Populate an image in serial using a tree structure.
- *
- * The SPH kernel of a particle (integrated along the z axis) is used to
- * calculate the pixel weight for all pixels within a stellar particles
- * kernel. Once the kernel value is found at a pixels position the pixel value
- * is added multiplied by the kernels weight.
- *
- * This function will recurse through the cell tree and populate the
- * image by calculating the contribution of each particle to the pixels
- * in the image.
- *
- * @param pix_values: The particle data to be sorted into pixels
- *                    (luminosity/flux/mass etc.).
- * @param smoothing_lengths: The stellar particle smoothing lengths.
- * @param pos: The coordinates of the particles.
- * @param kernel: The kernel data (integrated along the z axis and softed by
- *               impact parameter).
- * @param res: The pixel resolution.
- * @param npix_x: The number of pixels along the x axis.
- * @param npix_y: The number of pixels along the y axis.
- * @param npart: The number of particles.
- * @param threshold: The threshold of the SPH kernel.
- * @param kdim: The number of elements in the kernel.
- * @param img: The image to be populated.
- * @param nimgs: The number of images to populate.
- * @param root: The root of the tree.
- */
-template <typename GeomReal, typename SigReal>
-void populate_smoothed_image_serial(const SigReal *pix_values,
-                                    const double *kernel, const double res,
-                                    const int npix_x, const int npix_y,
-                                    const int npart, const double threshold,
-                                    const int kdim, double norm_factor,
-                                    SigReal *img, const int nimgs,
-                                    cell<GeomReal> *root) {
+#ifdef WITH_OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+    for (size_t t = 0; t < tiles.size(); t++) {
+      const image_tile &tile = tiles[t];
+      int tile_height = tile.j_max - tile.j_min;
+      size_t nbuf = (size_t)(tile.i_max - tile.i_min) * tile_height * nimgs;
 
-  /* Build a balanced work list (this isn't really necessary in serial,
-   * but it keeps the code consistent with the parallel version and has
-   * negligible cost and does give cache benefits). */
-  std::vector<weighted_cell<GeomReal>> work_list =
-      build_balanced_work_list(root, 1);
+      /* Accumulate the tile's kernels. */
+      std::fill(buf.begin(), buf.begin() + nbuf, 0.0);
+      populate_tile_recursive(root, tile, buf.data(), threshold, kdim, kernel,
+                              norm_factor, nimgs, pix_values, res);
 
-  /* Loop over the work list. */
-  for (size_t i = 0; i < work_list.size(); i++) {
-    const weighted_cell<GeomReal> &wc = work_list[i];
-    cell<GeomReal> *c = wc.cell_ptr;
-
-    /* Populate the pixel recursively. */
-    populate_pixel_recursive(c, threshold, kdim, kernel, norm_factor, npart,
-                             img, nimgs, pix_values, res, npix_x, npix_y);
+      /* Add the tile to the image, one contiguous row of pixels at a time
+       * (no other tile touches these pixels). */
+      for (int iii = tile.i_min; iii < tile.i_max; iii++) {
+        SigReal *row = &img[((size_t)iii * npix_y + tile.j_min) * nimgs];
+        const double *brow =
+            &buf[(size_t)(iii - tile.i_min) * tile_height * nimgs];
+        for (int k = 0; k < tile_height * nimgs; k++) {
+          row[k] += static_cast<SigReal>(brow[k]);
+        }
+      }
+    }
   }
 }
 
@@ -526,34 +539,15 @@ void populate_smoothed_image(const SigReal *pix_values, const double *kernel,
                              SigReal *img, const int nimgs,
                              cell<GeomReal> *root, const int nthreads) {
   tic("populate_smoothed_image");
+  (void)npart;
 
   /* Compute normalization to conserve flux when truncating kernel. */
   double norm_factor = compute_kernel_norm(kernel, kdim, threshold);
 
-  /* If we have multiple threads and OpenMP we can parallelise. */
-#ifdef WITH_OPENMP
-  if (nthreads > 1) {
-
-    /* Populate the image in parallel. */
-    populate_smoothed_image_parallel(pix_values, kernel, res, npix_x, npix_y,
-                                     npart, threshold, kdim, norm_factor, img,
-                                     nimgs, root, nthreads);
-
-  } else {
-
-    /* If we don't have OpenMP call the serial version. */
-    populate_smoothed_image_serial(pix_values, kernel, res, npix_x, npix_y,
-                                   npart, threshold, kdim, norm_factor, img,
-                                   nimgs, root);
-  }
-#else
-  (void)nthreads;
-
-  /* If we don't have OpenMP call the serial version. */
-  populate_smoothed_image_serial(pix_values, kernel, res, npix_x, npix_y,
-                                 npart, threshold, kdim, norm_factor, img,
-                                 nimgs, root);
-#endif
+  /* Populate the image tile by tile. */
+  populate_smoothed_image_tiled(pix_values, kernel, res, npix_x, npix_y,
+                                threshold, kdim, norm_factor, img, nimgs, root,
+                                nthreads);
 
   toc("populate_smoothed_image");
 }
