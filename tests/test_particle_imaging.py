@@ -2521,3 +2521,38 @@ def test_smoothed_imaging_rejects_kernel_threshold():
             kernel=Kernel().get_kernel(),
             kernel_threshold=0.5,
         )
+
+
+@pytest.mark.parametrize("nlam", [3, 600])
+def test_spectral_cube_backend_matches_image_backend(nlam):
+    """Test the blocked spectral cube backend matches the image backend.
+
+    600 wavelengths spans several wavelength blocks, 3 fits in one.
+
+    Args:
+        nlam (int): The number of wavelengths.
+    """
+    from synthesizer.imaging.extensions.image import make_img
+    from synthesizer.imaging.extensions.spectral_cube import (
+        make_spectral_cube,
+    )
+
+    from synthesizer.kernel_functions import Kernel
+
+    # Some clustered particles with a range of kernel sizes
+    rng = np.random.default_rng(3)
+    n, npix = 2000, 64
+    pos = np.zeros((n, 3))
+    pos[:, :2] = rng.normal(npix / 2, 8, (n, 2))
+    sml = rng.lognormal(np.log(2), 0.8, n)
+    spectra = rng.uniform(0, 1, (n, nlam))
+    kernel = Kernel(name="quartic").get_kernel()
+
+    # Both backends, threaded, should give the same cube
+    args = (spectra, sml, pos, kernel, 1.0, npix, npix, n, 1.0, kernel.size)
+    np.testing.assert_allclose(
+        make_spectral_cube(*args, nlam, 4),
+        make_img(*args, nlam, 4),
+        rtol=1e-12,
+        atol=0,
+    )

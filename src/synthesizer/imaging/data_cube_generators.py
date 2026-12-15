@@ -20,6 +20,7 @@ from unyt import angstrom
 
 from synthesizer import exceptions
 from synthesizer.imaging.extensions.image import make_img
+from synthesizer.imaging.extensions.spectral_cube import make_spectral_cube
 from synthesizer.imaging.image_generators import (
     _prepare_component_image_labels,
     _prepare_galaxy_image_labels,
@@ -370,7 +371,7 @@ def _generate_ifu_particle_smoothed(
     kernel_arr = _standardize_sph_kernel(kernel)
 
     # Generate the smoothed IFU from the prepared particle inputs
-    ifu.arr = make_img(
+    ifu.arr = make_spectral_cube(
         spectra,
         np.ascontiguousarray(
             convert_in_place(smoothing_lengths, spatial_units).ndview
