@@ -129,9 +129,9 @@ class Kernel:
     kernels. This table is returned by `get_overlap_kernel()` and is the lookup
     used by the smoothed-input LOS path.
 
-    NOTE: The kernels end at q = r / h = 1, i.e. h is the support radius.
-    SWIFT writes h with the support at gamma * h, see ``kernel_gamma`` on the
-    particle classes.
+    NOTE: All kernels end at q = r / sml = 1, i.e. the smoothing length is
+    the kernel support radius. SWIFT writes h with the support at
+    gamma * h, see ``kernel_gamma`` on the particle classes.
     """
 
     _HDF5_FORMAT_VERSION = 1
