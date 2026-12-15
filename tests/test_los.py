@@ -9,7 +9,7 @@ from synthesizer.extensions.timers import (
 )
 from unyt import Mpc, Msun, Myr, pc, unyt_array
 
-from synthesizer import check_atomic_timing
+from synthesizer import check_atomic_timing, exceptions
 from synthesizer.exceptions import InconsistentArguments
 from synthesizer.kernel_functions import Kernel
 from synthesizer.particle import Galaxy, Gas, Stars
@@ -917,10 +917,17 @@ class TestLOSColumnDensity:
         assert np.all(np.isfinite(tau))
         assert np.all(tau > 0.0)
 
-    def test_column_density_smoothed_input_threshold_changes_result(
-        self, one_star, one_gas_front
+    @pytest.mark.parametrize("as_points", [True, False])
+    def test_column_density_rejects_threshold(
+        self, one_star, one_gas_front, as_points
     ):
-        """Test smoothed-input LOS honours the support threshold."""
+        """Test LOS rejects kernel truncation (threshold != 1).
+
+        Args:
+            one_star: A single star fixture.
+            one_gas_front: A single gas particle in front of the star.
+            as_points: Whether the stars are treated as points.
+        """
         gal = Galaxy(
             stars=one_star,
             gas=one_gas_front,
@@ -928,27 +935,14 @@ class TestLOSColumnDensity:
             centre=None,
         )
 
-        tau_full = gal.get_stellar_los_tau_v(
-            kappa=2.0,
-            kernel=Kernel(name="uniform", binsize=32),
-            as_points=False,
-            threshold=1.0,
-            force_loop=1,
-            min_count=10,
-        )
-        tau_compact = gal.get_stellar_los_tau_v(
-            kappa=2.0,
-            kernel=Kernel(name="uniform", binsize=32),
-            as_points=False,
-            threshold=0.5,
-            force_loop=1,
-            min_count=10,
-        )
-
-        assert np.all(np.isfinite(tau_full))
-        assert np.all(np.isfinite(tau_compact))
-        assert np.all(tau_compact >= 0.0)
-        assert not np.allclose(tau_full, tau_compact, rtol=1e-3, atol=0.0)
+        with pytest.raises(exceptions.InconsistentArguments):
+            gal.get_stellar_los_tau_v(
+                kappa=2.0,
+                kernel=Kernel(name="uniform", binsize=32),
+                as_points=as_points,
+                threshold=0.5,
+                force_loop=1,
+            )
 
     def test_column_density_smoothed_input_tree_matches_force_loop(self):
         """Test the smoothed-input tree path matches the loop reference."""

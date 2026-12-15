@@ -230,6 +230,7 @@ class Stars(Particles, StarsComponent):
         metallicity_floor=1e-5,
         fesc=None,
         fesc_ly_alpha=None,
+        kernel_gamma=1.0,
         **kwargs,
     ):
         """Intialise the Stars instance.
@@ -259,6 +260,12 @@ class Stars(Particles, StarsComponent):
             smoothing_lengths (np.ndarray of float):
                 The smoothing lengths (describing the sph kernel) of each
                 stellar particle in simulation length units.
+            kernel_gamma (float):
+                The kernel support radius over the smoothing length
+                (H / h). The smoothing lengths are multiplied by this in
+                place (so the array passed is modified). Default is 1
+                (Gadget convention), SWIFT data needs the snapshot's
+                "Kernel gamma".
             s_oxygen (np.ndarray of float):
                 The fractional oxygen abundance.
             s_hydrogen (np.ndarray of float):
@@ -349,6 +356,11 @@ class Stars(Particles, StarsComponent):
 
         # Set the SPH kernel smoothing lengths
         self.smoothing_lengths = smoothing_lengths
+
+        # Convert the smoothing lengths to the kernel support radius
+        if smoothing_lengths is not None and kernel_gamma != 1.0:
+            smls = self.smoothing_lengths
+            smls *= kernel_gamma
 
         # Stellar particles also have a current mass, set it
         self.current_masses = self.masses

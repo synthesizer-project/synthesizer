@@ -100,6 +100,7 @@ class BlackHoles(Particles, BlackholesComponent):
         theta_torus=10 * deg,
         tau_v=None,
         fesc=None,
+        kernel_gamma=1.0,
         **kwargs,
     ):
         """Intialise the BlackHoles instance.
@@ -134,6 +135,12 @@ class BlackHoles(Particles, BlackholesComponent):
             smoothing_lengths (np.ndarray of float):
                 The smoothing length describing the black holes neighbour
                 kernel.
+            kernel_gamma (float):
+                The kernel support radius over the smoothing length
+                (H / h). The smoothing lengths are multiplied by this in
+                place (so the array passed is modified). Default is 1
+                (Gadget convention), SWIFT data needs the snapshot's
+                "Kernel gamma".
             centre (np.ndarray of float):
                 The centre of the black hole particles. This will be used for
                 centered calculations (e.g. imaging or angular momentum).
@@ -236,6 +243,11 @@ class BlackHoles(Particles, BlackholesComponent):
 
         # Set the smoothing lengths
         self.smoothing_lengths = smoothing_lengths
+
+        # Convert the smoothing lengths to the kernel support radius
+        if smoothing_lengths is not None and kernel_gamma != 1.0:
+            smls = self.smoothing_lengths
+            smls *= kernel_gamma
 
     def calculate_random_inclination(self):
         """Calculate random inclinations to blackholes."""

@@ -122,6 +122,7 @@ class Gas(Particles, Component):
         centre=None,
         metallicity_floor=1e-5,
         tau_v=None,
+        kernel_gamma=1.0,
         **kwargs,
     ):
         """Initialise the gas object.
@@ -142,6 +143,12 @@ class Gas(Particles, Component):
             smoothing_lengths (np.ndarray of float):
                 The smoothing lengths (describing the sph kernel) of each
                 gas particle in simulation length units.
+            kernel_gamma (float):
+                The kernel support radius over the smoothing length
+                (H / h). The smoothing lengths are multiplied by this in
+                place (so the array passed is modified). Default is 1
+                (Gadget convention), SWIFT data needs the snapshot's
+                "Kernel gamma".
             softening_lengths (np.ndarray of float):
                 The softening lengths of each gas particle in simulation
                 length units.
@@ -191,6 +198,11 @@ class Gas(Particles, Component):
 
         # Set the smoothing lengths for these gas particles
         self.smoothing_lengths = smoothing_lengths
+
+        # Convert the smoothing lengths to the kernel support radius
+        if smoothing_lengths is not None and kernel_gamma != 1.0:
+            smls = self.smoothing_lengths
+            smls *= kernel_gamma
 
         # None metallicity warning already captured when loading gas
         if (

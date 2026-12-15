@@ -25,7 +25,7 @@
  * @param q The distance from the center, normalized by the smoothing length.
  * @param kernel The precomputed kernel look up table.
  * @param kdim The dimension of the kernel (number of entries in the kernel
- * array).
+ * array, which span q in [0, 1] inclusive, i.e. kdim - 1 bins).
  * @param threshold The threshold value for the kernel, above which the kernel
  * value is zero.
  *
@@ -39,8 +39,9 @@ inline double interpolate_kernel(double q, const double *kernel, int kdim,
     return 0.0;
   }
 
-  /* Convert q to a fraction of the kernel dimension */
-  double q_scaled = q * kdim;
+  /* Convert q to a fraction of the kernel dimension (the kdim entries span
+   * [0, 1] so there are kdim - 1 bins) */
+  double q_scaled = q * (kdim - 1);
 
   /* Return the maximum kernel value if q is beyond the last entry */
   if (q_scaled >= kdim - 1) {
