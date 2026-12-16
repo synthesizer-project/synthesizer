@@ -477,7 +477,7 @@ class SpectralCube(ImagingBase):
                 The coordinates of the particles. (particle case only)
             smoothing_lengths (unyt_array, float):
                 The smoothing lengths of the particles. (particle case only)
-            kernel (np.ndarray or synthesizer.kernel_functions.Kernel):
+            kernel (np.ndarray or kernel_functions.Kernel):
                 The kernel lookup table, or a ``Kernel`` instance to extract
                 the lookup table from. (particle case only)
             kernel_threshold (float):

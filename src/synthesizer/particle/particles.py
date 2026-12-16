@@ -1081,7 +1081,7 @@ class Particles:
                 The other particles to compute the column density with.
             attrs (tuple, str):
                 The attributes to compute the column densities of.
-            kernel (synthesizer.kernel_functions.Kernel):
+            kernel (kernel_functions.Kernel):
                 A ``synthesizer.kernel_functions.Kernel`` instance. This is
                 used to provide both the projected LOS kernel table and the
                 truncated LOS lookup table needed by the C extension.
@@ -1185,7 +1185,7 @@ class Particles:
                 The other particles to compute the column density with.
             attrs (tuple, str):
                 The attributes to compute the column densities of.
-            kernel (synthesizer.kernel_functions.Kernel):
+            kernel (kernel_functions.Kernel):
                 A `synthesizer.kernel_functions.Kernel` instance. Smoothed LOS
                 calculations require the overlap table returned by
                 `Kernel.get_overlap_kernel()`, so raw projected-kernel arrays
@@ -1354,7 +1354,7 @@ class Particles:
                 The attribute or attributes to use to calculate column
                 densities. Multiple attributes are evaluated in one LOS tree
                 traversal.
-            kernel (synthesizer.kernel_functions.Kernel):
+            kernel (kernel_functions.Kernel):
                 A `synthesizer.kernel_functions.Kernel` instance. LOS column
                 densities require both the projected kernel table and the
                 truncated LOS kernel table.
