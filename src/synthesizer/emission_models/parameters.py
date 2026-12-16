@@ -65,7 +65,7 @@ class ParameterFunction:
     create custom parameter functions.
 
     Any function wrapped by this class must:
-        - Follow this signature: func(**kwargs) -> value
+        - Follow this signature: ``func(**kwargs) -> value``
         - Return a single value or numpy/unyt array of values. If an array is
           returned, it must be the same shape as arrays on the emitter (i.e.
           nstar in length for per star properties etc.).

@@ -263,7 +263,7 @@ def _generate_ifu_particle_smoothed(
         smoothing_lengths (unyt_array of float):
             The smoothing lengths of the particles. These will be
             converted to the image resolution units.
-        kernel (np.ndarray or Kernel):
+        kernel (np.ndarray or synthesizer.kernel_functions.Kernel):
             The kernel lookup table, or a ``Kernel`` instance to extract it
             from.
         kernel_threshold (float):

@@ -73,6 +73,9 @@ autosummary_generate = True  # Turn on sphinx.ext.autosummary
 html_show_sourcelink = (
     False  # Remove 'view source code' from top of page (for html, not python)
 )
+# Document "Attributes:" entries as fields of the class. Otherwise any which
+# are also properties are described twice.
+napoleon_use_ivar = True
 autodoc_inherit_docstrings = True  # If no docstring, inherit from base class
 set_type_checking_flag = (
     True  # Enable 'expensive' imports for sphinx_autodoc_typehints

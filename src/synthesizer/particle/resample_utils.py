@@ -94,7 +94,8 @@ def validate_required_inputs(coordinates, smoothing_lengths, kernel):
         coordinates (unyt_array or None): The particle coordinates array.
         smoothing_lengths (unyt_array or None): The particle smoothing lengths
             array.
-        kernel (Kernel or None): The SPH kernel for position sampling.
+        kernel (synthesizer.kernel_functions.Kernel or None): The SPH kernel
+            for position sampling.
 
     Raises:
         InconsistentArguments: If anything is missing.
@@ -154,7 +155,7 @@ def sample_kernel_positions(kernel, smoothing_lengths, n_samples, seed=None):
     All operations are vectorised across particles × samples.
 
     Args:
-        kernel (Kernel):
+        kernel (synthesizer.kernel_functions.Kernel):
             A Kernel instance providing ``kernel.f`` for the dimensionless
             kernel function.
         smoothing_lengths (np.ndarray):
@@ -416,7 +417,7 @@ def resample_coordinates(
             Original particle coordinates.
         smoothing_lengths (unyt_array, (N,)):
             Per-particle smoothing lengths.
-        kernel (Kernel):
+        kernel (synthesizer.kernel_functions.Kernel):
             SPH kernel for position sampling.
         resample_factor (int):
             Number of new particles per original particle.

@@ -1681,7 +1681,7 @@ class Pipeline:
         either a stellar or black hole components emitting.
 
         Args:
-            kernel (Kernel):
+            kernel (synthesizer.kernel_functions.Kernel):
                 A `synthesizer.kernel_functions.Kernel` instance used for the
                 LOS gas kernel evaluation.
             kernel_threshold (float):

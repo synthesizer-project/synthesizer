@@ -1395,7 +1395,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
         Args:
             args (str):
                 The emission to save. Glob patterns are accepted, so
-                "*_fesc_0.10" will save that variant of every model.
+                ``"*_fesc_0.10"`` will save that variant of every model.
         """
         # Resolve any patterns before changing anything, so an unmatched
         # pattern doesn't leave every model with save switched off

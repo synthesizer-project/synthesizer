@@ -8,6 +8,12 @@ A single SciX library of the papers can be found
 You can also find the :doc:`technical <technical_publications>` and 
 :doc:`application <application_publications>` publications from the Synthesizer project there.
 
+.. toctree::
+   :hidden:
+
+   technical_publications
+   application_publications
+
 .. list-table::
    :widths: 40 60
    :class: borderless

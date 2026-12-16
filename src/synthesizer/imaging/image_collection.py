@@ -520,7 +520,7 @@ class ImageCollection(ImagingBase):
             smoothing_lengths (unyt_array, float):
                 The smoothing lengths of the particles. (Only applicable to
                 particle imaging)
-            kernel (np.ndarray or Kernel):
+            kernel (np.ndarray or synthesizer.kernel_functions.Kernel):
                 The kernel lookup table, or a ``Kernel`` instance to extract
                 the lookup table from. (Only applicable to particle imaging)
             kernel_threshold (float):

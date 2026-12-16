@@ -574,7 +574,7 @@ class PipelineIOBuffers:
         """Append a processed galaxy's outputs to the buffers.
 
         Args:
-            galaxy (Galaxy):
+            galaxy (BaseGalaxy):
                 The galaxy to take the outputs from.
             requested (set):
                 The names of the per-galaxy outputs the Pipeline was asked
