@@ -231,6 +231,8 @@ def parse_and_collect_runtimes(
                 A dictionary containing the runtimes for each key.
             linestyles (dict):
                 A dictionary mapping keys to their respective linestyles.
+            call_counts (dict):
+                A dictionary mapping keys to their respective call counts.
     """
     # Collect all operation names across all runs
     all_operations = set()
