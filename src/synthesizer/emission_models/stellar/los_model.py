@@ -33,12 +33,15 @@ class LOSStellarEmission(EmissionModel):
     https://ui.adsabs.harvard.edu/abs/2021MNRAS.501.3289V/abstract
 
     This model includes:
+
     - Nebular emission for young stars.
     - Stellar emission transmitted via Cloudy photoionisation through the ISM
       (split by age into young and old components).
     - Birth cloud attenuation for young stars (<=10 Myr) using a PowerLaw. This
-      requires the young_tau_v attribute to be defined on a galaxy given by:
+      requires the young_tau_v attribute to be defined on a galaxy given by::
+
         young_tau_v = Z_star / 0.01
+
     - Line Of Sight attenuation for all stars, again with a PowerLaw. This
       requires the tau_v attribute to have been populated by calling
       get_los_optical_depths on the galaxy prior to generating the spectra.

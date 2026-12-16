@@ -1004,6 +1004,7 @@ class Stars(StarsComponent):
             grid_assignment_method (str):
                 The grid assignment method to use when remapping from the
                 particle Stars to the parametric Stars. Options are:
+
                     - "cic": Cloud-in-cell assignment.
                     - "ngp": Nearest grid point assignment.
             nthreads (int):

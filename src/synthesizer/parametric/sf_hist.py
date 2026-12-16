@@ -295,10 +295,11 @@ class Common:
                 The interval between age bins.
 
         Returns:
-            t (np.ndarray of float):
-                The age bins.
-            sfh (np.ndarray of float):
-                The SFH in units of 1 / yr.
+            tuple:
+                t (np.ndarray of float):
+                    The age bins.
+                sfh (np.ndarray of float):
+                    The SFH in units of 1 / yr.
         """
         # Define the age array
         t = np.arange(*t_range, dt, dtype=np.float64)
@@ -1179,11 +1180,12 @@ class DenseBasis(Common):
     Attributes:
         db_tuple (tuple):
             Dense basis parameters describing the SFH
+
             1) total mass formed
             2) SFR at the time of observation (see redshift)
             3) number of tx parameters
             4) times when the galaxy formed fractions of its mass,
-                units of fraction of the age of the universe [0-1]
+               units of fraction of the age of the universe [0-1]
         redshift (float):
             redshift at which to scale the SFH
     """
@@ -1407,22 +1409,18 @@ class Continuity(PiecewiseConstantSFH, Common):
     to ensure smoothness in the star formation history.
 
     Attributes:
-    - logsfr_ratios (np.ndarray):
-        Array of log_10(SFR_j / SFR_{j+1}) values for adjacent bins.
-
-    -   agebins (unyt_array, optional):
-        Array of shape (N, 2) with age bin edges in time units (e.g., years.)
-        If None, uses default 3-bin setup: [[0,8], [8,9], [9,10]] (log10 yr).
-
-    masses (np.ndarray):
-        The stellar mass formed in each age bin (computed from parameters).
-
-    min_age (unyt_quantity):
-        The minimum age for truncation.
-
-    max_age (unyt_quantity):
-        The maximum age for truncation.
-
+        logsfr_ratios (np.ndarray):
+            Array of log_10(SFR_j / SFR_{j+1}) values for adjacent bins.
+        agebins (unyt_array, optional):
+            Array of shape (N, 2) with age bin edges in time units
+            (e.g., years.) If None, uses default 3-bin setup:
+            [[0,8], [8,9], [9,10]] (log10 yr).
+        masses (np.ndarray):
+            The stellar mass formed in each age bin (computed from parameters).
+        min_age (unyt_quantity):
+            The minimum age for truncation.
+        max_age (unyt_quantity):
+            The maximum age for truncation.
     """
 
     def __init__(

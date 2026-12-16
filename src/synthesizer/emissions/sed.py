@@ -2455,10 +2455,11 @@ class Sed:
                 minimum and maximum wavelength of the spectra.
 
         Returns:
-            fig (matplotlib.pyplot.figure):
-                The matplotlib figure object for the plot.
-            ax (matplotlib.axes):
-                The matplotlib axes object containing the plotted data.
+            tuple:
+                fig (matplotlib.pyplot.figure):
+                    The matplotlib figure object for the plot.
+                ax (matplotlib.axes):
+                    The matplotlib axes object containing the plotted data.
         """
         # First ensure we have a valid Sed object to work with
         if self.ndim != 2:
@@ -2713,10 +2714,11 @@ def plot_spectra(
             spectra. Defaults to "lnu".
 
     Returns:
-        fig (matplotlib.pyplot.figure):
-            The matplotlib figure object for the plot.
-        ax (matplotlib.axes):
-            The matplotlib axes object containing the plotted data.
+        tuple:
+            fig (matplotlib.pyplot.figure):
+                The matplotlib figure object for the plot.
+            ax (matplotlib.axes):
+                The matplotlib axes object containing the plotted data.
     """
     # Check we have been given a valid quantity_to_plot
     if quantity_to_plot not in (

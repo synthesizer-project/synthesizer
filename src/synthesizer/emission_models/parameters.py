@@ -74,7 +74,8 @@ class ParameterFunction:
         - Have kwargs which are all defined in the "func_args" list
           (set during initialization).
 
-    Example:
+    Example::
+
         def compute_metallicity(mass, age, fixed_param):
             # Compute metallicity based on mass, age, and a fixed parameter
             return (mass * 0.01) + (age * 0.001) + fixed_param

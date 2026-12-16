@@ -7,8 +7,8 @@ galaxies. The user can then call the various methods to generate the mock
 data they need, simplifying a complex pipeline full of boilerplate code to a
 handful of definitions and calls to the Pipeline object.
 
-Example usage:
-```python
+Example usage::
+
     from synthesizer import Pipeline
 
     pipeline = Pipeline(
@@ -25,7 +25,6 @@ Example usage:
     pipeline.get_spectra()
     pipeline.get_photometry_luminosities()
     pipeline.write("output.hdf5")
-```
 """
 
 import glob
@@ -115,6 +114,7 @@ class Pipeline:
 
     For emission line maps (with optional PSF and noise based on the
     instrument):
+
         - get_line_maps_luminosity
         - get_line_maps_flux
 
@@ -1457,23 +1457,19 @@ class Pipeline:
         store it in a dictionary on the Pipeline object with the key being the
         result_key argument.
 
-        For example:
+        For example::
 
-            ```python
             def my_analysis_func(galaxy, *args, **kwargs):
                 return galaxy.some_attribute * 2
 
             pipeline.add_analysis_func(my_analysis_func, "MyAnalysisResult")
-            ```
 
-        Or for a specific component of the galaxy:
+        Or for a specific component of the galaxy::
 
-            ```python
             def my_analysis_func(galaxy, *args, **kwargs):
                 return galaxy.stars.mass.sum()
 
             pipeline.add_analysis_func(my_analysis_func, "Stars/Mass")
-            ```
 
         Args:
             func (callable):

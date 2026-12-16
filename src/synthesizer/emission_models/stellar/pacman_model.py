@@ -2296,6 +2296,7 @@ class BimodalPacmanEmission:
 
     If an escape fraction is given, the following additional models will be
     produced:
+
         - young_intrinsic: the intrinsic emission for the young population.
         - old_intrinsic: the intrinsic emission for the old population.
         - intrinsic: the intrinsic emission for the combined population.

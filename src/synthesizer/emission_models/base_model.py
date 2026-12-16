@@ -1950,10 +1950,11 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 shrink as far as they need to.
 
         Returns:
-            fig (matplotlib.figure.Figure):
-                The figure containing the plot.
-            ax (matplotlib.axes.Axes):
-                The axis containing the plot.
+            tuple:
+                fig (matplotlib.figure.Figure):
+                    The figure containing the plot.
+                ax (matplotlib.axes.Axes):
+                    The axis containing the plot.
         """
         # Imported here to avoid a circular import at module load time
         from synthesizer.emission_models.visualise_network import (
@@ -1987,10 +1988,11 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 Keyword arguments passed to plot_emission_graph.
 
         Returns:
-            fig (matplotlib.figure.Figure):
-                The figure containing the plot.
-            ax (matplotlib.axes.Axes):
-                The axis containing the plot.
+            tuple:
+                fig (matplotlib.figure.Figure):
+                    The figure containing the plot.
+                ax (matplotlib.axes.Axes):
+                    The axis containing the plot.
         """
         return self.plot_emission_graph(*args, **kwargs)
 

@@ -5,6 +5,7 @@ wrappers and importantly cached functions for hot path cosmology calculations.
 
 The module is explicitly tested against, and supports, the following
 astropy cosmology models:
+
     - FLRW (base class)
     - FlatLambdaCDM (flat ΛCDM model)
     - wCDM (constant dark energy equation of state)

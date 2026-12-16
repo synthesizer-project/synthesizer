@@ -676,8 +676,9 @@ class Abundances:
         """Return the relative abundance of an element.
 
         This method will return an element's abundance relative to that
-        in the Sun,
-            i.e. [X/H] = log10(N_X/N_H) - log10(N_X/N_H)_sol
+        in the Sun, i.e.::
+
+            [X/H] = log10(N_X/N_H) - log10(N_X/N_H)_sol
 
         Arguments:
             element (str):
