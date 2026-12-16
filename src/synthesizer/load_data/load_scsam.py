@@ -65,10 +65,13 @@ def load_SCSAM(fname, method, grid, verbose=False, dtype=np.float64):
 
     Returns:
         tuple:
-            galaxies (list): particle.Galaxy or parametric.Galaxy
-                objects in file order, each carrying its redshift.
-            halo_ind_list (list): halo indices.
-            birthhalo_id_list (list): birth halo IDs.
+            galaxies (list):
+                particle.Galaxy or parametric.Galaxy objects in file order,
+                each carrying its redshift.
+            halo_ind_list (list):
+                Halo indices.
+            birthhalo_id_list (list):
+                Birth halo IDs.
 
     Raises:
         InconsistentArguments:

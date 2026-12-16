@@ -164,7 +164,8 @@ class Component(ABC):
 
         Overloading functions should use
         synthesizer.emission_models.utils.get_param instead of getattr to
-        allow for attribute overrides, e.g.:
+        allow for attribute overrides, e.g.::
+
             from synthesizer.emission_models.utils import get_param
             attr_values = get_param(
                 attr,

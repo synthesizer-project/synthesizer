@@ -65,7 +65,7 @@ class ParameterFunction:
     create custom parameter functions.
 
     Any function wrapped by this class must:
-        - Follow this signature: func(**kwargs) -> value
+        - Follow this signature: ``func(**kwargs) -> value``
         - Return a single value or numpy/unyt array of values. If an array is
           returned, it must be the same shape as arrays on the emitter (i.e.
           nstar in length for per star properties etc.).
@@ -74,7 +74,8 @@ class ParameterFunction:
         - Have kwargs which are all defined in the "func_args" list
           (set during initialization).
 
-    Example:
+    Example::
+
         def compute_metallicity(mass, age, fixed_param):
             # Compute metallicity based on mass, age, and a fixed parameter
             return (mass * 0.01) + (age * 0.001) + fixed_param

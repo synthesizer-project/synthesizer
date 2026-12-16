@@ -62,6 +62,21 @@ Please cite **both** of the following papers (`Lovell et al. 2025 <https://astro
          pages = {9436},
       }
 
+If you use any of the pre-built grids from the `Syndex <https://synthesizer-project.org/syndex>`_ database please cite the stellar photoionisation paper (`Vijayan et al. 2026 <https://scixplorer.org/abs/2026arXiv260727467V/abstract>`_) and any other applicable citations as listed on Syndex:
+
+.. code-block:: bibtex
+
+   @article{Vijayan2026Synthesizer,
+      author = {Vijayan, Aswin P. and Wilkins, Stephen M. and Newman, Sophie L. and Lovell, Christopher C. and Roper, William J. and Berger, Sabrina and Harvey, Thomas and Turner, Jack C.},
+      journal = {arXiv e-prints},
+      doi = {10.48550/arXiv.2607.27467},
+      year = 2026,
+      title = {Stellar photoionisation modelling in SYNTHESIZER},
+      archivePrefix = {arXiv},
+      eprint = {2607.27467},
+      primaryClass = {astro-ph.GA},
+   }
+
 Contributing
 ------------
 

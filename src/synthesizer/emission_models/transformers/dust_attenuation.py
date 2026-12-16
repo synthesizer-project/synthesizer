@@ -847,28 +847,30 @@ class GrainModels(AttenuationLaw):
         model (str):
             The dust grain model used.
             Available models are:
-                DBP90: Desert, Boulanger, & Puget 1990, A&A, 237, 215
-                WD01: Weingartner & Draine 2001, ApJ, 548, 296
-                D03: Draine 2003, ARA&A, 41, 241; Draine 2003, ApJ, 598, 1017
-                ZDA04: Zubko, Dwek, & Arendt 2004, ApJS, 152, 211
-                C11: Compiegne et al. 2011, A&A, 525, 103
-                J13: Jones et al. 2013, A&A, 558, 62
-                HD23: Hensley & Draine 2023, ApJ, 948, 55
-                Y24: Ysard et al. 2024, A&A, 684, 34
+
+                - DBP90: Desert, Boulanger, & Puget 1990, A&A, 237, 215
+                - WD01: Weingartner & Draine 2001, ApJ, 548, 296
+                - D03: Draine 2003, ARA&A, 41, 241; Draine 2003, ApJ, 598, 1017
+                - ZDA04: Zubko, Dwek, & Arendt 2004, ApJS, 152, 211
+                - C11: Compiegne et al. 2011, A&A, 525, 103
+                - J13: Jones et al. 2013, A&A, 558, 62
+                - HD23: Hensley & Draine 2023, ApJ, 948, 55
+                - Y24: Ysard et al. 2024, A&A, 684, 34
         submodel (str):
-                The submodel to use within the main grain model.
-                The submodels available for the different models
-                listed below. All of them are self-explanatory with
-                the RV defining the normalisation of the extinction
-                curve, where RV = AV / E(B-V).
-                DBP90: MWRV31
-                WD01 MWRV31, MWRV40, MWRV55, LMCAvg, LMC2, SMCBar
-                D03: MWRV31, MWRV40, MWRV55
-                ZDA04: MWRV31
-                C11: MWRV31
-                J13: MWRV31
-                HD23: MWRV31
-                Y24: MWRV31
+            The submodel to use within the main grain model.
+            The submodels available for the different models
+            listed below. All of them are self-explanatory with
+            the RV defining the normalisation of the extinction
+            curve, where RV = AV / E(B-V).
+
+                - DBP90: MWRV31
+                - WD01: MWRV31, MWRV40, MWRV55, LMCAvg, LMC2, SMCBar
+                - D03: MWRV31, MWRV40, MWRV55
+                - ZDA04: MWRV31
+                - C11: MWRV31
+                - J13: MWRV31
+                - HD23: MWRV31
+                - Y24: MWRV31
     """
 
     def __init__(self, model: str = "WD01", submodel: str = "SMCBar"):

@@ -89,10 +89,11 @@ def get_diagram_labels(diagram_id):
             The diagram identificantion, e.g. OHNO.
 
     Returns:
-        xlabel (str):
-            A string representation of the x-label.
-        ylabel (str):
-            A string representation of the y-label.
+        tuple:
+            xlabel (str):
+                A string representation of the x-label.
+            ylabel (str):
+                A string representation of the y-label.
     """
     # Get the list of lines for a given ratio_id
     diagram_line_ids = diagrams[diagram_id]

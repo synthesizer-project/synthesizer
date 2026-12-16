@@ -1203,7 +1203,7 @@ class FilterCollection:
 
         Returns:
             np.ndarray:
-                Broadband values with shape (nfilters, *arr.shape[:-1]).
+                Broadband values with shape ``(nfilters, *arr.shape[:-1])``.
         """
         # Get input array dtype
         input_dtype = arr.dtype

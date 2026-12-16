@@ -432,8 +432,8 @@ class BimodalMultiPacmanEmission(EmissionModel):
     As MultiPacmanEmission, but the young population's reprocessed emission
     is first attenuated by its birth cloud. The incident emission escaping
     the photoionised region also escapes the birth cloud. Every model
-    is produced for the young population (prefixed "young_"), the old
-    population (prefixed "old_") and their combination (unprefixed).
+    is produced for the young population (prefixed ``young_``), the old
+    population (prefixed ``old_``) and their combination (unprefixed).
 
     This model will produce, for each of these:
         - incident, transmitted, escaped, nebular, reprocessed, intrinsic,

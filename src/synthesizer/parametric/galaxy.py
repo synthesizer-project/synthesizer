@@ -42,7 +42,7 @@ class Galaxy(BaseGalaxy):
     spectral cubes.
 
     Attributes:
-        stars (Stars):
+        stars (parametric.stars.Stars):
             An instance of Stars containing the combined star
             formation and metallicity history of this galaxy.
         name (str):
@@ -70,7 +70,7 @@ class Galaxy(BaseGalaxy):
         """Initialise a parametric galaxy object.
 
         Args:
-            stars (Stars):
+            stars (parametric.stars.Stars):
                 An instance of Stars containing the combined star
                 formation and metallicity history of this galaxy.
             name (str):

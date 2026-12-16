@@ -1,6 +1,6 @@
 """
 Pipeline with model variations example
-=====================================
+======================================
 
 This example runs a ``Pipeline`` over an emission model carrying two parameter
 variations, and computes photometry for every variant in a single pass.

@@ -1,6 +1,6 @@
 """
 Plot model variations example
-============================
+=============================
 
 This example demonstrates how to vary the parameters of an emission model and
 generate a spectrum for every value in one go, using a ``ParameterList``.

@@ -1,6 +1,6 @@
 """A submodule for loading CAMELS data into the synthesizer.
 
-Example usage:
+Example usage::
 
     # Load CAMELS-IllustrisTNG data
     galaxies = load_CAMELS_IllustrisTNG(

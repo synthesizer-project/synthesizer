@@ -165,7 +165,7 @@ class DampedRandomWalk(Kernel):
 
     This is the simplest member of the regulator/extended-regulator family of
     Iyer et al. 2024 (arXiv:2208.05938). The auto-covariance of the log10(SFR)
-    fluctuations decays exponentially with the time lag:
+    fluctuations decays exponentially with the time lag::
 
         C(dt) = sigma**2 * exp(-|dt| / tau)
 

@@ -18,7 +18,7 @@ through it (thus becoming reprocessed by it). The EscapingFraction will
 return the emission which is not covered by the line region and escapes
 without being reprocessed.
 
-Example usage:
+Example usage::
 
     model = EmissionModel(
         apply_to=nebular,

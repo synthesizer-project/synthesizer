@@ -81,10 +81,11 @@ def age_lookup_table(cosmo, redshift=0.0, delta_a=1e-3, low_lim=1e-4):
             Lower limit of scale factor.
 
     Returns:
-        scale_factor (np.ndarray of float):
-            Array of scale factors.
-        age (unyt_array of float):
-            Array of ages (Gyr).
+        tuple:
+            scale_factor (np.ndarray of float):
+                Array of scale factors.
+            age (unyt_array of float):
+                Array of ages (Gyr).
     """
     # Find the scale factor for the input snapshot
     root_scale_factor = 1.0 / (1.0 + redshift)
