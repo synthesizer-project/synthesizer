@@ -34,6 +34,8 @@ import re
 import signal
 import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -65,6 +67,7 @@ from synthesizer.pipeline.pipeline_utils import (
 )
 from synthesizer.synth_warnings import warn
 from synthesizer.units import Units, has_units, unyt_to_ndview
+from synthesizer.utils import free_threading
 from synthesizer.utils.art import Art
 from synthesizer.utils.free_threading import resolve_threads
 from synthesizer.utils.operation_timers import (
@@ -171,6 +174,7 @@ class Pipeline:
         checkpoint_interval=None,
         resume=False,
         checkpoint_signal=getattr(signal, "SIGUSR1", None),
+        nr_galaxy_threads=1,
     ):
         """Initialise the Pipeline object.
 
@@ -274,6 +278,11 @@ class Pipeline:
                 Only used when checkpointing, and only installed
                 when run is called from the main thread. Default is
                 SIGUSR1, None disables it.
+            nr_galaxy_threads (int): The number of galaxies to process
+                concurrently on separate threads. This is only used on a
+                free-threaded (no-GIL) build of Python with the GIL disabled,
+                otherwise the galaxies are processed serially with a warning.
+                Each thread also uses nthreads OpenMP threads. Default is 1.
 
         Raises:
             InconsistentArguments:
@@ -331,6 +340,17 @@ class Pipeline:
             nr_model_threads,
             "nr_model_threads",
             nthreads,
+        )
+
+        # How many galaxies are we processing concurrently? (This falls back
+        # to 1 with a warning when the GIL is enabled.) Each galaxy thread
+        # runs its own model threads, so the oversubscription check counts
+        # those too.
+        self.nr_galaxy_threads = resolve_threads(
+            nr_galaxy_threads,
+            "nr_galaxy_threads",
+            nthreads,
+            nr_model_threads=self.nr_model_threads,
         )
 
         # Define flags for what we will do
@@ -421,6 +441,11 @@ class Pipeline:
         self.io_buffers = PipelineIOBuffers(
             flush_ngalaxies, flush_memory, self._checkpointing
         )
+
+        # Threads processing galaxies record their timings and counts in their
+        # own containers (see _op_timing and _op_counts), which are summed
+        # into the main ones as each galaxy is finished.
+        self._thread_counters = threading.local()
 
         # We'll need to store the timing information to be reported at the
         # end of the pipeline (this will be stored with the operation
@@ -535,6 +560,54 @@ class Pipeline:
         if self.using_mpi:
             comm.Barrier()
 
+    @property
+    def _op_timing(self):
+        """Return the operation timings for the calling thread.
+
+        Worker threads processing galaxies (see _run_per_thread_gal_queue)
+        each have their own timings container, so they never update the same
+        dictionary concurrently. Every other thread uses the main container.
+
+        Returns:
+            dict: The operation timings, keyed by operation name.
+        """
+        # A worker thread will have attached its own container, otherwise
+        # we are on the main thread and use the main container
+        return getattr(self._thread_counters, "timing", self._main_op_timing)
+
+    @_op_timing.setter
+    def _op_timing(self, value):
+        """Set the main operation timings.
+
+        Args:
+            value (dict): The operation timings, keyed by operation name.
+        """
+        self._main_op_timing = value
+
+    @property
+    def _op_counts(self):
+        """Return the operation counts for the calling thread.
+
+        Worker threads processing galaxies (see _run_per_thread_gal_queue)
+        each have their own counts container, so they never update the same
+        dictionary concurrently. Every other thread uses the main container.
+
+        Returns:
+            dict: The operation counts, keyed by operation name.
+        """
+        # A worker thread will have attached its own container, otherwise
+        # we are on the main thread and use the main container
+        return getattr(self._thread_counters, "counts", self._main_op_counts)
+
+    @_op_counts.setter
+    def _op_counts(self, value):
+        """Set the main operation counts.
+
+        Args:
+            value (dict): The operation counts, keyed by operation name.
+        """
+        self._main_op_counts = value
+
     def _setup_checkpointing(
         self, checkpoint_interval, resume, checkpoint_signal
     ):
@@ -601,8 +674,31 @@ class Pipeline:
                 rng_seed = self.comm.bcast(rng_seed, root=0)
         self.rng_seed = int(rng_seed)
 
-        # The seed of the galaxy (chunk) being processed, set in run
+        # The seed of the galaxy (chunk) being processed, set in
+        # _process_galaxy
         self._galaxy_rng_seed = None
+
+    @property
+    def _galaxy_rng_seed(self):
+        """Return the noise seed of the galaxy the calling thread is on.
+
+        Galaxies can be processed concurrently on separate threads (see
+        _run_per_thread_gal_queue), so each thread holds the seed of its own
+        galaxy (chunk).
+
+        Returns:
+            int: The seed, or None if this thread isn't processing a galaxy.
+        """
+        return getattr(self._thread_counters, "rng_seed", None)
+
+    @_galaxy_rng_seed.setter
+    def _galaxy_rng_seed(self, value):
+        """Set the noise seed of the galaxy the calling thread is on.
+
+        Args:
+            value (int): The seed.
+        """
+        self._thread_counters.rng_seed = value
 
     def _get_galaxy_rng_seed(self, igal, ichunk):
         """Return the noise seed for a galaxy (or one of its chunks).
@@ -2254,11 +2350,20 @@ class Pipeline:
         galaxy to the cosmic SED. The contributions from all galaxies will be
         summed together to get the final cosmic SED.
 
+        The contributions are only collected onto the galaxy here (after
+        any analysis functions have run, so anything they modify is
+        included), they are summed into the pipeline in galaxy order when
+        the galaxy is finished (see _sum_cosmic_sed).
+
         Args:
             galaxy (Galaxy):
                 The galaxy to compute the cosmic SED contribution for.
         """
         start = time.perf_counter()
+
+        # The contributions this galaxy makes, as (component, label, model
+        # label, contribution) tuples
+        contributions = []
 
         for _, op_kwargs in self._operation_kwargs["get_cosmic_sed"]:
             # Volume normalisation is applied per contribution so the final MPI
@@ -2318,54 +2423,33 @@ class Pipeline:
                 label = sanitise_hdf5_key_part(label)
 
             # Loop over the spectra on the galaxy and all its components and
-            # sum them into the cosmic SED dictionary on the pipeline with the
-            # label as the key. When averaging is requested we also keep a
-            # parallel count dictionary so the final mean can be computed after
-            # all ranks have been combined.
+            # collect their contributions to the cosmic SED with this label.
             for model_label, sed in galaxy.spectra.items():
-                cosmic_sed = self.io_buffers.cosmic_lnus["Galaxy"].setdefault(
-                    label, {}
-                )
-                cosmic_counts = self.io_buffers.cosmic_lnu_counts[
-                    "Galaxy"
-                ].setdefault(label, {})
                 contribution = sed.lnu if volume is None else sed.lnu / volume
-                cosmic_sed.setdefault(model_label, 0 * contribution)
-                cosmic_counts.setdefault(model_label, 0)
-                cosmic_sed[model_label] += contribution
-                cosmic_counts[model_label] += 1
+                contributions.append(
+                    ("Galaxy", label, model_label, contribution)
+                )
             if galaxy.stars is not None:
                 for model_label, sed in galaxy.stars.spectra.items():
-                    cosmic_sed = self.io_buffers.cosmic_lnus[
-                        "Stars"
-                    ].setdefault(label, {})
-                    cosmic_counts = self.io_buffers.cosmic_lnu_counts[
-                        "Stars"
-                    ].setdefault(label, {})
                     contribution = (
                         sed.lnu if volume is None else sed.lnu / volume
                     )
-                    cosmic_sed.setdefault(model_label, 0 * contribution)
-                    cosmic_counts.setdefault(model_label, 0)
-                    cosmic_sed[model_label] += contribution
-                    cosmic_counts[model_label] += 1
+                    contributions.append(
+                        ("Stars", label, model_label, contribution)
+                    )
             if galaxy.black_holes is not None:
                 for model_label, sed in galaxy.black_holes.spectra.items():
-                    cosmic_sed = self.io_buffers.cosmic_lnus[
-                        "BlackHole"
-                    ].setdefault(label, {})
-                    cosmic_counts = self.io_buffers.cosmic_lnu_counts[
-                        "BlackHole"
-                    ].setdefault(label, {})
                     contribution = (
                         sed.lnu if volume is None else sed.lnu / volume
                     )
-                    cosmic_sed.setdefault(model_label, 0 * contribution)
-                    cosmic_counts.setdefault(model_label, 0)
-                    cosmic_sed[model_label] += contribution
-                    cosmic_counts[model_label] += 1
+                    contributions.append(
+                        ("BlackHole", label, model_label, contribution)
+                    )
             if galaxy.gas is not None:
                 pass  # TODO: At the moment gas can't contribute
+
+        # Hold the contributions on the galaxy until it is finished
+        galaxy._cosmic_lnu_contributions = contributions
 
         # Count the number of cosmic SED contributions
         self._op_counts["Cosmic SED Lnu"] += 1
@@ -2479,11 +2563,19 @@ class Pipeline:
     def _get_observed_cosmic_sed(self, galaxy):
         """Compute the observed cosmic SED contribution for a galaxy.
 
+        As for the rest-frame cosmic SED, the contributions are only
+        collected onto the galaxy here and summed into the pipeline when the
+        galaxy is finished (see _sum_cosmic_sed).
+
         Args:
             galaxy (Galaxy):
                 The galaxy to compute the observed cosmic SED contribution for.
         """
         start = time.perf_counter()
+
+        # The contributions this galaxy makes, as (component, label, model
+        # label, contribution) tuples
+        contributions = []
 
         for _, op_kwargs in self._operation_kwargs["get_observed_cosmic_sed"]:
             # Apply the same per-contribution volume normalisation in the
@@ -2536,59 +2628,76 @@ class Pipeline:
             else:
                 label = sanitise_hdf5_key_part(label)
 
-            # As for the rest-frame cosmic SED we accumulate both the summed
-            # contribution and, when needed, the number of contributors per
-            # leaf so averages can be formed after MPI reduction.
+            # As for the rest-frame cosmic SED we collect the contributions
+            # of the galaxy and all its components.
             for model_label, sed in galaxy.spectra.items():
-                cosmic_sed = self.io_buffers.cosmic_fnus["Galaxy"].setdefault(
-                    label, {}
-                )
-                cosmic_counts = self.io_buffers.cosmic_fnu_counts[
-                    "Galaxy"
-                ].setdefault(label, {})
                 contribution = sed.fnu if volume is None else sed.fnu / volume
-                cosmic_sed.setdefault(model_label, 0 * contribution)
-                cosmic_counts.setdefault(model_label, 0)
-                cosmic_sed[model_label] += contribution
-                cosmic_counts[model_label] += 1
+                contributions.append(
+                    ("Galaxy", label, model_label, contribution)
+                )
             if galaxy.stars is not None:
                 for model_label, sed in galaxy.stars.spectra.items():
-                    cosmic_sed = self.io_buffers.cosmic_fnus[
-                        "Stars"
-                    ].setdefault(label, {})
-                    cosmic_counts = self.io_buffers.cosmic_fnu_counts[
-                        "Stars"
-                    ].setdefault(label, {})
                     contribution = (
                         sed.fnu if volume is None else sed.fnu / volume
                     )
-                    cosmic_sed.setdefault(model_label, 0 * contribution)
-                    cosmic_counts.setdefault(model_label, 0)
-                    cosmic_sed[model_label] += contribution
-                    cosmic_counts[model_label] += 1
+                    contributions.append(
+                        ("Stars", label, model_label, contribution)
+                    )
             if galaxy.black_holes is not None:
                 for model_label, sed in galaxy.black_holes.spectra.items():
-                    cosmic_sed = self.io_buffers.cosmic_fnus[
-                        "BlackHole"
-                    ].setdefault(label, {})
-                    cosmic_counts = self.io_buffers.cosmic_fnu_counts[
-                        "BlackHole"
-                    ].setdefault(label, {})
                     contribution = (
                         sed.fnu if volume is None else sed.fnu / volume
                     )
-                    cosmic_sed.setdefault(model_label, 0 * contribution)
-                    cosmic_counts.setdefault(model_label, 0)
-                    cosmic_sed[model_label] += contribution
-                    cosmic_counts[model_label] += 1
+                    contributions.append(
+                        ("BlackHole", label, model_label, contribution)
+                    )
             if galaxy.gas is not None:
                 pass  # TODO: At the moment gas can't contribute
+
+        # Hold the contributions on the galaxy until it is finished
+        galaxy._cosmic_fnu_contributions = contributions
 
         # Count the number of observed cosmic SED contributions
         self._op_counts["Cosmic SED Fnu"] += 1
 
         # Record the time taken
         self._op_timing["Cosmic SED Fnu"] += time.perf_counter() - start
+
+    @timed("Pipeline._sum_cosmic_sed")
+    def _sum_cosmic_sed(self, contributions, cosmic_seds, cosmic_counts, op):
+        """Sum a galaxy's cosmic SED contributions into the pipeline.
+
+        This must be called in galaxy order (see _finish_galaxy) so the
+        cosmic SED is summed in the same order however the galaxies were
+        processed.
+
+        Args:
+            contributions (list):
+                The (component, label, model label, contribution) tuples
+                collected by _get_cosmic_sed or _get_observed_cosmic_sed.
+            cosmic_seds (dict):
+                The summed cosmic SEDs on the pipeline to add to.
+            cosmic_counts (dict):
+                The number of contributors to each cosmic SED, kept so the
+                final mean can be computed after all ranks have been
+                combined when averaging is requested.
+            op (str):
+                The operation to record the time taken against.
+        """
+        start = time.perf_counter()
+
+        # Sum each contribution into the cosmic SED with its label, counting
+        # the contributors as we go
+        for component, label, model_label, contribution in contributions:
+            cosmic_sed = cosmic_seds[component].setdefault(label, {})
+            counts = cosmic_counts[component].setdefault(label, {})
+            cosmic_sed.setdefault(model_label, 0 * contribution)
+            counts.setdefault(model_label, 0)
+            cosmic_sed[model_label] += contribution
+            counts[model_label] += 1
+
+        # Record the time taken
+        self._op_timing[op] += time.perf_counter() - start
 
     def get_photometry_luminosities(
         self,
@@ -4576,10 +4685,15 @@ class Pipeline:
     def _run_extra_analysis(self, galaxy):
         """Call any user provided analysis functions.
 
-        We will call this last when running the pipeline. This ensures that
-        all data generated by the pipeline exists before performing the user
-        calculations. This is important since the user may want to use the
-        data generated by the pipeline in their analysis functions.
+        We will call this once everything requested has been generated for
+        the galaxy. This ensures that all data generated by the pipeline
+        exists before performing the user calculations. This is important
+        since the user may want to use the data generated by the pipeline in
+        their analysis functions.
+
+        Only the cosmic SED contributions are collected afterwards, so they
+        include anything the analysis functions modify on the galaxy (e.g.
+        its spectra).
 
         Args:
             galaxy (Galaxy):
@@ -4656,6 +4770,387 @@ class Pipeline:
 
         # Done!
         self._op_timing["Unpacking results"] += time.perf_counter() - start
+
+    @timed("Pipeline._process_galaxy")
+    def _process_galaxy(self, gal, igal):
+        """Generate everything requested for a single galaxy.
+
+        This is everything except the steps which write to the pipeline's
+        outputs (see _finish_galaxy), so galaxies can be processed
+        concurrently on separate threads.
+
+        Args:
+            gal (Galaxy): The galaxy to process.
+            igal (int): The index of the galaxy.
+
+        Returns:
+            float: The time taken to process the galaxy.
+        """
+        # Start the clock for this galaxy (this is reported in the progress
+        # table once the galaxy is finished)
+        start = time.perf_counter()
+
+        # Are we generating LOS optical depths?
+        # Note that this can only be done on galaxies prior to any
+        # splitting done for memory optimisation
+        if self._do_los_optical_depths:
+            self._get_los_optical_depths(gal)
+
+        # If we have a particle galaxy, see if we need to split it
+        if isinstance(gal, ParticleGalaxy):
+            gals = gal.split(self._max_npart)
+        else:
+            gals = [gal]
+
+        # If chunking is active, clear any existing additive outputs on the
+        # parent before processing children and accumulating back onto it
+        # just to be sure, in case the galaxy has been used before
+        if len(gals) > 1:
+            clear_pipeline_outputs(gal)
+
+        # Loop over the split galaxies list (which may just be a list
+        # containing the original gal above)
+        ichunk = 0
+        while len(gals) > 0:
+            # Get the next galaxy
+            with timer("Pipeline.run.pop_chunk"):
+                _gal = gals.pop(0)
+
+            # Seed any noise for this chunk
+            self._galaxy_rng_seed = self._get_galaxy_rng_seed(igal, ichunk)
+            ichunk += 1
+
+            # Are we generating SFZHs?
+            if self._do_sfzh:
+                self._get_sfzh(_gal)
+
+            # Are we generating SFHs?
+            if self._do_sfh:
+                self._get_sfh(_gal)
+
+            # Are we generating lnu spectra?
+            if self._do_lnu_spectra:
+                self._get_spectra(_gal)
+
+            # Are we generating fnu spectra?
+            if self._do_fnu_spectra:
+                self._get_observed_spectra(_gal)
+
+            # Are we generating photometric luminosities?
+            if self._do_luminosities:
+                self._get_photometry_luminosities(_gal)
+
+            # Are we generating photometric fluxes?
+            if self._do_fluxes:
+                self._get_photometry_fluxes(_gal)
+
+            # Are we generating emission lines?
+            if self._do_lum_lines:
+                self._get_lines(_gal)
+
+            # Are we generating observed emission lines?
+            if self._do_flux_lines:
+                self._get_observed_lines(_gal)
+
+            # Are we generating luminosity images?
+            if self._do_images_lum:
+                self._get_images_luminosity(_gal)
+
+            # Are we generating flux images?
+            if self._do_images_flux:
+                self._get_images_flux(_gal)
+
+            # Are we generating luminosity line maps?
+            if self._do_line_maps_lum:
+                self._get_line_maps_luminosity(_gal)
+
+            # Are we generating flux line maps?
+            if self._do_line_maps_flux:
+                self._get_line_maps_flux(_gal)
+
+            # Are we generating luminosity data cubes?
+            if self._do_lnu_data_cubes:
+                self._get_data_cubes_lnu(_gal)
+
+            # Are we generating flux data cubes?
+            if self._do_fnu_data_cubes:
+                self._get_data_cubes_fnu(_gal)
+
+            # Are we generating luminosity spectroscopy?
+            if self._do_spectroscopy_lnu:
+                self._get_spectroscopy_lnu(_gal)
+
+            # Are we generating flux spectroscopy?
+            if self._do_spectroscopy_fnu:
+                self._get_spectroscopy_fnu(_gal)
+
+            # Child chunk outputs are accumulated back onto the original
+            # parent galaxy once this chunk has been processed.
+            # Combine back onto the original galaxy if necessary
+            if _gal is not gal:
+                with timer("Pipeline.run.accumulate_child"):
+                    accumulate_pipeline_results_from_child(gal, _gal)
+
+                with timer("Pipeline.run.cleanup_child"):
+                    del _gal
+
+        # Run any extra analysis functions. These run here, rather than when
+        # the galaxy is finished, so they also run concurrently when galaxies
+        # are processed on threads.
+        self._run_extra_analysis(gal)
+
+        # Cosmic SEDs must be measured on the fully accumulated parent
+        # galaxy so any split-galaxy filtering uses integrated properties.
+        # The contributions are collected here, after the analysis functions
+        # so anything they modify is included, and summed when the galaxy is
+        # finished.
+        if self._do_cosmic_lnu:
+            self._get_cosmic_sed(gal)
+
+        if self._do_cosmic_fnu:
+            self._get_observed_cosmic_sed(gal)
+
+        # Return how long the processing took so the progress table can
+        # report it once the galaxy is finished
+        return time.perf_counter() - start
+
+    @timed("Pipeline._finish_galaxy")
+    def _finish_galaxy(self, gal, igal, elapsed):
+        """Collect the outputs of a processed galaxy into the pipeline.
+
+        These steps write to containers on the pipeline itself, so this must
+        be called on the main thread, once per galaxy, in the order the
+        galaxies were added. This keeps the outputs in galaxy order (and the
+        cosmic SED sums in the same order) regardless of how the galaxies
+        were processed.
+
+        Args:
+            gal (Galaxy): The processed galaxy.
+            igal (int): The index of the galaxy.
+            elapsed (float): The time taken to process the galaxy.
+        """
+        # Shift the start time back by the processing time so the progress
+        # table reports the processing and finishing time for this galaxy
+        # (rather than including any time the galaxy spent waiting to be
+        # finished when processing on threads)
+        start = time.perf_counter() - elapsed
+
+        # Sum the cosmic SED contributions collected when the galaxy was
+        # processed (and drop them from the galaxy now they're summed)
+        if self._do_cosmic_lnu:
+            self._sum_cosmic_sed(
+                vars(gal).pop("_cosmic_lnu_contributions"),
+                self.io_buffers.cosmic_lnus,
+                self.io_buffers.cosmic_lnu_counts,
+                "Cosmic SED Lnu",
+            )
+
+        if self._do_cosmic_fnu:
+            self._sum_cosmic_sed(
+                vars(gal).pop("_cosmic_fnu_contributions"),
+                self.io_buffers.cosmic_fnus,
+                self.io_buffers.cosmic_fnu_counts,
+                "Cosmic SED Fnu",
+            )
+
+        # Ok, we're done with this galaxy so we can unpack the results
+        self._unpack_results(gal)
+
+        # Flush the outputs to file if we're holding too many
+        if self.io_buffers.should_flush():
+            self._flush_outputs()
+
+        # Checkpoint if it's time (or we've been asked to)
+        if self._checkpointing and (
+            self._checkpoint_requested
+            or time.perf_counter() - self._last_checkpoint
+            >= self._checkpoint_interval
+        ):
+            self._checkpoint(igal + 1)
+
+        # Output into the progress table
+        self._add_progress_row(gal, igal, start)
+
+    def _run_single_gal_queue(self, n_done):
+        """Process the galaxies one at a time on the calling thread.
+
+        Galaxies are popped from the pipeline as they are processed, so each
+        one is freed as soon as its results have been unpacked.
+
+        Args:
+            n_done (int): The number of galaxies already done (when resuming
+                from a checkpoint).
+
+        Returns:
+            int: The number of galaxies done.
+        """
+        # Loop over galaxies until we have processed them all
+        igal = n_done
+        while len(self.galaxies) > 0:
+            # Pop the first galaxy from the list
+            with timer("Pipeline.run.pop_galaxy"):
+                gal = self.galaxies.pop(0)
+
+            # Generate everything requested for this galaxy
+            elapsed = self._process_galaxy(gal, igal)
+
+            # Collect its outputs into the pipeline and report progress
+            self._finish_galaxy(gal, igal, elapsed)
+            igal += 1
+
+            # Now we can remove the galaxy to free up memory
+            with timer("Pipeline.run.cleanup_galaxy"):
+                del gal
+
+        return igal
+
+    @staticmethod
+    def _galaxies_overlap(gal, other):
+        """Return whether two galaxies are, or share part of, the same object.
+
+        Args:
+            gal (Galaxy): The first galaxy.
+            other (Galaxy): The second galaxy.
+
+        Returns:
+            bool: True if they are the same galaxy or share a component.
+        """
+        # The same galaxy added twice
+        if gal is other:
+            return True
+
+        # Distinct galaxies sharing a component (e.g. the same Stars)
+        for name in ("stars", "gas", "black_holes"):
+            component = getattr(gal, name, None)
+            if component is not None and component is getattr(
+                other, name, None
+            ):
+                return True
+
+        return False
+
+    def _process_galaxy_on_thread(self, gal, igal):
+        """Process a galaxy on a worker thread.
+
+        The timings and counts are recorded per galaxy, and summed into the
+        main ones as each galaxy is finished, so a checkpoint only counts the
+        galaxies it holds and a galaxy which fails contributes to neither.
+
+        Args:
+            gal (Galaxy): The galaxy to process.
+            igal (int): The index of the galaxy.
+
+        Returns:
+            tuple: The time taken to process the galaxy (float), the
+                operation counts for it (dict) and the operation timings for
+                it (dict).
+        """
+        # Time this galaxy's operations from zero for every operation the
+        # main container knows about (analysis functions add their own keys
+        # as they run), _op_timing returns these on this thread
+        timing = dict.fromkeys(self._main_op_timing, 0.0)
+        self._thread_counters.timing = timing
+
+        # Count this galaxy's operations from zero, _op_counts returns
+        # these on this thread
+        counts = dict.fromkeys(self._main_op_counts, 0)
+        self._thread_counters.counts = counts
+
+        # Now we can process the galaxy as normal
+        return self._process_galaxy(gal, igal), counts, timing
+
+    def _run_per_thread_gal_queue(self, n_done):
+        """Process the galaxies concurrently on a pool of threads.
+
+        The worker threads only process galaxies (see _process_galaxy), while
+        the main thread hands out galaxies and finishes them (see
+        _finish_galaxy) in the order they were added. This means the outputs
+        are identical to processing the galaxies serially.
+
+        The main thread keeps at most two galaxies per thread in flight, so
+        the workers always have a galaxy waiting while the main thread
+        finishes another, and only those galaxies are held in memory.
+
+        This is only used on a free-threaded (no-GIL) build of Python with the
+        GIL disabled (see resolve_threads), otherwise the threads would
+        contend for the GIL rather than run in parallel.
+
+        Args:
+            n_done (int): The number of galaxies already done (when resuming
+                from a checkpoint).
+
+        Returns:
+            int: The number of galaxies done.
+        """
+        # How many galaxies can be submitted but not yet finished?
+        max_in_flight = 2 * self.nr_galaxy_threads
+
+        # The galaxies in flight along with the futures processing them, in
+        # the order they were submitted (and therefore must be finished)
+        in_flight = deque()
+
+        # Loop until every galaxy has been both processed and finished (the
+        # galaxies in flight are those between igal and isubmit)
+        igal = n_done
+        isubmit = n_done
+        with ThreadPoolExecutor(self.nr_galaxy_threads) as executor:
+            try:
+                while len(self.galaxies) > 0 or len(in_flight) > 0:
+                    # Top up the galaxies in flight by popping the next
+                    # galaxies from the list and submitting them to the pool
+                    while len(self.galaxies) > 0 and (
+                        len(in_flight) < max_in_flight
+                    ):
+                        # A galaxy added more than once (or sharing a
+                        # component with another galaxy) can't be processed
+                        # by two threads at once, so hold it back until the
+                        # earlier one has been finished
+                        if any(
+                            self._galaxies_overlap(g, self.galaxies[0])
+                            for g, _ in in_flight
+                        ):
+                            break
+
+                        with timer("Pipeline.run.pop_galaxy"):
+                            gal = self.galaxies.pop(0)
+                        future = executor.submit(
+                            self._process_galaxy_on_thread, gal, isubmit
+                        )
+                        in_flight.append((gal, future))
+                        isubmit += 1
+
+                    # Wait for the oldest galaxy to be processed (result
+                    # re-raises any error from its worker), then collect its
+                    # outputs into the pipeline and report progress
+                    gal, future = in_flight.popleft()
+                    elapsed, counts, timing = future.result()
+
+                    # Count this galaxy's operations before finishing it, so
+                    # a checkpoint counts exactly the galaxies it holds
+                    for key, value in counts.items():
+                        self._main_op_counts[key] += value
+
+                    # And sum its timings (analysis functions can add keys
+                    # the main container doesn't have yet, hence the get)
+                    for key, value in timing.items():
+                        self._main_op_timing[key] = (
+                            self._main_op_timing.get(key, 0.0) + value
+                        )
+                    self._finish_galaxy(gal, igal, elapsed)
+                    igal += 1
+
+                    # Now we can remove the galaxy to free up memory
+                    with timer("Pipeline.run.cleanup_galaxy"):
+                        del gal, future
+
+            except BaseException:
+                # Something went wrong, cancel any galaxies which haven't
+                # started yet (the context manager then waits for those
+                # already running) before re-raising the error
+                executor.shutdown(cancel_futures=True)
+                raise
+
+        return igal
 
     @timed("Pipeline.run")
     def run(self):
@@ -4797,162 +5292,23 @@ class Pipeline:
         with timer("Pipeline.run.print_progress_header"):
             self._print_progress_header()
 
-        # Loop over galaxies and compute what has been requested using get_*
-        # signalling methods
-        igal = n_done
-        _gal = None
-        while len(self.galaxies) > 0:
-            start_gal = time.perf_counter()
-
-            # Drop the reference the previous iteration left on its last chunk
-            # before the next galaxy is pulled in. The outer pop below rebinds
-            # gal, but until this reference goes too the previous galaxy stays
-            # resident, so its arrays were being freed later and the cost was
-            # landing on the next chunk pop rather than being named here.
-            with timer("Pipeline.run.release_prev_galaxy"):
-                _gal = None
-
-            # Pop the first galaxy from the list
-            with timer("Pipeline.run.pop_galaxy"):
-                gal = self.galaxies.pop(0)
-
-            # Are we generating LOS optical depths?
-            # Note that this can only be done on galaxies prior to any
-            # splitting done for memory optimisation
-            if self._do_los_optical_depths:
-                self._get_los_optical_depths(gal)
-
-            # If we have a particle galaxy, see if we need to split it
-            if isinstance(gal, ParticleGalaxy):
-                gals = gal.split(self._max_npart)
-            else:
-                gals = [gal]
-
-            # If chunking is active, clear any existing additive outputs on the
-            # parent before processing children and accumulating back onto it
-            # just to be sure, in case the galaxy has been used before
-            if len(gals) > 1:
-                clear_pipeline_outputs(gal)
-
-            # Loop over the split galaxies list (which may just be a list
-            # containing the original gal above)
-            ichunk = 0
-            while len(gals) > 0:
-                # Get the next galaxy
-                with timer("Pipeline.run.pop_chunk"):
-                    _gal = gals.pop(0)
-
-                # Seed any noise for this chunk
-                self._galaxy_rng_seed = self._get_galaxy_rng_seed(igal, ichunk)
-                ichunk += 1
-
-                # Are we generating SFZHs?
-                if self._do_sfzh:
-                    self._get_sfzh(_gal)
-
-                # Are we generating SFHs?
-                if self._do_sfh:
-                    self._get_sfh(_gal)
-
-                # Are we generating lnu spectra?
-                if self._do_lnu_spectra:
-                    self._get_spectra(_gal)
-
-                # Are we generating fnu spectra?
-                if self._do_fnu_spectra:
-                    self._get_observed_spectra(_gal)
-
-                # Are we generating photometric luminosities?
-                if self._do_luminosities:
-                    self._get_photometry_luminosities(_gal)
-
-                # Are we generating photometric fluxes?
-                if self._do_fluxes:
-                    self._get_photometry_fluxes(_gal)
-
-                # Are we generating emission lines?
-                if self._do_lum_lines:
-                    self._get_lines(_gal)
-
-                # Are we generating observed emission lines?
-                if self._do_flux_lines:
-                    self._get_observed_lines(_gal)
-
-                # Are we generating luminosity images?
-                if self._do_images_lum:
-                    self._get_images_luminosity(_gal)
-
-                # Are we generating flux images?
-                if self._do_images_flux:
-                    self._get_images_flux(_gal)
-
-                # Are we generating luminosity line maps?
-                if self._do_line_maps_lum:
-                    self._get_line_maps_luminosity(_gal)
-
-                # Are we generating flux line maps?
-                if self._do_line_maps_flux:
-                    self._get_line_maps_flux(_gal)
-
-                # Are we generating luminosity data cubes?
-                if self._do_lnu_data_cubes:
-                    self._get_data_cubes_lnu(_gal)
-
-                # Are we generating flux data cubes?
-                if self._do_fnu_data_cubes:
-                    self._get_data_cubes_fnu(_gal)
-
-                # Are we generating luminosity spectroscopy?
-                if self._do_spectroscopy_lnu:
-                    self._get_spectroscopy_lnu(_gal)
-
-                # Are we generating flux spectroscopy?
-                if self._do_spectroscopy_fnu:
-                    self._get_spectroscopy_fnu(_gal)
-
-                # Child chunk outputs are accumulated back onto the original
-                # parent galaxy once this chunk has been processed.
-                # Combine back onto the original galaxy if necessary
-                if _gal is not gal:
-                    with timer("Pipeline.run.accumulate_child"):
-                        accumulate_pipeline_results_from_child(gal, _gal)
-
-                    with timer("Pipeline.run.cleanup_child"):
-                        del _gal
-
-            # Cosmic SEDs must be measured on the fully accumulated parent
-            # galaxy so any split-galaxy filtering uses integrated properties.
-            if self._do_cosmic_lnu:
-                self._get_cosmic_sed(gal)
-
-            if self._do_cosmic_fnu:
-                self._get_observed_cosmic_sed(gal)
-
-            # Run any extra analysis functions
-            self._run_extra_analysis(gal)
-
-            # Ok, we're done with this galaxy so we can unpack the results
-            self._unpack_results(gal)
-
-            # Flush the outputs to file if we're holding too many
-            if self.io_buffers.should_flush():
-                self._flush_outputs()
-
-            # Checkpoint if it's time (or we've been asked to)
-            if self._checkpointing and (
-                self._checkpoint_requested
-                or time.perf_counter() - self._last_checkpoint
-                >= self._checkpoint_interval
-            ):
-                self._checkpoint(igal + 1)
-
-            # Output into the progress table
-            self._add_progress_row(gal, igal, start_gal)
-            igal += 1
-
-            # Now we can remove the galaxy to free up memory
-            with timer("Pipeline.run.cleanup_galaxy"):
-                del gal
+        # Process the galaxies, either one at a time or concurrently on
+        # threads
+        if self.nr_galaxy_threads > 1 and free_threading.gil_enabled():
+            # The GIL has been re-enabled since the Pipeline was set up
+            # (e.g. by importing an extension module that isn't safe without
+            # it), so the threads would only contend for it
+            warn(
+                f"nr_galaxy_threads={self.nr_galaxy_threads} was requested "
+                "but the GIL has been re-enabled since the Pipeline was "
+                "created. Run with PYTHON_GIL=0 (or -Xgil=0) to keep the "
+                "GIL disabled. Processing the galaxies serially instead."
+            )
+            igal = self._run_single_gal_queue(n_done)
+        elif self.nr_galaxy_threads > 1:
+            igal = self._run_per_thread_gal_queue(n_done)
+        else:
+            igal = self._run_single_gal_queue(n_done)
 
         # Mark the run complete in a final checkpoint. This must come before
         # the cosmic SEDs and operation counts are combined across ranks,

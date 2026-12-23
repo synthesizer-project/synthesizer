@@ -164,12 +164,16 @@ class InstrumentCollection:
         return len(self.instruments)
 
     def __iter__(self):
-        """Return the collection iterator.
+        """Return a fresh iterator over the stored instruments.
+
+        Each call gets its own iterator (rather than sharing a cursor on the
+        collection) so the collection can be looped over concurrently, e.g.
+        by the Pipeline's galaxy threads, or in nested loops.
 
         Returns:
-            InstrumentCollection: Iterator over the stored instruments.
+            iterator: Iterator over the stored instruments in insertion order.
         """
-        return self
+        return (self.instruments[label] for label in self.instrument_labels)
 
     def __next__(self):
         """Get the next instrument in the collection.

@@ -16,10 +16,12 @@ import numpy as np
 import pytest
 from astropy.cosmology import FlatLambdaCDM
 from astropy.modeling import models as astropy_models
-from unyt import Msun, angstrom, kpc, mas, unyt_array, yr
+from unyt import Msun, angstrom, kpc, mas, unyt_array, unyt_quantity, yr
 
 from synthesizer import exceptions
 from synthesizer.emission_models import IncidentEmission
+from synthesizer.emissions import Sed
+from synthesizer.imaging import Image, ImageCollection, SpectralCube
 from synthesizer.instruments import FilterCollection, Instrument
 from synthesizer.parametric import Stars
 from synthesizer.parametric.morphology import (
@@ -31,6 +33,7 @@ from synthesizer.parametric.morphology import (
     Sersic2D,
     Sersic2DAnnuli,
 )
+from synthesizer.photometry import PhotometryCollection
 
 RESOLUTION = 0.1 * kpc  # Resolution for grid sampling
 NPIX = (50, 50)  # Number of pixels in x and y
@@ -84,6 +87,23 @@ class TestPointSource:
         grid = ps.get_density_grid(RESOLUTION, NPIX)
         assert np.count_nonzero(grid) == 1
         assert pytest.approx(1.0, rel=1e-6) == grid.sum()
+
+    def test_offset_lands_in_its_pixel(self):
+        """The sampled point source lands in the same pixel as the image.
+
+        The coordinate grids have x along the first axis, so the offset's
+        pixel must be found along the same axes.
+        """
+        ps = PointSource(offset=unyt_array([1.03, -2.02], kpc))
+        xx, yy = ps._get_coordinate_grids(RESOLUTION, NPIX)
+        grid, _ = ps.compute_density_grid(xx, yy)
+        np.testing.assert_array_equal(
+            np.argwhere(grid),
+            np.argwhere(ps.get_density_grid(RESOLUTION, NPIX)),
+        )
+        i, j = np.argwhere(grid)[0]
+        assert pytest.approx(1.03, abs=RESOLUTION.value) == xx[i, j].value
+        assert pytest.approx(-2.02, abs=RESOLUTION.value) == yy[i, j].value
 
     def test_offset_without_units_raises(self):
         """Initializing PointSource without units raises TypeError."""
@@ -1212,9 +1232,33 @@ class TestPopulationMorphologies:
         assert single.npop == 1
         np.testing.assert_allclose(single.radii.value, [1.0, 2.0])
 
+    def test_population_index_wraps_and_is_checked(self):
+        """Negative indices count from the end, bad indices are rejected."""
+        bulge = Sersic2D(r_eff=1 * kpc, sersic_index=4)
+        annuli = Annuli(
+            Sersic2D(r_eff=3 * kpc), unyt_array([0.0, 1.0, 2.0, 4.0], kpc)
+        )
+        morph = PerPopulation([annuli, bulge])
+
+        # The last population of each
+        assert morph.get_population_morphology(-1) is bulge
+        np.testing.assert_allclose(
+            annuli.get_population_morphology(-1).radii.value, [2.0, 4.0]
+        )
+
+        # Populations that don't exist
+        for index in (-5, 4):
+            with pytest.raises(exceptions.InconsistentArguments):
+                morph.get_population_morphology(index)
+        for index in (-4, 3):
+            with pytest.raises(exceptions.InconsistentArguments):
+                annuli.get_population_morphology(index)
+
     def test_population_morphology_needs_signals(self):
-        """A population morphology has no single density grid."""
-        morph = PerPopulation([Sersic2D(r_eff=1 * kpc)])
+        """A morphology of several populations has no single density grid."""
+        morph = PerPopulation(
+            [Sersic2D(r_eff=1 * kpc), Sersic2D(r_eff=2 * kpc)]
+        )
         with pytest.raises(exceptions.InconsistentArguments):
             morph.get_density_grid(RESOLUTION, NPIX)
 
@@ -1224,13 +1268,26 @@ class TestPixelIntegration:
 
     @staticmethod
     def _exact_gaussian(sx, sy, x0, y0, res, npix):
-        """Return the exact pixel integrals of an axis aligned Gaussian."""
+        """Return the exact pixel integrals of an axis aligned Gaussian.
+
+        Args:
+            sx (float): The standard deviation along x.
+            sy (float): The standard deviation along y.
+            x0 (float): The x coordinate of the centre.
+            y0 (float): The y coordinate of the centre.
+            res (float): The pixel size.
+            npix (int): The number of pixels along each axis.
+
+        Returns:
+            np.ndarray: The fraction of the Gaussian in each pixel.
+        """
         from scipy.special import erf
 
+        # The integral separates into an error function along each axis
         edges = res * (np.arange(npix + 1) - npix / 2)
         px = np.diff(0.5 * (1 + erf((edges - x0) / (np.sqrt(2) * sx))))
         py = np.diff(0.5 * (1 + erf((edges - y0) / (np.sqrt(2) * sy))))
-        return np.outer(py, px)
+        return np.outer(px, py)
 
     @pytest.mark.parametrize(
         "sx, sy, x0, y0",
@@ -1242,7 +1299,14 @@ class TestPixelIntegration:
         ],
     )
     def test_gaussian_pixel_integrals(self, sx, sy, x0, y0):
-        """Each pixel holds the Gaussian's integral over it."""
+        """Each pixel holds the Gaussian's integral over it.
+
+        Args:
+            sx (float): The standard deviation along x (in kpc).
+            sy (float): The standard deviation along y (in kpc).
+            x0 (float): The x coordinate of the centre (in kpc).
+            y0 (float): The y coordinate of the centre (in kpc).
+        """
         gauss = Gaussian2D(x0 * kpc, y0 * kpc, sx * kpc, sy * kpc)
         grid = gauss.get_density_grid(RESOLUTION, (51, 51))
         exact = self._exact_gaussian(sx, sy, x0, y0, RESOLUTION.value, 51)
@@ -1260,7 +1324,7 @@ class TestPixelIntegration:
         sigma_major = np.sqrt(
             np.max(np.linalg.eigvalsh(gauss._get_covariance()))
         )
-        radius = gauss.get_radius(xx, yy).to(kpc).value
+        radius = gauss.get_radius(xx, yy).ndview
         peak = 1 / (
             2 * np.pi * np.sqrt(np.linalg.det(gauss._get_covariance()))
         )
@@ -1269,11 +1333,37 @@ class TestPixelIntegration:
         )
 
     def test_point_source_pixel(self):
-        """A point source lands in the pixel containing it (x is columns)."""
+        """A point source lands in the pixel containing it (x comes first)."""
         point = PointSource(offset=np.array([1.04, -0.23]) * kpc)
         grid = point.get_density_grid(RESOLUTION, NPIX)
         assert grid.sum() == 1.0
-        assert grid[22, 35] == 1.0  # y = -0.23 is row 22, x = 1.04 col 35
+        assert grid[35, 22] == 1.0  # x = 1.04 is pixel 35, y = -0.23 is 22
+
+    def test_axis_order_matches_particle_images(self):
+        """Parametric and particle images share an axis order.
+
+        A point source and a particle at the same position should land in
+        the same pixel of an (npix_x, npix_y) image.
+        """
+        # Image a point source off centre in a non-square image
+        position = np.array([1.04, -0.23, 0.0])
+        point = PointSource(offset=position[:2] * kpc)
+        parametric = Image(resolution=RESOLUTION, fov=(6, 4) * kpc)
+        parametric.generate_img_smoothed(
+            unyt_quantity(1.0, units="Msun"), morphology=point
+        )
+
+        # And a particle at the same position
+        particle = Image(resolution=RESOLUTION, fov=(6, 4) * kpc)
+        particle.generate_img_hist(
+            unyt_array([1.0], "Msun"),
+            coordinates=unyt_array(position[None, :], kpc),
+        )
+
+        # Both should be x first and light up the same pixel
+        assert parametric.arr.shape == (60, 40)
+        assert particle.arr.shape == (60, 40)
+        np.testing.assert_array_equal(parametric.arr, particle.arr)
 
     def test_point_source_outside_image(self):
         """A point source outside the image contributes no light."""
@@ -1288,9 +1378,7 @@ class TestPixelIntegration:
         shares = np.diff(profile.get_enclosed_fraction(radii))
         grid = annuli.get_weighted_density_grid(RESOLUTION, NPIX, shares)
         whole = profile.get_density_grid(RESOLUTION, NPIX)
-        np.testing.assert_allclose(
-            grid, whole, rtol=0, atol=1e-3 * whole.max()
-        )
+        np.testing.assert_allclose(grid, whole, rtol=1e-3)
 
 
 class TestImagingExtension:
@@ -1298,7 +1386,18 @@ class TestImagingExtension:
 
     @staticmethod
     def _brute_force(profile, resolution, npix, nsample=201):
-        """Integrate a profile over each pixel by dense sampling."""
+        """Integrate a profile over each pixel by dense sampling.
+
+        Args:
+            profile (MorphologyBase): The profile, which must have a total.
+            resolution (unyt_quantity): The pixel size.
+            npix (tuple of int): The number of pixels in each dimension.
+            nsample (int): The number of samples per pixel along each axis.
+
+        Returns:
+            np.ndarray: The fraction of the profile's light in each pixel.
+        """
+        # Average the profile over a dense grid of samples in each pixel
         steps = (np.arange(nsample) + 0.5) / nsample - 0.5
         total = 0.0
         for dy in steps:
@@ -1312,6 +1411,8 @@ class TestImagingExtension:
                 )
                 row = row + np.asarray(values)
             total = total + row
+
+        # Normalise by the profile's total over the whole plane
         area = resolution.value**2
         return total / nsample**2 * area / profile.get_total(resolution.units)
 
@@ -1338,17 +1439,329 @@ class TestImagingExtension:
         grid = sersic.get_density_grid(res, npix)
         expected = self._brute_force(sersic, res, npix, nsample=51)
         xx, yy = sersic._get_coordinate_grids(res, npix)
-        far = sersic.get_radius(xx, yy).to(kpc).value > 1.0
-        np.testing.assert_allclose(
-            grid[far], expected[far], rtol=0, atol=2e-4 * grid.max()
-        )
+        far = sersic.get_radius(xx, yy).ndview > 1.0
+        np.testing.assert_allclose(grid[far], expected[far], rtol=1e-3)
 
     def test_threads_agree(self):
         """The images don't depend on the number of threads."""
         sersic = Sersic2D(r_eff=1 * kpc, sersic_index=4, ellipticity=0.3)
         one = sersic.get_density_grid(0.05 * kpc, (120, 100))
         many = sersic.get_density_grid(0.05 * kpc, (120, 100), nthreads=4)
-        np.testing.assert_array_equal(one, many)
+        np.testing.assert_allclose(one, many, rtol=1e-12)
+
+    def test_threads_agree_for_populations(self):
+        """Many populations image the same in serial and in parallel.
+
+        This must hold for every kind of profile at either precision.
+        """
+        # Give each kind of profile its own signal in each of two images
+        morph = PerPopulation(
+            [
+                Sersic2D(r_eff=1 * kpc, sersic_index=2.5, ellipticity=0.4),
+                Gaussian2D(0.2 * kpc, -0.3 * kpc, 0.5 * kpc, 0.2 * kpc, 0.3),
+                PointSource(offset=unyt_array([0.4, 0.1], kpc)),
+            ]
+        )
+        signals = np.array([[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]])
+
+        # The serial and parallel flavours do the same sums in the same
+        # order, so they should agree to rounding (at either precision)
+        for dtype in (np.float32, np.float64):
+            one, many = (
+                morph.get_weighted_density_grid(
+                    0.05 * kpc,
+                    (60, 50),
+                    signals.astype(dtype),
+                    nthreads=nthreads,
+                )
+                for nthreads in (1, 4)
+            )
+            np.testing.assert_allclose(
+                one, many, rtol=1e-5 if dtype == np.float32 else 1e-12
+            )
+
+    def test_image_from_morphology(self):
+        """An Image can be made straight from a morphology and a signal.
+
+        This must hold for a single population and for several, each with
+        their own signal.
+        """
+        # A single population's image is its density grid times its signal
+        sersic = Sersic2D(r_eff=1 * kpc, sersic_index=2, ellipticity=0.3)
+        img = Image(resolution=0.1 * kpc, fov=(4, 3) * kpc)
+        img.generate_img_smoothed(
+            unyt_quantity(2.0, units="Msun"), morphology=sersic
+        )
+        np.testing.assert_allclose(
+            img.arr,
+            2.0 * sersic.get_density_grid(img.resolution, img.npix),
+            rtol=1e-12,
+        )
+        assert str(img.units) == "Msun"
+
+        # Several populations each spread their own signal
+        morph = PerPopulation(
+            [sersic, Gaussian2D(0 * kpc, 0 * kpc, 1 * kpc, 2 * kpc)]
+        )
+        signal = unyt_array([2.0, 3.0], Msun)
+        img = Image(resolution=0.1 * kpc, fov=(4, 3) * kpc)
+        img.generate_img_smoothed(signal, morphology=morph)
+        np.testing.assert_allclose(
+            img.arr,
+            morph.get_weighted_density_grid(
+                img.resolution, img.npix, signal.ndview
+            ),
+            rtol=1e-12,
+        )
+
+        # We need a signal for each population
+        with pytest.raises(exceptions.InconsistentArguments):
+            img.generate_img_smoothed(
+                unyt_quantity(2.0, units="Msun"), morphology=morph
+            )
+
+    def test_image_normalised_by_population_property(self):
+        """A parametric image can be normalised by a second property.
+
+        Weighting each population's signal by a property and dividing the
+        property's own image back out leaves the signal where one population
+        dominates.
+        """
+        # Give two well separated populations a different signal each
+        morph = PerPopulation(
+            [
+                Gaussian2D(-3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+                Gaussian2D(3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+            ]
+        )
+        signal = unyt_array([2.0, 5.0], yr)
+        mass = unyt_array([1.0, 10.0], "Msun")
+        img = Image(resolution=0.1 * kpc, fov=(10, 4) * kpc)
+        img.generate_img_smoothed(signal, morphology=morph, normalisation=mass)
+
+        # Each population's own signal comes back at its centre
+        nx, ny = img.arr.shape
+        np.testing.assert_allclose(img.arr[20, ny // 2], 2.0, rtol=1e-6)
+        np.testing.assert_allclose(img.arr[nx - 20, ny // 2], 5.0, rtol=1e-6)
+
+    def test_images_normalised_by_population_property(self):
+        """An ImageCollection can be normalised by a property per filter.
+
+        Each filter's image should match the image of its own photometry
+        normalised on its own.
+        """
+        filters = FilterCollection(
+            tophat_dict={
+                "a": {"lam_min": 1000 * angstrom, "lam_max": 2000 * angstrom},
+                "b": {"lam_min": 3000 * angstrom, "lam_max": 4000 * angstrom},
+            },
+            new_lam=np.linspace(500, 5000, 100) * angstrom,
+        )
+        photometry = PhotometryCollection(
+            filters, unyt_array([[2.0, 5.0], [3.0, 7.0]], "erg/s/Hz")
+        )
+        morph = PerPopulation(
+            [
+                Gaussian2D(-3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+                Gaussian2D(3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+            ]
+        )
+        normalisations = {
+            "a": unyt_array([1.0, 10.0], "Msun"),
+            "b": unyt_array([4.0, 2.0], "Msun"),
+        }
+        imgs = ImageCollection(resolution=0.1 * kpc, fov=(10, 4) * kpc)
+        imgs.generate_imgs_smoothed(
+            photometry, morphology=morph, normalisations=normalisations
+        )
+        for ind, code in enumerate(("a", "b")):
+            img = Image(resolution=0.1 * kpc, fov=(10, 4) * kpc)
+            img.generate_img_smoothed(
+                photometry.photometry[ind],
+                morphology=morph,
+                normalisation=normalisations[code],
+            )
+            np.testing.assert_allclose(imgs[code].arr, img.arr, rtol=1e-12)
+
+    def test_unknown_profile_can_not_be_imaged(self):
+        """Imaging a profile the extension doesn't know says so.
+
+        A child changing the profile itself (here by overriding
+        compute_density_grid) no longer has a profile the extension knows.
+        """
+
+        class Custom(Sersic2D):
+            """A Sersic profile the extension won't image."""
+
+            def compute_density_grid(self, x, y):
+                """Compute the density grid.
+
+                Args:
+                    x (unyt_array): x values on a 2D grid.
+                    y (unyt_array): y values on a 2D grid.
+
+                Returns:
+                    tuple: The density grid and its normalisation.
+                """
+                return super().compute_density_grid(x, y)
+
+        # On its own or alongside a profile the extension does know
+        img = Image(resolution=0.1 * kpc, fov=(4, 3) * kpc)
+        custom = Custom(r_eff=1 * kpc)
+        with pytest.raises(exceptions.UnimplementedFunctionality):
+            img.generate_img_smoothed(
+                unyt_quantity(1.0, units="Msun"), morphology=custom
+            )
+        with pytest.raises(exceptions.UnimplementedFunctionality):
+            img.generate_img_smoothed(
+                unyt_array([1.0, 2.0], "Msun"),
+                morphology=PerPopulation([Sersic2D(r_eff=1 * kpc), custom]),
+            )
+
+    def test_images_from_morphology(self):
+        """An ImageCollection can be made straight from a morphology.
+
+        Each filter's image should be the image of its own photometry.
+        """
+        # Give a population some photometry in two top hat filters
+        filters = FilterCollection(
+            tophat_dict={
+                "a": {"lam_min": 1000 * angstrom, "lam_max": 2000 * angstrom},
+                "b": {"lam_min": 3000 * angstrom, "lam_max": 4000 * angstrom},
+            },
+            new_lam=np.linspace(500, 5000, 100) * angstrom,
+        )
+        photometry = PhotometryCollection(
+            filters, unyt_array([2.0, 3.0], "erg/s/Hz")
+        )
+        sersic = Sersic2D(r_eff=1 * kpc, sersic_index=2, ellipticity=0.3)
+        imgs = ImageCollection(resolution=0.1 * kpc, fov=(4, 3) * kpc)
+        imgs.generate_imgs_smoothed(photometry, morphology=sersic)
+
+        # Each image is the density grid times its filter's photometry
+        grid = sersic.get_density_grid(imgs.resolution, imgs.npix)
+        for code, value in zip(photometry.filter_codes, (2.0, 3.0)):
+            np.testing.assert_allclose(
+                imgs[code].arr, value * grid, rtol=1e-12
+            )
+
+    def test_cube_from_morphology(self):
+        """A SpectralCube can be made straight from a morphology.
+
+        Each population's spectrum should be spread over its own profile.
+        """
+        # Give two populations a different spectrum each
+        lam = np.linspace(1000, 2000, 5) * angstrom
+        lnu = unyt_array(np.array([np.ones(5), np.arange(5.0)]), "erg/s/Hz")
+        morph = PerPopulation(
+            [
+                Sersic2D(r_eff=1 * kpc, sersic_index=2, ellipticity=0.3),
+                Gaussian2D(0 * kpc, 0 * kpc, 1 * kpc, 2 * kpc),
+            ]
+        )
+        cube = SpectralCube(resolution=0.1 * kpc, lam=lam, fov=(4, 3) * kpc)
+        cube.generate_data_cube_smoothed(
+            Sed(lam, lnu=lnu), morphology=morph, quantity="lnu"
+        )
+
+        # The cube is each population's density grid times its spectrum
+        np.testing.assert_allclose(
+            cube.arr,
+            morph.get_weighted_density_grid(
+                cube.resolution, cube.npix, lnu.ndview
+            ),
+            rtol=1e-12,
+        )
+
+    def test_integer_signals(self):
+        """Integer signals and normalisations are imaged like floats."""
+        morph = PerPopulation(
+            [
+                Gaussian2D(-3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+                Gaussian2D(3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+            ]
+        )
+
+        # A single image with an integer signal and normalisation
+        img = Image(resolution=0.1 * kpc, fov=(10, 4) * kpc)
+        img.generate_img_smoothed(
+            unyt_array([2, 5], yr),
+            morphology=morph,
+            normalisation=unyt_array([1, 10], "Msun"),
+        )
+        nx, ny = img.arr.shape
+        np.testing.assert_allclose(img.arr[20, ny // 2], 2.0, rtol=1e-6)
+        np.testing.assert_allclose(img.arr[nx - 20, ny // 2], 5.0, rtol=1e-6)
+
+    def test_point_source_outside_the_image_warns(self):
+        """A point source beyond the field of view is lost with a warning."""
+        ps = PointSource(offset=unyt_array([100.0, 0.0], kpc))
+        with pytest.warns(RuntimeWarning, match="no light to image"):
+            grid = ps.get_density_grid(RESOLUTION, NPIX)
+        assert np.all(grid == 0)
+
+    def test_annuli_radii_converted_with_the_profile_cosmology(self):
+        """Physical annulus radii can be imaged at an angular resolution.
+
+        The radii are converted with the profile's cosmology and redshift,
+        giving the same image as angular radii.
+        """
+        sersic = Sersic2D(
+            r_eff=150 * mas,
+            x_0=0 * mas,
+            y_0=0 * mas,
+            cosmo=COSMO,
+            redshift=REDSHIFT,
+        )
+        radii = unyt_array([0.0, 1.0, np.inf], kpc)
+        kpc_per_mas = COSMO.kpc_proper_per_arcmin(REDSHIFT).to("kpc/mas")
+        radii_mas = unyt_array([0.0, 1.0 / kpc_per_mas.value, np.inf], mas)
+        signals = np.array([1.0, 2.0])
+        np.testing.assert_allclose(
+            Annuli(sersic, radii).get_weighted_density_grid(
+                20 * mas, NPIX, signals
+            ),
+            Annuli(sersic, radii_mas).get_weighted_density_grid(
+                20 * mas, NPIX, signals
+            ),
+            rtol=1e-10,
+        )
+
+    def test_cube_rejects_spectra_for_other_populations(self):
+        """A single annulus doesn't swallow the spectra of other populations.
+
+        Only spectra sharing a single profile are summed, a population
+        morphology needs a spectrum per population.
+        """
+        lam = np.linspace(1000, 2000, 5) * angstrom
+        lnu = unyt_array(np.ones((5, 5)), "erg/s/Hz")
+        annulus = Annuli(Sersic2D(r_eff=1 * kpc), unyt_array([0.0, 1.0], kpc))
+        cube = SpectralCube(resolution=0.1 * kpc, lam=lam, fov=(4, 3) * kpc)
+        with pytest.raises(exceptions.InconsistentArguments):
+            cube.generate_data_cube_smoothed(
+                Sed(lam, lnu=lnu), morphology=annulus, quantity="lnu"
+            )
+
+    def test_shared_profiles_are_imaged_once(self):
+        """Populations sharing a profile image as one with their summed signal.
+
+        Each population has a signal in two images, so the trailing axes
+        must be summed too.
+        """
+        bulge = Sersic2D(r_eff=1 * kpc, sersic_index=4)
+        disk = Sersic2D(r_eff=3 * kpc, ellipticity=0.5)
+        shared = PerPopulation([bulge, disk, bulge, bulge])
+        merged = PerPopulation([bulge, disk])
+        signals = np.arange(8.0).reshape(4, 2)
+        np.testing.assert_allclose(
+            shared.get_weighted_density_grid(RESOLUTION, NPIX, signals),
+            merged.get_weighted_density_grid(
+                RESOLUTION,
+                NPIX,
+                np.array([signals[[0, 2, 3]].sum(axis=0), signals[1]]),
+            ),
+            rtol=1e-12,
+        )
 
     def test_signal_precision_sets_image_precision(self):
         """Float32 signals give float32 images."""
@@ -1359,7 +1772,7 @@ class TestImagingExtension:
         signals = np.ones((2, 3), dtype=np.float32)
         cube = annuli.get_weighted_density_grid(RESOLUTION, NPIX, signals)
         assert cube.dtype == np.float32
-        assert cube.shape == (NPIX[1], NPIX[0], 3)
+        assert cube.shape == (NPIX[0], NPIX[1], 3)
 
     def test_empty_image(self):
         """An image with no pixels is empty."""
@@ -1396,14 +1809,15 @@ class TestImagingExtension:
         np.testing.assert_allclose(grid.sum(), 1.0)
 
     def test_nothing_in_the_field_of_view(self):
-        """A sampled profile with no light in the image gives zeros."""
+        """An annulus with no light in the image warns and is empty."""
         with pytest.warns(FutureWarning):
             annulus = Sersic2DAnnuli(
                 r_eff=1 * kpc,
                 radii=unyt_array([0.0, 1.0, 2.0, 500.0], kpc),
                 annulus=3,
             )
-        grid = annulus.get_density_grid(RESOLUTION, NPIX)
+        with pytest.warns(RuntimeWarning, match="no light to image"):
+            grid = annulus.get_density_grid(RESOLUTION, NPIX)
         assert np.all(grid == 0)
 
     def test_signal_count_must_match_populations(self):
@@ -1412,6 +1826,97 @@ class TestImagingExtension:
             Gaussian2D(0 * kpc, 0 * kpc, 1 * kpc, 1 * kpc),
             unyt_array([0.0, 1.0, np.inf], kpc),
         )
+        with pytest.raises(exceptions.InconsistentArguments):
+            annuli.get_weighted_density_grid(RESOLUTION, NPIX, np.ones(3))
+
+    def test_far_annuli_keep_their_light(self):
+        """An annulus far out in the profile still gets its light.
+
+        The fraction of a Gaussian within 30 sigma rounds to one, so the
+        light of an annulus out there has to come from the fractions beyond
+        its edges. Further out still the profile underflows to nothing, and
+        the annulus is dropped with a warning.
+        """
+        gauss = Gaussian2D(0 * kpc, 0 * kpc, 1 * kpc, 1 * kpc)
+
+        # An annulus the profile still has (a tiny amount of) light in
+        annuli = Annuli(gauss, unyt_array([0.0, 30.0, 45.0], kpc))
+        grids = annuli.get_weighted_density_grid(
+            1 * kpc, (100, 100), np.eye(2)
+        )
+        np.testing.assert_allclose(grids.sum(axis=(0, 1)), 1.0, rtol=1e-3)
+
+        # An annulus holding a tiny fraction of a resolved profile, whose
+        # pixels away from its edge must still be integrated accurately
+        wide = Gaussian2D(0 * kpc, 0 * kpc, 2 * kpc, 2 * kpc)
+        annuli = Annuli(wide, unyt_array([0.0, 12.0, np.inf], kpc))
+        grids = annuli.get_weighted_density_grid(
+            1 * kpc, (200, 200), np.eye(2)
+        )
+        np.testing.assert_allclose(grids.sum(axis=(0, 1)), 1.0, rtol=1e-3)
+
+        # An annulus the profile has no light in at all
+        annuli = Annuli(gauss, unyt_array([0.0, 45.0, 60.0], kpc))
+        with pytest.warns(RuntimeWarning, match="no light to image"):
+            grids = annuli.get_weighted_density_grid(
+                1 * kpc, (130, 130), np.eye(2)
+            )
+        assert np.all(grids[..., 1] == 0)
+
+    def test_single_population_density_grid(self):
+        """Only a morphology of one population has its own density grid."""
+        # One annulus is just the profile's light within it
+        annuli = Annuli(
+            Sersic2D(r_eff=1 * kpc), unyt_array([0.0, 1.0, np.inf], kpc)
+        )
+        grid = annuli.get_population_morphology(0).get_density_grid(
+            RESOLUTION, NPIX
+        )
+        np.testing.assert_allclose(
+            grid,
+            annuli.get_weighted_density_grid(
+                RESOLUTION, NPIX, np.array([1.0, 0.0])
+            ),
+            rtol=1e-12,
+        )
+
+        # With two we need to know how much each emits
+        with pytest.raises(exceptions.InconsistentArguments):
+            annuli.get_density_grid(RESOLUTION, NPIX)
+
+    def test_sampled_populations_need_a_signal_each(self):
+        """Sampled population morphologies reject the wrong signal count.
+
+        A profile the extension doesn't know is sampled in Python, which
+        must check the signals just as the extension does.
+        """
+
+        class Custom(Sersic2D):
+            """A Sersic profile the extension won't image."""
+
+            def compute_density_grid(self, x, y):
+                """Compute the density grid.
+
+                Args:
+                    x (unyt_array): x values on a 2D grid.
+                    y (unyt_array): y values on a 2D grid.
+
+                Returns:
+                    tuple: The density grid and its normalisation.
+                """
+                return super().compute_density_grid(x, y)
+
+        # Too many and too few signals for two populations
+        custom = Custom(r_eff=1 * kpc)
+        morph = PerPopulation([custom, Sersic2D(r_eff=1 * kpc)])
+        for nsignal in (1, 3):
+            with pytest.raises(exceptions.InconsistentArguments):
+                morph.get_weighted_density_grid(
+                    RESOLUTION, NPIX, np.ones(nsignal)
+                )
+
+        # And the same for annuli of the profile
+        annuli = Annuli(custom, unyt_array([0.0, 1.0, np.inf], kpc))
         with pytest.raises(exceptions.InconsistentArguments):
             annuli.get_weighted_density_grid(RESOLUTION, NPIX, np.ones(3))
 

@@ -24,197 +24,46 @@ import numpy as np
 import scipy.special
 from unyt import kpc, mas, unyt_array
 from unyt.dimensions import angle, length
-from unyt.exceptions import UnitConversionError
 
 from synthesizer import exceptions
+from synthesizer.imaging.image_generators import (
+    _GAUSSIAN,
+    _POINT,
+    _SERSIC,
+    _get_image_rows,
+    _make_parametric_images,
+    _new_image_row,
+    _restrict_image_row,
+)
 from synthesizer.synth_warnings import deprecation, warn
 from synthesizer.units import accepts, unit_is_compatible
 from synthesizer.utils import TableFormatter
+from synthesizer.utils.util_funcs import get_attr_unit_conversion
 
 # The number of samples per pixel along each axis used to integrate a profile
 # over each pixel (rather than sampling it at the pixel centre)
 DEFAULT_SUPERSAMPLE = 5
 
-# The relative tolerance each pixel of a parametric image is integrated to
-# (see synthesizer.imaging.extensions.parametric_image)
-IMAGE_TOLERANCE = 1e-4
 
-# The outer radius the imaging extension treats as unbounded (it can't use
-# infinities, see parametric_image.cpp)
-_UNBOUNDED = 1e300
-
-
-def _make_images(rows, signals, resolution, npix, nthreads=1, tolerance=None):
-    """Make the images of populations with the parametric imaging extension.
+def _in_units(value, units):
+    """Get the values of a quantity in a set of units.
 
     Args:
-        rows (list of np.ndarray):
-            The profile parameters of each population (see
-            _get_image_rows), in the units of the resolution.
-        signals (np.ndarray):
-            The signal of each population, with shape (npop, nsignal).
-        resolution (unyt_quantity):
-            The resolution of the grid.
-        npix (tuple, int):
-            The number of pixels in each dimension.
-        nthreads (int):
-            The number of threads to use.
-        tolerance (float):
-            The relative tolerance of each pixel's integral, defaults to
-            IMAGE_TOLERANCE.
+        value (unyt_array/unyt_quantity):
+            The quantity.
+        units (unyt.Unit):
+            The units to get the values in.
 
     Returns:
         np.ndarray:
-            The images, with shape (npix[1], npix[0], nsignal).
+            The values in the units (always a new array, so the caller is
+            free to work on it in place).
+
+    Raises:
+        UnitConversionError:
+            If the quantity can't be converted to the units.
     """
-    from synthesizer.imaging.extensions.parametric_image import (
-        make_parametric_images,
-    )
-
-    signals = np.asarray(signals)
-    if signals.dtype not in (np.float32, np.float64):
-        signals = signals.astype(np.float64)
-    # We need a signal for each population the morphology describes
-    if len(signals) != len(rows):
-        raise exceptions.InconsistentArguments(
-            f"The morphology describes {len(rows)} populations but got "
-            f"signals for {len(signals)}."
-        )
-    signals = signals.reshape(len(rows), -1)
-
-    # An image with no pixels (e.g. a field of view smaller than a pixel)
-    if npix[0] <= 0 or npix[1] <= 0:
-        return np.zeros(
-            (max(int(npix[1]), 0), max(int(npix[0]), 0), signals.shape[1]),
-            dtype=signals.dtype,
-        )
-    return make_parametric_images(
-        np.ascontiguousarray(rows, dtype=np.float64),
-        np.ascontiguousarray(signals),
-        float(resolution.value),
-        int(npix[0]),
-        int(npix[1]),
-        IMAGE_TOLERANCE if tolerance is None else tolerance,
-        nthreads,
-    )
-
-
-def _keeps_profile(morphology, name):
-    """Check a morphology's profile is the one its method was written for.
-
-    A child overriding compute_density_grid changes the profile itself, so
-    anything it inherits describing the parent's profile (its imaging
-    extension parameters or its total) no longer applies.
-
-    Args:
-        morphology (MorphologyBase):
-            The morphology.
-        name (str):
-            The name of the method describing the profile.
-
-    Returns:
-        bool:
-            Whether compute_density_grid comes from the class defining the
-            method.
-    """
-    cls = type(morphology)
-    owner = next(c for c in cls.__mro__ if name in vars(c))
-    return cls.compute_density_grid is owner.compute_density_grid
-
-
-def _get_image_rows(morphology, resolution):
-    """Get the imaging extension's profile parameters of a morphology.
-
-    Args:
-        morphology (MorphologyBase):
-            The morphology (a single profile, Annuli or PerPopulation).
-        resolution (unyt_quantity):
-            The resolution of the grid (whose units the parameters are in).
-
-    Returns:
-        list of np.ndarray or None:
-            The parameters of each population, or None if the extension
-            can't image the morphology (e.g. a custom profile).
-    """
-    if isinstance(morphology, PerPopulation):
-        rows = []
-        for morph in morphology.morphologies:
-            morph_rows = _get_image_rows(morph, resolution)
-            if morph_rows is None:
-                return None
-            rows.extend(morph_rows)
-        return rows
-    if isinstance(morphology, Annuli):
-        profile_rows = _get_image_rows(morphology.profile, resolution)
-        if profile_rows is None or len(profile_rows) != 1:
-            return None
-        if morphology.radii.units.dimensions != resolution.units.dimensions:
-            raise exceptions.InconsistentUnits(
-                f"The annulus radii ({morphology.radii.units}) are "
-                f"incompatible with the resolution ({resolution.units})."
-            )
-        radii = np.minimum(
-            morphology.radii.to(resolution.units).value, _UNBOUNDED
-        )
-        rows = []
-        for lo, hi in zip(radii[:-1], radii[1:]):
-            row = profile_rows[0].copy()
-            row[_RLO], row[_RHI] = lo, hi
-            rows.append(row)
-        return rows
-    get_params = getattr(morphology, "_get_image_params", None)
-    if get_params is None or not _keeps_profile(
-        morphology, "_get_image_params"
-    ):
-        return None
-    try:
-        return [get_params(resolution)]
-    except UnitConversionError as error:
-        raise exceptions.InconsistentUnits(
-            f"The {morphology.__class__.__name__} morphology can't be "
-            f"imaged at a resolution in {resolution.units}: {error}"
-        ) from error
-
-
-# The indices of the parameters in an imaging extension profile row (see
-# parametric_image.cpp)
-(
-    _TYPE,
-    _X0,
-    _Y0,
-    _COS,
-    _SIN,
-    _Q,
-    _SCALE,
-    _INDEX,
-    _BN,
-    _RLO,
-    _RHI,
-    _CUSP,
-    _NPARAMS,
-) = range(13)
-
-
-def _new_image_row(profile_type, x0, y0, angle=0.0, axis_ratio=1.0):
-    """Start an imaging extension profile row.
-
-    Args:
-        profile_type (int): 0 (Sersic), 1 (Gaussian) or 2 (point source).
-        x0 (float): The x coordinate of the centre.
-        y0 (float): The y coordinate of the centre.
-        angle (float): The angle of the major axis (radians).
-        axis_ratio (float): The minor to major axis ratio.
-
-    Returns:
-        np.ndarray: The row, covering the whole profile (no annulus).
-    """
-    row = np.zeros(_NPARAMS)
-    row[_TYPE] = profile_type
-    row[_X0], row[_Y0] = x0, y0
-    row[_COS], row[_SIN] = np.cos(angle), np.sin(angle)
-    row[_Q] = axis_ratio
-    row[_RHI] = _UNBOUNDED
-    return row
+    return value.ndview * get_attr_unit_conversion(value.units, units)
 
 
 class MorphologyBase(ABC):
@@ -244,13 +93,13 @@ class MorphologyBase(ABC):
         """
         bins = resolution * (np.arange(npix) - (npix - 1) / 2)
 
-        xx, yy = np.meshgrid(bins, bins)
+        xx, yy = np.meshgrid(bins, bins, indexing="ij")
 
         img = self.compute_density_grid(xx, yy)[0]
 
         plt.figure()
         plt.imshow(
-            np.log10(img),
+            np.log10(img).T,
             origin="lower",
             interpolation="nearest",
             vmin=-1,
@@ -265,6 +114,28 @@ class MorphologyBase(ABC):
         This is a place holder method to be overwritten by child classes.
         """
         pass
+
+    def _keeps_profile(self, name):
+        """Check the profile is the one one of our methods was written for.
+
+        A child overriding compute_density_grid changes the profile itself,
+        so anything it inherits describing the parent's profile (its imaging
+        extension parameters or its total) no longer applies.
+
+        Args:
+            name (str):
+                The name of the method describing the profile.
+
+        Returns:
+            bool:
+                Whether compute_density_grid comes from the class defining
+                the method.
+        """
+        # Find the class the method comes from and see whether the profile
+        # still comes from there too
+        cls = type(self)
+        owner = next(c for c in cls.__mro__ if name in vars(c))
+        return cls.compute_density_grid is owner.compute_density_grid
 
     @staticmethod
     def _get_coordinate_grids(resolution, npix, offset=(0.0, 0.0)):
@@ -281,7 +152,8 @@ class MorphologyBase(ABC):
 
         Returns:
             tuple of unyt_array:
-                The x and y coordinate of each pixel centre.
+                The x and y coordinate of each pixel centre, each with
+                shape (npix[0], npix[1]).
         """
         # Define 1D bin centres of each pixel, spaced by the resolution and
         # symmetric about the origin
@@ -292,8 +164,12 @@ class MorphologyBase(ABC):
             np.arange(npix[1]) - (npix[1] - 1) / 2 + offset[1]
         )
 
-        # Convert the 1D grid into 2D grids coordinate grids
-        xx, yy = np.meshgrid(xbin_centres, ybin_centres) * resolution.units
+        # Convert the 1D grid into 2D grids coordinate grids (with x along the
+        # first axis, as in an image)
+        xx, yy = (
+            np.meshgrid(xbin_centres, ybin_centres, indexing="ij")
+            * resolution.units
+        )
         return xx, yy
 
     @staticmethod
@@ -308,6 +184,7 @@ class MorphologyBase(ABC):
             list of tuple:
                 The (x, y) offset of each sample in units of the pixel size.
         """
+        # Spread the samples evenly across the pixel
         steps = (np.arange(supersample) + 0.5) / supersample - 0.5
         return [(dx, dy) for dx in steps for dy in steps]
 
@@ -338,7 +215,11 @@ class MorphologyBase(ABC):
         rather than pushed back into it. The profiles the parametric imaging
         extension knows (Sersic2D, Gaussian2D and PointSource) are
         integrated there to a relative tolerance of IMAGE_TOLERANCE (see
-        synthesizer.imaging.extensions.parametric_image). Any other profile
+        synthesizer.imaging.image_generators), or a few times that for
+        pixels at a cusp or straddling an annulus edge (see
+        synthesizer.imaging.extensions.parametric_image). Pixels holding
+        a negligible share of the light (less than about 1e-10 of it) aren't
+        held to this tolerance. Any other profile
         is sampled on a supersample x supersample grid within each pixel,
         and normalised by its total if it has one, otherwise to the light
         inside the field of view.
@@ -362,6 +243,7 @@ class MorphologyBase(ABC):
             np.ndarray:
                 The fraction of the light in each pixel.
         """
+        # Fall back on the default sampling
         if supersample is None:
             supersample = DEFAULT_SUPERSAMPLE
 
@@ -371,7 +253,7 @@ class MorphologyBase(ABC):
         if not kwargs and not isinstance(self, PopulationMorphology):
             rows = _get_image_rows(self, resolution)
             if rows is not None:
-                return _make_images(
+                return _make_parametric_images(
                     rows, np.ones((1, 1)), resolution, npix, nthreads
                 )[..., 0]
 
@@ -388,14 +270,61 @@ class MorphologyBase(ABC):
         # changing the profile doesn't have its parent's total)
         total = (
             self.get_total(resolution.units)
-            if not kwargs and _keeps_profile(self, "get_total")
+            if not kwargs and self._keeps_profile("get_total")
             else None
         )
         if total is None:
             # Nothing in the field of view leaves the grid empty
             total_in_fov = np.sum(density_grid)
-            return density_grid / (total_in_fov if total_in_fov > 0 else 1.0)
+            if total_in_fov <= 0:
+                warn(
+                    f"The {self.__class__.__name__} morphology has no light "
+                    "in the image at this resolution, its emission will be "
+                    "missing from it."
+                )
+                return density_grid
+            return density_grid / total_in_fov
         return density_grid * resolution.value**2 / total
+
+    def get_weighted_density_grid(self, resolution, npix, signals, nthreads=1):
+        """Get the density grid times the signal of the population.
+
+        A single morphology describes a single population, see
+        PopulationMorphology for morphologies describing several.
+
+        Args:
+            resolution (unyt_quantity):
+                The resolution of the grid.
+            npix (tuple, int):
+                The number of pixels in each dimension.
+            signals (np.ndarray):
+                The signal of the population, with shape (1, ...). Any
+                trailing axes (e.g. wavelength) are kept in the result.
+            nthreads (int):
+                The number of threads to use.
+
+        Returns:
+            np.ndarray:
+                The weighted density grid with shape (npix[0], npix[1], ...).
+
+        Raises:
+            InconsistentArguments:
+                If there are signals for more than one population.
+        """
+        # We only describe a single population
+        signals = np.asarray(signals)
+        if len(signals) != 1:
+            raise exceptions.InconsistentArguments(
+                f"{self.__class__.__name__} describes a single population "
+                f"but got signals for {len(signals)}."
+            )
+
+        # Spread the signal over the density grid
+        density = self.get_density_grid(resolution, npix, nthreads=nthreads)
+        return (
+            density.reshape(density.shape + (1,) * (signals.ndim - 1))
+            * signals[0]
+        )
 
     def __str__(self):
         """Return a summary of the morphology.
@@ -488,7 +417,13 @@ class PointSource(MorphologyBase):
 
         Returns:
             np.ndarray: The profile parameters (see _get_image_rows).
+
+        Raises:
+            InconsistentArguments:
+                If the point source has no offset in the kind of units
+                (length or angle) the resolution is in.
         """
+        # Get the offset in the kind of units the image is in
         units = resolution.units
         offset = (
             self.offset_kpc if units.dimensions == length else self.offset_mas
@@ -498,8 +433,8 @@ class PointSource(MorphologyBase):
                 f"A {units} offset must be provided to the PointSource "
                 f"morphology for a {units} grid."
             )
-        offset = offset.to(units).value
-        return _new_image_row(2, offset[0], offset[1])
+        offset = _in_units(offset, units)
+        return _new_image_row(_POINT, offset[0], offset[1])
 
     @accepts(xx=(kpc, mas), yy=(kpc, mas))
     def compute_density_grid(self, xx, yy):
@@ -532,10 +467,10 @@ class PointSource(MorphologyBase):
 
         if units == kpc and self.offset_kpc is not None:
             # find the pixel corresponding to the supplied offset
-            i = np.argmin(np.fabs(xx[0] - self.offset_kpc[0]))
-            j = np.argmin(np.fabs(yy[:, 0] - self.offset_kpc[1]))
+            i = np.argmin(np.fabs(xx[:, 0] - self.offset_kpc[0]))
+            j = np.argmin(np.fabs(yy[0] - self.offset_kpc[1]))
             # set the pixel value to 1.0
-            image[j, i] = 1.0
+            image[i, j] = 1.0
             return image, 1.0
         elif units == kpc and self.offset_kpc is None:
             raise exceptions.InconsistentArguments(
@@ -545,10 +480,10 @@ class PointSource(MorphologyBase):
 
         elif units == mas and self.offset_mas is not None:
             # find the pixel corresponding to the supplied offset
-            i = np.argmin(np.fabs(xx[0] - self.offset_mas[0]))
-            j = np.argmin(np.fabs(yy[:, 0] - self.offset_mas[1]))
+            i = np.argmin(np.fabs(xx[:, 0] - self.offset_mas[0]))
+            j = np.argmin(np.fabs(yy[0] - self.offset_mas[1]))
             # set the pixel value to 1.0
-            image[j, i] = 1.0
+            image[i, j] = 1.0
             return image, 1.0
         elif units == mas and self.offset_mas is None:
             raise exceptions.InconsistentArguments(
@@ -688,8 +623,9 @@ class Gaussian2D(MorphologyBase):
             np.ndarray:
                 The 2x2 covariance matrix.
         """
-        sx = self.stddev_x.value
-        sy = self.stddev_y.to(self.stddev_x.units).value
+        # Get both widths in the same units
+        sx = float(self.stddev_x.ndview)
+        sy = float(_in_units(self.stddev_y, self.stddev_x.units))
         return np.array(
             [[sx**2, self.rho * sx * sy], [self.rho * sx * sy, sy**2]]
         )
@@ -708,7 +644,7 @@ class Gaussian2D(MorphologyBase):
             float:
                 The total.
         """
-        return (1 * self.stddev_x.units).to(units).value ** 2
+        return get_attr_unit_conversion(self.stddev_x.units, units) ** 2
 
     def get_radius(self, x, y):
         """Get the (elliptical) radius of each point.
@@ -724,37 +660,27 @@ class Gaussian2D(MorphologyBase):
         Returns:
             unyt_array: The radius of each point.
         """
+        # Get the offset of each point from the centre (in the units of
+        # stddev_x)
         units = self.stddev_x.units
-        dx = (x - self.x_mean).to(units).value
-        dy = (y - self.y_mean).to(units).value
+        dx = _in_units(x, units)
+        dx -= _in_units(self.x_mean, units)
+        dy = _in_units(y, units)
+        dy -= _in_units(self.y_mean, units)
+
+        # Get the (squared) number of sigma each point is from the centre
         cov = self._get_covariance()
         inv_cov = np.linalg.inv(cov)
-        mahalanobis_sq = (
+        radius = (
             inv_cov[0, 0] * dx**2
             + 2 * inv_cov[0, 1] * dx * dy
             + inv_cov[1, 1] * dy**2
         )
-        sigma_major = np.sqrt(np.max(np.linalg.eigvalsh(cov)))
-        return np.sqrt(mahalanobis_sq) * sigma_major * units
 
-    def _get_ellipse(self, units):
-        """Get the centre, orientation and axis ratio of the contours.
-
-        Args:
-            units (unyt.Unit): The units of the coordinates.
-
-        Returns:
-            tuple: The centre x and y, the angle of the major axis (radians)
-                and the minor to major axis ratio.
-        """
-        eigvals, eigvecs = np.linalg.eigh(self._get_covariance())
-        major = eigvecs[:, 1]
-        return (
-            self.x_mean.to(units).value,
-            self.y_mean.to(units).value,
-            np.arctan2(major[1], major[0]),
-            np.sqrt(eigvals[0] / eigvals[1]),
-        )
+        # Scale to the semi-major axis of the contour through each point
+        np.sqrt(radius, out=radius)
+        radius *= np.sqrt(np.max(np.linalg.eigvalsh(cov)))
+        return unyt_array(radius, units)
 
     def _get_image_params(self, resolution):
         """Get the imaging extension's parameters of the profile.
@@ -765,17 +691,24 @@ class Gaussian2D(MorphologyBase):
         Returns:
             np.ndarray: The profile parameters (see _get_image_rows).
         """
+        # Get the principal axes of the contours (the major axis is last)
         units = resolution.units
-        x0, y0, angle, axis_ratio = self._get_ellipse(units)
-        eigvals = np.linalg.eigvalsh(self._get_covariance())
-        scale = (1 * self.stddev_x.units).to(units).value
-        row = _new_image_row(1, x0, y0, angle, axis_ratio)
-        row[_SCALE] = np.sqrt(eigvals[1]) * scale
+        eigvals, eigvecs = np.linalg.eigh(self._get_covariance())
+        major = eigvecs[:, 1]
 
-        # A profile narrower than a pixel is integrated in shells near its
-        # centre
-        row[_CUSP] = float(np.sqrt(eigvals[0]) * scale < resolution.value)
-        return row
+        # Describe the ellipse in the units of the image
+        # (a profile narrower than a pixel is integrated in shells near its
+        # centre)
+        scale = get_attr_unit_conversion(self.stddev_x.units, units)
+        return _new_image_row(
+            _GAUSSIAN,
+            _in_units(self.x_mean, units),
+            _in_units(self.y_mean, units),
+            np.arctan2(major[1], major[0]),
+            np.sqrt(eigvals[0] / eigvals[1]),
+            scale=np.sqrt(eigvals[1]) * scale,
+            cusp=np.sqrt(eigvals[0]) * scale < resolution.value,
+        )
 
     def get_enclosed_fraction(self, radius):
         """Get the fraction of the light within an (elliptical) radius.
@@ -786,10 +719,12 @@ class Gaussian2D(MorphologyBase):
         Returns:
             np.ndarray: The fraction of the total within each radius.
         """
+        # Get the radii in units of the major axis' sigma
         sigma_major = np.sqrt(
             np.max(np.linalg.eigvalsh(self._get_covariance()))
         )
-        r = radius.to(self.stddev_x.units).value / sigma_major
+        r = _in_units(radius, self.stddev_x.units)
+        r /= sigma_major
         return 1.0 - np.exp(-0.5 * r**2)
 
 
@@ -874,8 +809,75 @@ class Gaussian2DAnnuli(Gaussian2D):
         # passed to get_density_grid (e.g. when imaging)
         self.annulus = annulus
 
-    # The imaging extension can't apply the annulus these mask by
-    _get_image_params = None
+    @accepts(resolution=(kpc, mas))
+    def get_density_grid(self, resolution, npix, nthreads=1, annulus=None):
+        """Get the fraction of the annulus' light falling in each pixel.
+
+        The annulus is integrated over each pixel by the parametric imaging
+        extension and normalised over its own pixels, so all of its light
+        ends up in the image.
+
+        Args:
+            resolution (unyt_quantity):
+                The resolution of the grid.
+            npix (tuple, int):
+                The number of pixels in each dimension.
+            nthreads (int):
+                The number of threads to use.
+            annulus (int):
+                Index of the annulus to be used. Defaults to the annulus
+                given at instantiation.
+
+        Returns:
+            np.ndarray:
+                The fraction of the annulus' light in each pixel.
+        """
+        # Image the annulus on its own with a signal of one
+        rows = [self._get_image_params(resolution, annulus)]
+        return _make_parametric_images(
+            rows, np.ones((1, 1)), resolution, npix, nthreads
+        )[..., 0]
+
+    def _get_image_params(self, resolution, annulus=None):
+        """Get the imaging extension's parameters for an annulus.
+
+        Args:
+            resolution (unyt_quantity): The resolution of the image.
+            annulus (int): Index of the annulus to be used. Defaults to the
+                annulus given at instantiation.
+
+        Returns:
+            np.ndarray: The profile parameters (see _get_image_rows).
+
+        Raises:
+            InconsistentArguments:
+                If there is no (valid) annulus index.
+        """
+        # Fall back on the annulus given at instantiation
+        if annulus is None:
+            annulus = self.annulus
+        if annulus is None:
+            raise exceptions.InconsistentArguments(
+                "No annulus index given. Pass annulus when instantiating the "
+                "morphology or when getting the density grid."
+            )
+
+        # Ensure the annulus index is valid
+        if annulus < 0 or annulus >= self.n_annuli:
+            raise exceptions.InconsistentArguments(
+                f"Invalid annulus index: {annulus}. "
+                f"Must be between 0 and {self.n_annuli - 1}."
+            )
+
+        # Restrict the whole profile to the annulus (these annuli are
+        # normalised over their own pixels, see get_total)
+        edges = _in_units(self.radii[annulus : annulus + 2], resolution.units)
+        return _restrict_image_row(
+            super()._get_image_params(resolution),
+            edges[0],
+            edges[1],
+            image_norm=True,
+        )
 
     def get_total(self, units):
         """Annuli are normalised over their own pixels.
@@ -922,9 +924,7 @@ class Gaussian2DAnnuli(Gaussian2D):
         density_grid, _ = super().compute_density_grid(x, y)
 
         # Compute elliptical radius from (x, y)
-        dx = x - self.x_mean
-        dy = y - self.y_mean
-        radius = np.sqrt(dx**2 + dy**2)
+        radius = self.get_radius(x, y)
 
         # Get the inner and outer radii for the annulus
         inner_radius = self.radii[annulus]
@@ -938,10 +938,6 @@ class Gaussian2DAnnuli(Gaussian2D):
         # holds the mass within that annulus
         norm = np.sum(density_grid)
         if norm == 0:
-            warn(
-                f"Annulus {annulus} contains no pixel centres at this "
-                "resolution, its emission will be missing from the image."
-            )
             norm = 1.0
 
         return density_grid, norm
@@ -1179,7 +1175,13 @@ class Sersic2D(MorphologyBase):
 
         Returns:
             float: The effective radius.
+
+        Raises:
+            InconsistentArguments:
+                If the profile has no effective radius in that kind of
+                units.
         """
+        # Get the effective radius in the kind of units asked for
         r_eff = (
             self.r_eff_kpc if units.dimensions == length else self.r_eff_mas
         )
@@ -1188,7 +1190,7 @@ class Sersic2D(MorphologyBase):
                 f"A {units} effective radius must be provided to the "
                 f"Sersic2D morphology for {units} coordinates."
             )
-        return r_eff.to(units).value
+        return float(_in_units(r_eff, units))
 
     def get_total(self, units):
         """Get the integral of the profile over the whole plane.
@@ -1201,6 +1203,8 @@ class Sersic2D(MorphologyBase):
             float:
                 The total.
         """
+        # The integral of the Sersic law over the plane (e.g. Graham &
+        # Driver 2005), squashed by the axis ratio
         n = self.sersic_index
         b_n = scipy.special.gammaincinv(2 * n, 0.5)
         return (
@@ -1215,23 +1219,6 @@ class Sersic2D(MorphologyBase):
             * self._get_r_eff(units) ** 2
         )
 
-    def _get_ellipse(self, units):
-        """Get the centre, orientation and axis ratio of the contours.
-
-        Args:
-            units (unyt.Unit): The units of the coordinates.
-
-        Returns:
-            tuple: The centre x and y, the angle of the major axis (radians)
-                and the minor to major axis ratio.
-        """
-        return (
-            self.x_0.to(units).value,
-            self.y_0.to(units).value,
-            self.theta,
-            1 - self.ellipticity,
-        )
-
     def _get_image_params(self, resolution):
         """Get the imaging extension's parameters of the profile.
 
@@ -1241,17 +1228,21 @@ class Sersic2D(MorphologyBase):
         Returns:
             np.ndarray: The profile parameters (see _get_image_rows).
         """
+        # Describe the ellipse in the units of the image. The centre of a
+        # Sersic profile is a cusp (or, for n < 1, a peak much sharper than
+        # a Gaussian), so it is integrated in shells
         units = resolution.units
-        x0, y0, angle, axis_ratio = self._get_ellipse(units)
-        row = _new_image_row(0, x0, y0, angle, axis_ratio)
-        row[_SCALE] = self._get_r_eff(units)
-        row[_INDEX] = self.sersic_index
-        row[_BN] = scipy.special.gammaincinv(2 * self.sersic_index, 0.5)
-
-        # The centre of a Sersic profile is a cusp (or, for n < 1, a peak
-        # much sharper than a Gaussian), so it is integrated in shells
-        row[_CUSP] = 1.0
-        return row
+        return _new_image_row(
+            _SERSIC,
+            _in_units(self.x_0, units),
+            _in_units(self.y_0, units),
+            self.theta,
+            1 - self.ellipticity,
+            scale=self._get_r_eff(units),
+            index=self.sersic_index,
+            b_n=scipy.special.gammaincinv(2 * self.sersic_index, 0.5),
+            cusp=True,
+        )
 
     def get_enclosed_fraction(self, radius):
         """Get the fraction of the light within an (elliptical) radius.
@@ -1262,9 +1253,10 @@ class Sersic2D(MorphologyBase):
         Returns:
             np.ndarray: The fraction of the total within each radius.
         """
+        # Get the radii in units of the effective radius
         n = self.sersic_index
         b_n = scipy.special.gammaincinv(2 * n, 0.5)
-        r = radius.value / self._get_r_eff(radius.units)
+        r = radius.ndview / self._get_r_eff(radius.units)
         return scipy.special.gammainc(2 * n, b_n * r ** (1.0 / n))
 
 
@@ -1354,8 +1346,75 @@ class Sersic2DAnnuli(Sersic2D):
         # passed to get_density_grid (e.g. when imaging)
         self.annulus = annulus
 
-    # The imaging extension can't apply the annulus these mask by
-    _get_image_params = None
+    @accepts(resolution=(kpc, mas))
+    def get_density_grid(self, resolution, npix, nthreads=1, annulus=None):
+        """Get the fraction of the annulus' light falling in each pixel.
+
+        The annulus is integrated over each pixel by the parametric imaging
+        extension and normalised over its own pixels, so all of its light
+        ends up in the image.
+
+        Args:
+            resolution (unyt_quantity):
+                The resolution of the grid.
+            npix (tuple, int):
+                The number of pixels in each dimension.
+            nthreads (int):
+                The number of threads to use.
+            annulus (int):
+                Index of the annulus to be used. Defaults to the annulus
+                given at instantiation.
+
+        Returns:
+            np.ndarray:
+                The fraction of the annulus' light in each pixel.
+        """
+        # Image the annulus on its own with a signal of one
+        rows = [self._get_image_params(resolution, annulus)]
+        return _make_parametric_images(
+            rows, np.ones((1, 1)), resolution, npix, nthreads
+        )[..., 0]
+
+    def _get_image_params(self, resolution, annulus=None):
+        """Get the imaging extension's parameters for an annulus.
+
+        Args:
+            resolution (unyt_quantity): The resolution of the image.
+            annulus (int): Index of the annulus to be used. Defaults to the
+                annulus given at instantiation.
+
+        Returns:
+            np.ndarray: The profile parameters (see _get_image_rows).
+
+        Raises:
+            InconsistentArguments:
+                If there is no (valid) annulus index.
+        """
+        # Fall back on the annulus given at instantiation
+        if annulus is None:
+            annulus = self.annulus
+        if annulus is None:
+            raise exceptions.InconsistentArguments(
+                "No annulus index given. Pass annulus when instantiating the "
+                "morphology or when getting the density grid."
+            )
+
+        # Ensure the annulus index is valid
+        if annulus < 0 or annulus >= self.n_annuli:
+            raise exceptions.InconsistentArguments(
+                f"Invalid annulus index: {annulus}. "
+                f"Must be between 0 and {self.n_annuli - 1}."
+            )
+
+        # Restrict the whole profile to the annulus (these annuli are
+        # normalised over their own pixels, see get_total)
+        edges = _in_units(self.radii[annulus : annulus + 2], resolution.units)
+        return _restrict_image_row(
+            super()._get_image_params(resolution),
+            edges[0],
+            edges[1],
+            image_norm=True,
+        )
 
     def get_total(self, units):
         """Annuli are normalised over their own pixels.
@@ -1422,10 +1481,6 @@ class Sersic2DAnnuli(Sersic2D):
         # holds the mass within that annulus
         norm = np.sum(density_grid)
         if norm == 0:
-            warn(
-                f"Annulus {annulus} contains no pixel centres at this "
-                "resolution, its emission will be missing from the image."
-            )
             norm = 1.0
 
         return density_grid, norm
@@ -1446,6 +1501,10 @@ class PopulationMorphology(MorphologyBase):
     def compute_density_grid(self, *args, **kwargs):
         """Population morphologies need a signal for each population.
 
+        Args:
+            *args: Unused.
+            **kwargs: Unused.
+
         Raises:
             InconsistentArguments:
                 Always, use get_weighted_density_grid instead.
@@ -1454,6 +1513,91 @@ class PopulationMorphology(MorphologyBase):
             f"{self.__class__.__name__} describes {self.npop} populations, "
             "so it needs a signal per population. Use "
             "get_weighted_density_grid instead."
+        )
+
+    def _check_signals(self, signals):
+        """Check there is a signal for each population.
+
+        Args:
+            signals (np.ndarray):
+                The signal of each population, with shape (npop, ...).
+
+        Returns:
+            np.ndarray:
+                The signals as an array.
+
+        Raises:
+            InconsistentArguments:
+                If there isn't a signal for each population.
+        """
+        # We need a signal for each population the morphology describes
+        signals = np.asarray(signals)
+        if len(signals) != self.npop:
+            raise exceptions.InconsistentArguments(
+                f"{self.__class__.__name__} describes {self.npop} "
+                f"populations but got signals for {len(signals)}."
+            )
+        return signals
+
+    def _check_index(self, index):
+        """Check a population index, wrapping negative indices.
+
+        Args:
+            index (int):
+                The population's index (negative indices count from the
+                end).
+
+        Returns:
+            int:
+                The (non-negative) index.
+
+        Raises:
+            InconsistentArguments:
+                If there is no such population.
+        """
+        # Count negative indices from the end like a list would
+        wrapped = index + self.npop if index < 0 else index
+
+        # Make sure the population exists
+        if not 0 <= wrapped < self.npop:
+            raise exceptions.InconsistentArguments(
+                f"Population {index} doesn't exist ({self.npop} populations)."
+            )
+        return wrapped
+
+    def get_density_grid(self, resolution, npix, nthreads=1):
+        """Get the fraction of the light falling in each pixel.
+
+        Only a morphology describing a single population (e.g. one annulus
+        taken from an Annuli) has a density grid of its own.
+
+        Args:
+            resolution (unyt_quantity):
+                The resolution of the grid.
+            npix (tuple, int):
+                The number of pixels in each dimension.
+            nthreads (int):
+                The number of threads to use.
+
+        Returns:
+            np.ndarray:
+                The fraction of the light in each pixel.
+
+        Raises:
+            InconsistentArguments:
+                If the morphology describes more than one population.
+        """
+        # With several populations we need to know how much each emits
+        if self.npop != 1:
+            raise exceptions.InconsistentArguments(
+                f"{self.__class__.__name__} describes {self.npop} "
+                "populations, so it needs a signal per population. Use "
+                "get_weighted_density_grid instead."
+            )
+
+        # A single population is just its own (normalised) density grid
+        return self.get_weighted_density_grid(
+            resolution, npix, np.ones(1), nthreads=nthreads
         )
 
     @abstractmethod
@@ -1473,7 +1617,7 @@ class PopulationMorphology(MorphologyBase):
 
         Returns:
             np.ndarray:
-                The weighted density grid with shape (npix[1], npix[0], ...).
+                The weighted density grid with shape (npix[0], npix[1], ...).
         """
         pass
 
@@ -1501,16 +1645,17 @@ class PerPopulation(PopulationMorphology):
                 in population order. Nested PerPopulation morphologies are
                 flattened.
         """
+        # Collect the morphologies, flattening any nested ones
         self.morphologies = []
         for morphology in morphologies:
             if isinstance(morphology, PerPopulation):
                 self.morphologies.extend(morphology.morphologies)
             else:
                 self.morphologies.append(morphology)
+
+        # Count the populations each one describes
         self._counts = [
-            getattr(morph, "npop", 1)
-            if isinstance(morph, PopulationMorphology)
-            else 1
+            morph.npop if isinstance(morph, PopulationMorphology) else 1
             for morph in self.morphologies
         ]
         self.npop = int(np.sum(self._counts))
@@ -1525,7 +1670,15 @@ class PerPopulation(PopulationMorphology):
         Returns:
             MorphologyBase:
                 The population's morphology.
+
+        Raises:
+            InconsistentArguments:
+                If there is no such population.
         """
+        # Make sure the population exists
+        index = self._check_index(index)
+
+        # Walk the morphologies until we reach the one holding the population
         start = 0
         for morphology, count in zip(self.morphologies, self._counts):
             if index < start + count:
@@ -1533,9 +1686,6 @@ class PerPopulation(PopulationMorphology):
                     return morphology.get_population_morphology(index - start)
                 return morphology
             start += count
-        raise exceptions.InconsistentArguments(
-            f"Population {index} doesn't exist ({self.npop} populations)."
-        )
 
     def get_weighted_density_grid(self, resolution, npix, signals, nthreads=1):
         """Get the sum of each population's density grid times its signal.
@@ -1555,31 +1705,25 @@ class PerPopulation(PopulationMorphology):
 
         Returns:
             np.ndarray:
-                The weighted density grid with shape (npix[1], npix[0], ...).
+                The weighted density grid with shape (npix[0], npix[1], ...).
         """
-        signals = np.asarray(signals)
+        # Image every population at once if the extension knows them all
+        signals = self._check_signals(signals)
         rows = _get_image_rows(self, resolution)
         if rows is not None:
-            images = _make_images(rows, signals, resolution, npix, nthreads)
-            return images.reshape((npix[1], npix[0]) + signals.shape[1:])
+            return _make_parametric_images(
+                rows, signals, resolution, npix, nthreads
+            )
 
+        # Otherwise add up each morphology's populations in turn
         out = None
         start = 0
         for morphology, count in zip(self.morphologies, self._counts):
             group = signals[start : start + count]
             start += count
-            if isinstance(morphology, PopulationMorphology):
-                contribution = morphology.get_weighted_density_grid(
-                    resolution, npix, group, nthreads=nthreads
-                )
-            else:
-                density = morphology.get_density_grid(
-                    resolution, npix, nthreads=nthreads
-                )
-                contribution = (
-                    density.reshape(density.shape + (1,) * (group.ndim - 1))
-                    * group[0]
-                )
+            contribution = morphology.get_weighted_density_grid(
+                resolution, npix, group, nthreads=nthreads
+            )
             out = contribution if out is None else out + contribution
         return out
 
@@ -1611,16 +1755,26 @@ class Annuli(PopulationMorphology):
             radii (unyt_array):
                 The edges of the annuli, increasing, with one more edge than
                 there are annuli. The last may be infinite.
+
+        Raises:
+            InconsistentArguments:
+                If the profile has no radius to split by, or the radii
+                aren't at least two increasing edges.
         """
+        # We can only split a profile with a radius
         if not hasattr(profile, "get_radius"):
             raise exceptions.InconsistentArguments(
                 f"{profile.__class__.__name__} doesn't define a radius, so "
                 "it can't be split into annuli."
             )
-        if radii.size < 2 or np.any(np.diff(radii.value) <= 0):
+
+        # And need the edges of at least one annulus
+        if radii.size < 2 or np.any(np.diff(radii.ndview) <= 0):
             raise exceptions.InconsistentArguments(
                 "radii must be at least two increasing annulus edges."
             )
+
+        # Attach the profile and its annuli
         self.profile = profile
         self.radii = radii
         self.npop = radii.size - 1
@@ -1635,11 +1789,23 @@ class Annuli(PopulationMorphology):
         Returns:
             Annuli:
                 The single annulus.
+
+        Raises:
+            InconsistentArguments:
+                If there is no such annulus.
         """
+        # Make sure the annulus exists
+        index = self._check_index(index)
+
         return Annuli(self.profile, self.radii[index : index + 2])
 
     def get_weighted_density_grid(
-        self, resolution, npix, signals, supersample=None, nthreads=1
+        self,
+        resolution,
+        npix,
+        signals,
+        nthreads=1,
+        supersample=None,
     ):
         """Get the sum of each annulus' density grid times its signal.
 
@@ -1657,26 +1823,29 @@ class Annuli(PopulationMorphology):
                 The number of pixels in each dimension.
             signals (np.ndarray):
                 The signal of each annulus, with shape (npop, ...).
+            nthreads (int):
+                The number of threads to use.
             supersample (int):
                 The number of samples per pixel along each axis for profiles
                 the imaging extension doesn't know (defaults to
                 DEFAULT_SUPERSAMPLE).
-            nthreads (int):
-                The number of threads to use.
 
         Returns:
             np.ndarray:
-                The weighted density grid with shape (npix[1], npix[0], ...).
+                The weighted density grid with shape (npix[0], npix[1], ...).
         """
+        # Fall back on the default sampling
         if supersample is None:
             supersample = DEFAULT_SUPERSAMPLE
-        signals = np.asarray(signals)
+        signals = self._check_signals(signals)
         npixels = npix[0] * npix[1]
 
+        # Image every annulus at once if the extension knows the profile
         rows = _get_image_rows(self, resolution)
         if rows is not None:
-            images = _make_images(rows, signals, resolution, npix, nthreads)
-            return images.reshape((npix[1], npix[0]) + signals.shape[1:])
+            return _make_parametric_images(
+                rows, signals, resolution, npix, nthreads
+            )
 
         # Integrate the profile over the part of each pixel in each annulus
         weights = np.zeros(npixels * self.npop)
@@ -1686,9 +1855,16 @@ class Annuli(PopulationMorphology):
             xx, yy = self._get_coordinate_grids(resolution, npix, offset)
             profile, _ = self.profile.compute_density_grid(xx, yy)
             profile = np.asarray(profile).ravel()
-            radius = self.profile.get_radius(xx, yy)
-            radius = radius.to(self.radii.units).value.ravel()
-            label = np.searchsorted(self.radii.value, radius, side="right") - 1
+
+            # Find the annulus each sample falls in
+            radius = _in_units(
+                self.profile.get_radius(xx, yy), self.radii.units
+            ).ravel()
+            label = (
+                np.searchsorted(self.radii.ndview, radius, side="right") - 1
+            )
+
+            # Add the samples inside an annulus to their pixel's share of it
             inside = (label >= 0) & (label < self.npop)
             weights += np.bincount(
                 pixel[inside] * self.npop + label[inside],
@@ -1713,22 +1889,26 @@ class Annuli(PopulationMorphology):
 
         Returns:
             np.ndarray:
-                The weighted density grid with shape (npix[1], npix[0], ...).
+                The weighted density grid with shape (npix[0], npix[1], ...).
         """
+        # Annuli emitting something but covering no samples are lost
         norm = np.sum(weights, axis=0)
-        covered = norm > 0
-        if np.any(
-            ~covered & np.any(signals != 0, axis=tuple(range(1, signals.ndim)))
-        ):
+        lost = (norm <= 0) & np.any(
+            signals != 0, axis=tuple(range(1, signals.ndim))
+        )
+        if np.any(lost):
             warn(
-                f"{np.sum(~covered)} annuli don't overlap the image, their "
+                f"{np.sum(lost)} annuli don't overlap the image, their "
                 "emission will be missing from it."
             )
+
+        # Normalise each annulus' signal by its light in the image
         scale = signals / np.where(norm > 0, norm, 1.0).reshape(
             (self.npop,) + (1,) * (signals.ndim - 1)
         )
         scale[norm <= 0] = 0.0
 
         # Sum each annulus' signal over the pixels it covers
-        out = weights @ scale.reshape(self.npop, -1)
-        return out.reshape((npix[1], npix[0]) + signals.shape[1:])
+        scale = scale.reshape(self.npop, -1)
+        out = weights @ scale
+        return out.reshape((npix[0], npix[1]) + signals.shape[1:])

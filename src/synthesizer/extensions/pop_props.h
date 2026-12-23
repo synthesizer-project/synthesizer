@@ -58,7 +58,8 @@ class Populations {
   /* Constructor */
   Populations(PyObject *edges_tuple, PyArrayObject *np_masses,
               PyObject *log_flags, PyObject *bin_axes, PyObject *unit_scales,
-              PyObject *mask_obj, PyObject *prop_names, int ndim);
+              PyObject *mask_obj, PyObject *prop_names, int ndim,
+              bool need_masses = true);
 
   /**
    * @brief Get the resolved floating-point dtype of the edges and masses.
@@ -185,7 +186,7 @@ class Populations {
   /* Validate and unpack the Python inputs (the constructor's work). */
   void init_(PyObject *edges_tuple, PyArrayObject *np_masses,
              PyObject *log_flags, PyObject *bin_axes, PyObject *unit_scales,
-             PyObject *mask_obj, PyObject *prop_names);
+             PyObject *mask_obj, PyObject *prop_names, bool need_masses);
 
   /* Sum the masses over the input axes the grid doesn't have. */
   void marginalise_(int ninput);

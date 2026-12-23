@@ -334,7 +334,8 @@ class Component(ABC):
             photo_lnu (dict):
                 A dictionary of rest frame broadband luminosities.
         """
-        # Get the labels
+        # Get the labels (a single label is a list of one)
+        limit_to = [limit_to] if isinstance(limit_to, str) else limit_to
         labels = self.spectra.keys() if limit_to is None else limit_to
 
         # Loop over spectra in the component
@@ -378,7 +379,8 @@ class Component(ABC):
             dict:
                 A dictionary of fluxes in each filter in filters.
         """
-        # Get the labels
+        # Get the labels (a single label is a list of one)
+        limit_to = [limit_to] if isinstance(limit_to, str) else limit_to
         labels = self.spectra.keys() if limit_to is None else limit_to
 
         # Loop over spectra in the component
@@ -724,6 +726,16 @@ class Component(ABC):
 
         # Get the images
         for label in generate_labels:
+            # Are we missing the photometry of each population?
+            if label not in photometry_dict and per_population:
+                raise exceptions.MissingPhotometryType(
+                    f"The populations of the {self.component_type} "
+                    "component each have their own morphology, so we need "
+                    f"the photometry of each population for model {label}. "
+                    "Did you forget to use a per_population model and call "
+                    f"get_population_photo_{phot_type}?"
+                )
+
             # If label isn't in the photometry dict raise an exception
             if label not in photometry_dict:
                 available_keys = list(photometry_dict.keys())
@@ -734,6 +746,10 @@ class Component(ABC):
                     f"Available photometry keys: {available_keys}"
                 )
 
+            # Parametric images are all made together below
+            if is_param:
+                continue
+
             out_images[label] = instrument.generate_images(
                 photometry=photometry_dict[label],
                 fov=fov,
@@ -743,6 +759,21 @@ class Component(ABC):
                 nthreads=nthreads,
                 emitter=self,
                 cosmo=cosmo,
+            )
+
+        # Make the images of every parametric model in a single call, so the
+        # populations' profiles are only integrated over the pixels once
+        if is_param and len(generate_labels) > 0:
+            out_images.update(
+                instrument.generate_parametric_images(
+                    photometries={
+                        label: photometry_dict[label]
+                        for label in generate_labels
+                    },
+                    fov=fov,
+                    nthreads=nthreads,
+                    emitter=self,
+                )
             )
 
         # OK, loop over the combination labels and make those images
@@ -1106,12 +1137,22 @@ class Component(ABC):
         # Get the appropriate lines dict. A parametric component whose
         # populations each have their own morphology needs the lines of each
         # population, like a particle component.
-        if is_param and not _has_population_morphology(self):
+        per_population = is_param and _has_population_morphology(self)
+        if is_param and not per_population:
             lines_dict = self.lines
         else:
             lines_dict = self.particle_lines
 
         for label in generate_labels:
+            # Are we missing the lines of each population?
+            if label not in lines_dict and per_population:
+                raise exceptions.MissingLines(
+                    f"The populations of the {self.component_type} "
+                    "component each have their own morphology, so we need "
+                    f"the lines of each population for model {label}. Did "
+                    "you forget to use a per_population model?"
+                )
+
             if label not in lines_dict:
                 raise exceptions.MissingLines(
                     f"Lines for model {label} not found on the "
@@ -1838,7 +1879,8 @@ class Component(ABC):
                 instrument.label, None
             )
 
-        # Get the labels
+        # Get the labels (a single label is a list of one)
+        limit_to = [limit_to] if isinstance(limit_to, str) else limit_to
         labels = self.spectra.keys() if limit_to is None else limit_to
 
         # Loop over the spectra in the component and apply the instrument

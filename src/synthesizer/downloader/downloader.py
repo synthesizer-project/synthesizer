@@ -1,8 +1,8 @@
 """A module for downloading different datasets required by synthesizer.
 
 This module contains functions for downloading different datasets required by
-synthesizer. This includes the test grid data, dust emission grid from Draine
-and Li (2007) and CAMELS simulation data.
+synthesizer. This includes the test grid data, the Draine and Li dust emission
+and extinction curve grids, and CAMELS simulation data.
 
 An entry point (synthesizer-download) is provided for each dataset, allowing
 the user to download the data from the command line. Although the script can
@@ -693,16 +693,25 @@ def download_agn_test_grids(destination):
 def download_dust_grid(destination):
     """Download the Draine and Li dust grids for synthesizer.
 
+    This downloads the Draine and Li (2007) dust emission grid and the
+    extinction curve grids used by the documentation and examples. The
+    other extinction curve grids listed under DustData in the database
+    file can be downloaded individually by passing their catalogue names
+    to --dataset.
+
     Args:
         destination (str):
             The path to the destination directory.
     """
-    # Download the dust grid
-    _download("draine_li_dust_emission_grid_MW_3p1.hdf5", destination)
-    _download(
-        "dust_extcurve_draine_li_lognormal_asmall0p01_alarge0p1_apah0p001.hdf5",
-        destination,
-    )
+    for f in [
+        # The dust emission grid
+        "draine_li_dust_emission_grid_MW_3p1.hdf5",
+        # The extinction curve grids
+        "dust-extcurve-draine-li-graphite-silicate-lognormal-grid.hdf5",
+        "dust-extcurve-draine-li-graphite-silicate-mrn-bins.hdf5",
+        "dust-extcurve-draine-li-pah-lognormal-grid.hdf5",
+    ]:
+        _download(f, destination)
 
 
 def download_camels_data(destination):
@@ -772,7 +781,7 @@ def download():
         "--dust-grid",
         "-D",
         action="store_true",
-        help="Download the dust grid for the Draine & Li models",
+        help="Download the Draine & Li dust emission and extinction grids",
     )
 
     # Add the flag for processed camels data
@@ -941,7 +950,7 @@ def download():
     if all_instruments:
         download_instruments(INSTRUMENT_CACHE_DIR, AVAILABLE_INSTRUMENTS)
 
-    # Dust emission data?
+    # Dust grids?
     if dust_grid:
         download_dust_grid(dest if dest is not None else GRID_DIR)
 

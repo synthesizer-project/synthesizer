@@ -2103,19 +2103,19 @@ class Filter:
                 )
             )
 
-        if field.attrib["unit"] not in ["", "ephot"]:
+        # An effective area is the transmission curve scaled by the
+        # collecting area, flag it so we can normalise it below
+        unit = field.attrib["unit"]
+        is_effective_area = unit in ["m2", "cm2"]
+
+        if unit not in ["", "ephot"] and not is_effective_area:
             raise exceptions.SVOTransmissionHasUnits(
                 (
                     f"The SVO filter at {self.svo_url} has "
-                    f"units {field.attrib['unit']}, which should not be "
-                    "the case for a transmission curve. This "
-                    "can sometimes occur where the effective "
-                    "area is returned instead. Please check "
+                    f"units {unit}, which should not be "
+                    "the case for a transmission curve. Please check "
                     "that the filter you are querying returns "
-                    "the transmission / response. (Note that for the case "
-                    "of GALEX we provide an importable instrument that "
-                    "handles this correctly: "
-                    "`from synthesizer.instruments import GALEX`.)"
+                    "the transmission / response."
                 )
             )
 
@@ -2127,6 +2127,12 @@ class Filter:
         self.original_t = np.array(
             [float(child.findall("TD")[1].text) for child in data]
         )
+
+        # Normalise an effective area by its peak. Photometry only depends
+        # on the shape of the curve so this is equivalent to dividing by the
+        # collecting area.
+        if is_effective_area:
+            self.original_t /= self.original_t.max()
 
         # Cache the response for future use.
         try:

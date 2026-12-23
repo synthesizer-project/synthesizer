@@ -2226,7 +2226,16 @@ class TestPopulationAccessAndImaging:
 
     @staticmethod
     def _filters(test_grid):
-        """Return two top hat filters on the grid's wavelengths."""
+        """Return two top hat filters on the grid's wavelengths.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+
+        Returns:
+            FilterCollection:
+                A UV and a red top hat filter.
+        """
         return FilterCollection(
             tophat_dict={
                 "f1": {"lam_eff": 2000 * angstrom, "lam_fwhm": 400 * angstrom},
@@ -2237,7 +2246,22 @@ class TestPopulationAccessAndImaging:
 
     @staticmethod
     def _population(test_grid, sfh, tau_v, morphology=None):
-        """Return a single population with its own tau_v and morphology."""
+        """Return a single population with its own tau_v and morphology.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+            sfh (SFH.*):
+                The star formation history of the population.
+            tau_v (float):
+                The V band optical depth of the population.
+            morphology (MorphologyBase):
+                The morphology of the population, if any.
+
+        Returns:
+            Stars:
+                The population.
+        """
         return Stars(
             test_grid.log10ages,
             test_grid.metallicities,
@@ -2251,7 +2275,16 @@ class TestPopulationAccessAndImaging:
         )
 
     def _bulge_and_disk(self, test_grid):
-        """Return a bulge and a disk with different SFHs and morphologies."""
+        """Return a bulge and a disk with different SFHs and morphologies.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+
+        Returns:
+            list of Stars:
+                The bulge and the disk.
+        """
         return [
             self._population(
                 test_grid,
@@ -2269,8 +2302,41 @@ class TestPopulationAccessAndImaging:
             ),
         ]
 
+    def test_morphology_must_describe_every_population(self, test_grid):
+        """A population morphology for the wrong number of populations raises.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Three populations but only two annuli
+        stars = Stars.from_populations(
+            [
+                self._population(test_grid, SFH.Constant(max_age=1e9 * yr), 0)
+                for _ in range(3)
+            ]
+        )
+        stars.morphology = Annuli(
+            Sersic2D(r_eff=1 * kpc), unyt_array([0.0, 1.0, np.inf], kpc)
+        )
+
+        # Neither picking out a population nor combining makes sense
+        with pytest.raises(
+            exceptions.InconsistentArguments, match="describes 2 populations"
+        ):
+            stars[2]
+        with pytest.raises(
+            exceptions.InconsistentArguments, match="describes 2 populations"
+        ):
+            stars + stars
+
     def test_shared_population_morphology_is_repeated(self, test_grid):
-        """Stars sharing one Annuli combine to an Annuli for each."""
+        """Stars sharing one Annuli combine to an Annuli for each.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         annuli = Annuli(
             Sersic2D(r_eff=1 * kpc), np.array([0.0, 1.0, np.inf]) * kpc
         )
@@ -2289,7 +2355,12 @@ class TestPopulationAccessAndImaging:
         assert combined.morphology.npop == 4
 
     def test_named_access(self, test_grid):
-        """Populations can be looked up by name with their own parameters."""
+        """Populations can be looked up by name with their own parameters.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         bulge, disk = self._bulge_and_disk(test_grid)
         stars = Stars.from_populations(bulge=bulge, disk=disk)
         np.testing.assert_allclose(stars.tau_v, [0.2, 0.8])
@@ -2301,8 +2372,47 @@ class TestPopulationAccessAndImaging:
         np.testing.assert_allclose(disk.initial_mass, 1e9 * Msun)
         np.testing.assert_allclose(stars[0].tau_v, 0.2)
 
+    def test_images_of_several_models_at_once(self, test_grid):
+        """Imaging several models together matches imaging each alone.
+
+        Every model's images are made in a single call, which must give
+        each model the images it would have on its own.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        filters = self._filters(test_grid)
+        imager = Instrument("img", filters=filters, resolution=0.2 * kpc)
+        per_pop = PacmanEmission(
+            test_grid, dust_curve=Calzetti2000(), per_population=True
+        )
+        stars = Stars.from_populations(self._bulge_and_disk(test_grid))
+        stars.get_spectra(per_pop)
+        stars.get_population_photo_lnu(filters)
+
+        # Image the models together and then each on its own
+        labels = ("emergent", "incident", "intrinsic")
+        together = stars.get_images_luminosity(
+            *labels, fov=20 * kpc, instrument=imager
+        )
+        for label in labels:
+            alone = stars.get_images_luminosity(
+                label, fov=20 * kpc, instrument=imager
+            )
+            for code in filters.filter_codes:
+                np.testing.assert_allclose(
+                    together[label][code].arr, alone[code].arr, rtol=1e-12
+                )
+                assert together[label][code].units == alone[code].units
+
     def test_bulge_and_disk_images(self, test_grid):
-        """Images, cubes and line maps are the sum over the populations."""
+        """Images, cubes and line maps are the sum over the populations.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         filters = self._filters(test_grid)
         imager = Instrument("img", filters=filters, resolution=0.2 * kpc)
         ifu = Instrument(
@@ -2360,8 +2470,81 @@ class TestPopulationAccessAndImaging:
                 atol=1e-12 * expected[name].max(),
             )
 
+        # The image holds the populations' light, less the little of it
+        # falling outside the field of view
+        total = stars.population_photo_lnu["emergent"]["f1"].ndview.sum()
+        assert 0.95 * total < image.sum() < total
+
+    def test_single_annulus_images_without_population_photometry(
+        self, test_grid
+    ):
+        """One annulus taken from a Stars is imaged like any population.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        filters = self._filters(test_grid)
+        imager = Instrument("img", filters=filters, resolution=0.2 * kpc)
+        model = PacmanEmission(test_grid, dust_curve=Calzetti2000())
+        stars = Stars.from_populations(
+            [
+                self._population(
+                    test_grid, SFH.Constant(max_age=(2 + 4 * i) * 1e8 * yr), 0
+                )
+                for i in range(2)
+            ]
+        )
+        stars.morphology = Annuli(
+            Sersic2D(r_eff=3 * kpc, sersic_index=1),
+            np.array([0, 2, np.inf]) * kpc,
+        )
+
+        # The inner annulus is wholly inside the image, so with only the
+        # integrated photometry it should hold all of its light
+        inner = stars[0]
+        inner.get_spectra(model)
+        inner.get_photo_lnu(filters)
+        image = inner.get_images_luminosity(
+            "emergent", fov=30 * kpc, instrument=imager
+        )["f1"].arr
+        np.testing.assert_allclose(
+            image.sum(), inner.photo_lnu["emergent"]["f1"].value, rtol=1e-3
+        )
+
+    def test_population_morphology_needs_population_photometry(
+        self, test_grid
+    ):
+        """Imaging populations without their photometry says what to do.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        filters = self._filters(test_grid)
+        imager = Instrument("img", filters=filters, resolution=0.2 * kpc)
+        model = PacmanEmission(
+            test_grid, dust_curve=Calzetti2000(), per_population=True
+        )
+
+        # Only get the integrated photometry of a bulge and disk
+        stars = Stars.from_populations(self._bulge_and_disk(test_grid))
+        stars.get_spectra(model)
+        stars.get_photo_lnu(filters)
+        with pytest.raises(
+            exceptions.MissingPhotometryType, match="per_population"
+        ):
+            stars.get_images_luminosity(
+                "emergent", fov=20 * kpc, instrument=imager
+            )
+
     def test_annuli_images(self, test_grid):
-        """An Annuli image is the sum of each annulus imaged on its own."""
+        """An Annuli image is the sum of each annulus imaged on its own.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         filters = self._filters(test_grid)
         imager = Instrument("img", filters=filters, resolution=0.2 * kpc)
         model = PacmanEmission(
@@ -2391,7 +2574,7 @@ class TestPopulationAccessAndImaging:
         for i, population in enumerate(populations):
             population.morphology = annuli.get_population_morphology(i)
             population.get_spectra(model)
-            population.get_population_photo_lnu(filters)
+            population.get_photo_lnu(filters)
             expected += population.get_images_luminosity(
                 "emergent", fov=30 * kpc, instrument=imager
             )["f1"].arr
@@ -2411,7 +2594,12 @@ class TestPopulationAccessAndImaging:
         assert image.sum() >= lums[:-1].sum() + kept * lums[-1]
 
     def test_pipeline(self, test_grid):
-        """Multi population parametric galaxies run through a Pipeline."""
+        """Multi population parametric galaxies run through a Pipeline.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
         filters = self._filters(test_grid)
         imager = Instrument("img", filters=filters, resolution=0.5 * kpc)
         model = PacmanEmission(
@@ -2444,6 +2632,17 @@ class TestPopulationAccessAndImaging:
             direct.spectra["emergent"].lnu.value,
             rtol=1e-10,
         )
+
+        # And the images are those of the populations imaged directly
+        direct.get_population_photo_lnu(filters)
+        image = direct.get_images_luminosity(
+            "emergent", fov=20 * kpc, instrument=imager
+        )["f1"].arr
+        images = pipeline.io_buffers.images_lum["Stars"]["img"]["emergent"]
+        for galaxy_image in np.asarray(images["f1"]):
+            np.testing.assert_allclose(
+                galaxy_image, image, rtol=0, atol=1e-10 * image.max()
+            )
 
 
 class TestFromBinned:
@@ -3720,6 +3919,15 @@ class TestGridAxes:
                 lnus.append(emitter.get_spectra(model).lnu.value)
             np.testing.assert_allclose(lnus[0], lnus[1], rtol=1e-10)
 
+        # Extracting again reuses the stored weights (the masses aren't
+        # summed over the missing axis this time) and gives the same answer
+        model = IncidentEmission(test_grid)
+        np.testing.assert_allclose(
+            stars.get_spectra(model).lnu.value,
+            stars.get_spectra(model).lnu.value,
+            rtol=1e-10,
+        )
+
         # A mask on the missing axis still applies, here it only keeps the
         # upper point holding 3/4 of the mass
         unmasked = plain.get_spectra(IncidentEmission(test_grid)).lnu.value
@@ -4819,3 +5027,116 @@ class TestAxisCoverage:
             self._lnu(combined, u_grid),
             self._lnu(low, u_grid) + self._lnu(high, u_grid),
         )
+
+    def test_from_populations_keeps_union_of_axis_points(self, u_grid):
+        """The combined axis points are the union of the populations'.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+        """
+        # Make two populations with different points, one with a
+        # distribution (so its bin edges are much finer than its points)
+        low = self._stars(
+            u_grid,
+            ionisation_parameter=[1e-4, 1e-3],
+            ionisation_parameter_dist=[1.0, 1.0],
+        )
+        high = self._stars(
+            u_grid,
+            ionisation_parameter=[1e-3, 1e-2],
+            ionisation_parameter_dist=Dist.LogNormal(
+                log10mean=-2.5, sigma=0.1
+            ),
+        )
+        combined = Stars.from_populations(low=low, high=high)
+
+        # We should have the points we gave, not every distinct bin edge
+        np.testing.assert_allclose(
+            combined.ionisation_parameter, [1e-4, 1e-3, 1e-2]
+        )
+
+    @pytest.mark.parametrize("npop", [1, 3])
+    def test_plural_axis_name_matches_grid_axis(self, u_grid, npop):
+        """Bins along the plural of a grid axis' name are the same axis.
+
+        Args:
+            u_grid (Grid):
+                The grid with an ionisation parameter axis.
+            npop (int):
+                The number of populations (with 3 there is one per point,
+                so the points could be mistaken for a value per population).
+        """
+        # Make the same populations under the singular and plural names
+        points = [1e-4, 1e-3, 1e-2]
+        singular = Stars.from_populations(
+            [
+                self._stars(
+                    u_grid,
+                    ionisation_parameter=points,
+                    ionisation_parameter_dist=[1.0, 0.0, 0.0],
+                )
+                for _ in range(npop)
+            ]
+        )
+        plural = Stars.from_populations(
+            [
+                self._stars(
+                    u_grid,
+                    ionisation_parameters=points,
+                    ionisation_parameters_dist=[1.0, 0.0, 0.0],
+                )
+                for _ in range(npop)
+            ]
+        )
+
+        # They should emit exactly the same
+        np.testing.assert_allclose(
+            self._lnu(plural, u_grid), self._lnu(singular, u_grid)
+        )
+
+    def test_distribution_outside_axis_warns(self, test_grid):
+        """A distribution with weight beyond the axis points warns.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Half of this distribution is below the first point
+        with pytest.warns(RuntimeWarning, match="outside the range"):
+            self._stars(
+                test_grid,
+                slope=[-3.0, -2.0, -1.0],
+                slope_dist=Dist.Normal(-3.0, 0.3),
+            )
+
+
+def test_scale_mass_clears_stale_photometry(test_grid, filters_UVJ):
+    """Rescaling the mass drops the photometry of the unscaled spectra.
+
+    Args:
+        test_grid (Grid):
+            The test grid fixture.
+        filters_UVJ (FilterCollection):
+            The UVJ filters fixture.
+    """
+    # Make some stars with spectra and photometry (from a single label)
+    stars = Stars(
+        test_grid.log10ages,
+        test_grid.metallicities,
+        sf_hist=SFH.Constant(max_age=100 * Myr),
+        metal_dist=ZDist.DeltaConstant(metallicity=0.01),
+        initial_mass=1e9 * Msun,
+    )
+    model = IncidentEmission(test_grid)
+    stars.get_spectra(model)
+    stars.get_photo_lnu(filters_UVJ, limit_to=model.label)
+    assert model.label in stars.photo_lnu
+
+    # Scale the mass to double the luminosity in the V band
+    lum = stars.photo_lnu[model.label]["V"]
+    stars.scale_mass_by_luminosity(2 * lum, filters_UVJ["V"], model.label)
+
+    # The photometry of the unscaled spectra is gone
+    assert stars.photo_lnu == {}
+    assert stars.spectra[model.label].photo_lnu is None

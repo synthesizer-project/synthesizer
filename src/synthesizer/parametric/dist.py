@@ -22,7 +22,9 @@ Example usage:
 
 The parameters are plain numbers in the units of the axis. The points of the
 axis should span the distribution, weight below the first point goes in a bin
-from zero and weight above the last point is dropped.
+from zero (or is dropped if the first point is negative) and weight above the
+last point is dropped. A warning is raised if more than 1% of the weight is
+dropped.
 
 A parameter can also be an array, which gives one distribution per element:
 get_cdf and get_bin_weights then return an array of the parameters' shape

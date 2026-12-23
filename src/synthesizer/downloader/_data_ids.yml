@@ -14,10 +14,12 @@ TestData:
 DustData:
   draine_li_dust_emission_grid_MW_3p1.hdf5:
     dataset: draine-li-dust-emission-mw-3p1
-  dust_extcurve_draine_li_lognormal_asmall0p01_alarge0p1_apah0p001.hdf5:
-    dataset: draine-li-dust-extcurve-lognormal
-  dust_extcurve_draine_li_mrn_asmall0p01_alarge0p1_apah0p001.hdf5:
-    dataset: draine-li-dust-extcurve-mrn
+  dust-extcurve-draine-li-graphite-silicate-lognormal-grid.hdf5:
+    dataset: dust-extcurve-draine-li-graphite-silicate-lognormal-grid
+  dust-extcurve-draine-li-graphite-silicate-mrn-bins.hdf5:
+    dataset: dust-extcurve-draine-li-graphite-silicate-mrn-bins
+  dust-extcurve-draine-li-pah-lognormal-grid.hdf5:
+    dataset: dust-extcurve-draine-li-pah-lognormal-grid
 InstrumentData:
   Euclid_NISP.hdf5:
     dataset: euclid-nisp-instrument

@@ -46,18 +46,21 @@
  *                  (use the largest finite float for an open bound).
  * @param prop_names: The names of the grid axes (for error messages).
  * @param ndim_: The number of grid axes.
+ * @param need_masses: Will the masses be read? They aren't when precomputed
+ *                     weights are used, so we can skip summing them over
+ *                     the input axes the grid doesn't have.
  */
 Populations::Populations(PyObject *edges_tuple, PyArrayObject *np_masses,
                          PyObject *log_flags, PyObject *bin_axes,
                          PyObject *unit_scales, PyObject *mask_obj,
-                         PyObject *prop_names, int ndim_)
+                         PyObject *prop_names, int ndim_, bool need_masses)
     : npop(0), ndim(ndim_), ncells(0), masses_(nullptr) {
 
   tic("Populations.__init__");
 
   /* Validate and unpack the inputs (any failure sets a Python error). */
   init_(edges_tuple, np_masses, log_flags, bin_axes, unit_scales, mask_obj,
-        prop_names);
+        prop_names, need_masses);
 
   toc("Populations.__init__");
 }
@@ -86,11 +89,12 @@ Populations::Populations(PyObject *edges_tuple, PyArrayObject *np_masses,
  * @param mask_obj: The mask, a float64 array of shape (nmask, 2), or None
  *                  (see the constructor).
  * @param prop_names: The names of the grid axes (for error messages).
+ * @param need_masses: Will the masses be read? (see the constructor)
  */
 void Populations::init_(PyObject *edges_tuple, PyArrayObject *np_masses,
                         PyObject *log_flags, PyObject *bin_axes,
                         PyObject *unit_scales, PyObject *mask_obj,
-                        PyObject *prop_names) {
+                        PyObject *prop_names, bool need_masses) {
 
   /* Start with a range covering every finite value along every axis (the
    * mask, if any, narrows these below). */
@@ -378,8 +382,9 @@ void Populations::init_(PyObject *edges_tuple, PyArrayObject *np_masses,
   }
 
   /* Sum the masses over any input axes the grid doesn't have, from here on
-   * we only have the grid's axes. */
-  if (ninput > ndim) {
+   * we only have the grid's axes (nothing to do if the masses are never
+   * read). */
+  if (ninput > ndim && need_masses) {
     marginalise_(ninput);
   }
 }

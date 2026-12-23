@@ -283,9 +283,9 @@ class SVOFilterNotFound(Exception):
 class SVOTransmissionHasUnits(Exception):
     """Exception class for when an SVO filter returns units.
 
-    This should not be the case for a transmission curve. For example, where
-    the effective area is provided instead of a transmission curve, which is
-    a case we currently don't support.
+    This should not be the case for a transmission curve. The exception is an
+    effective area, which is normalised into a transmission curve instead of
+    raising this.
     """
 
     def __init__(self, *args):

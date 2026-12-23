@@ -32,7 +32,7 @@ resolution = 0.05 * kpc
 npix = (500, 500)
 x = unyt_array(np.linspace(-10, 10, npix[0]), "kpc")
 y = unyt_array(np.linspace(-10, 10, npix[1]), "kpc")
-xx, yy = np.meshgrid(x.value, y.value) * kpc
+xx, yy = np.meshgrid(x.value, y.value, indexing="ij") * kpc
 
 cosmo = FlatLambdaCDM(H0=70, Om0=0.3)
 z = 0.5
