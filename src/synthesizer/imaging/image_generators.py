@@ -1263,9 +1263,6 @@ def _generate_images_parametric_smoothed(
         ImageCollection: An image collection containing the smoothed images.
     """
     with timer("_generate_images_parametric_smoothed.setup"):
-        # Avoid cyclic imports
-        from synthesizer.imaging import Image
-
         # Get the profile of each population in the image's units
         profiles = _get_image_profiles(morphology, imgs.resolution)
         npop = profiles.shape[0]
@@ -1284,15 +1281,23 @@ def _generate_images_parametric_smoothed(
                 f"and {npop})."
             )
 
-        # Apply normalisation to original signal if needed
-        if normalisations is not None:
-            # Make sure we are working on a (floating point) copy of the
-            # signals so as not to modify the original
-            signals = signals.astype(np.result_type(signals.dtype, np.float32))
+        # Strip off the units of the signals for later
+        units = (
+            signals.units
+            if isinstance(signals, (unyt_quantity, unyt_array))
+            else None
+        )
+        signals = np.asarray(signals)
 
-            # Apply the normalisation to the corresponding signal
+        # Apply normalisation to original signal if needed. Each label's
+        # normalisation is imaged alongside the signals so the populations
+        # are only integrated over the pixels once
+        nimg = len(labels)
+        if normalisations is not None:
+            norms = np.empty(signals.shape)
             for ind, key in enumerate(labels):
-                signals[ind, :] *= normalisations[key].value
+                norms[ind, :] = normalisations[key].ndview
+            signals = np.concatenate([signals * norms, norms])
 
         # In the C++ extension we want to be dealing with (Npop, Nimg)
         # signals to make the most of cache locality, so we transpose them.
@@ -1308,12 +1313,17 @@ def _generate_images_parametric_smoothed(
         nthreads,
     )
 
+    # Normalise each image by its normalisation property's image
+    if normalisations is not None:
+        with timer("_generate_images_parametric_smoothed.normalise"):
+            imgs_arr = imgs_arr[:, :, :nimg] / imgs_arr[:, :, nimg:]
+
     # Apply units if needs be
-    if isinstance(signals, (unyt_quantity, unyt_array)):
+    if units is not None:
         with timer("_generate_images_parametric_smoothed.apply_units"):
             imgs_arr = unyt_array(
                 imgs_arr,
-                units=signals.units,
+                units=units,
             )
 
     # Store the image arrays on the image collection (this will
@@ -1321,21 +1331,6 @@ def _generate_images_parametric_smoothed(
     with timer("_generate_images_parametric_smoothed.unpack"):
         for ind, key in enumerate(labels):
             imgs[key] = imgs_arr[:, :, ind]
-
-    # Apply normalisation if needed
-    if normalisations is not None:
-        with timer("_generate_images_parametric_smoothed.normalise"):
-            for ind, key in enumerate(labels):
-                norm_img = Image(resolution=imgs.resolution, fov=imgs.fov)
-                norm_img = _generate_image_parametric_smoothed(
-                    norm_img,
-                    signal=normalisations[key],
-                    morphology=morphology,
-                    nthreads=nthreads,
-                )
-
-                # Normalise the image by the normalisation property
-                imgs[key].arr /= norm_img.arr
 
     return imgs
 

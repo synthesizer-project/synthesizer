@@ -1544,6 +1544,45 @@ class TestImagingExtension:
         np.testing.assert_allclose(img.arr[20, ny // 2], 2.0, rtol=1e-6)
         np.testing.assert_allclose(img.arr[nx - 20, ny // 2], 5.0, rtol=1e-6)
 
+    def test_images_normalised_by_population_property(self):
+        """An ImageCollection can be normalised by a property per filter.
+
+        Each filter's image should match the image of its own photometry
+        normalised on its own.
+        """
+        filters = FilterCollection(
+            tophat_dict={
+                "a": {"lam_min": 1000 * angstrom, "lam_max": 2000 * angstrom},
+                "b": {"lam_min": 3000 * angstrom, "lam_max": 4000 * angstrom},
+            },
+            new_lam=np.linspace(500, 5000, 100) * angstrom,
+        )
+        photometry = PhotometryCollection(
+            filters, unyt_array([[2.0, 5.0], [3.0, 7.0]], "erg/s/Hz")
+        )
+        morph = PerPopulation(
+            [
+                Gaussian2D(-3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+                Gaussian2D(3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+            ]
+        )
+        normalisations = {
+            "a": unyt_array([1.0, 10.0], "Msun"),
+            "b": unyt_array([4.0, 2.0], "Msun"),
+        }
+        imgs = ImageCollection(resolution=0.1 * kpc, fov=(10, 4) * kpc)
+        imgs.generate_imgs_smoothed(
+            photometry, morphology=morph, normalisations=normalisations
+        )
+        for ind, code in enumerate(("a", "b")):
+            img = Image(resolution=0.1 * kpc, fov=(10, 4) * kpc)
+            img.generate_img_smoothed(
+                photometry.photometry[ind],
+                morphology=morph,
+                normalisation=normalisations[code],
+            )
+            np.testing.assert_allclose(imgs[code].arr, img.arr, rtol=1e-12)
+
     def test_unknown_profile_can_not_be_imaged(self):
         """Imaging a profile the extension doesn't know says so.
 
