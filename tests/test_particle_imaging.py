@@ -160,6 +160,35 @@ class TestImageGeneration:
         # The signal should be conserved (to the accuracy of a 10 bin table)
         np.testing.assert_allclose(img.arr.sum(), 2.0, rtol=0.02)
 
+    @pytest.mark.parametrize("sml_in_pixels", [0.3, 0.7, 1.0, 1.2, 2.0, 5.0])
+    def test_small_kernels_conserve_signal(self, sml_in_pixels):
+        """Test kernels a pixel or so across put all their signal in pixels.
+
+        A kernel this small is integrated over each pixel with only a few
+        sample points unless the sampling follows the smoothing length, which
+        left each particle up to 2% out.
+
+        Args:
+            sml_in_pixels (float):
+                The smoothing length in units of the pixel size.
+        """
+        # Offsets spread over the positions a particle can take within a pixel
+        rng = np.random.default_rng(42)
+        offsets = rng.uniform(-0.5, 0.5, (50, 2))
+
+        # Image each offset on its own so no particle can hide another's
+        # error, as a mirrored pair since the coordinates must be centred
+        for dx, dy in offsets:
+            coords = unyt_array([[dx, dy, 0.0], [-dx, -dy, 0.0]], "kpc")
+            img = Image(resolution=1.0 * kpc, fov=32.0 * kpc)
+            img.generate_img_smoothed(
+                unyt_array([1.0, 1.0], "erg/s"),
+                coordinates=coords,
+                smoothing_lengths=unyt_array([sml_in_pixels] * 2, "kpc"),
+                kernel=Kernel().get_kernel(),
+            )
+            np.testing.assert_allclose(img.arr.sum(), 2.0, rtol=2e-3)
+
     def test_get_img_smoothed_warns_and_delegates(self, mock_particles):
         """Deprecated image wrapper should warn and still generate."""
         coords, signal, smoothing_lengths = mock_particles
@@ -2502,8 +2531,10 @@ class TestImageDtypeInheritance:
 
         # Particles near pixel edges can land one pixel over when their
         # positions are rounded to float32, so compare the total flux rather
-        # than pixel-by-pixel values.
-        assert np.isclose(img32.arr.sum(), img64.arr.sum(), rtol=1e-4)
+        # than pixel-by-pixel values. The rounding also changes how many
+        # sample points some pixels get, which moves the total by a fraction
+        # of the accuracy of the pixel integrals (about 0.1%).
+        assert np.isclose(img32.arr.sum(), img64.arr.sum(), rtol=1e-3)
 
 
 def test_smoothed_imaging_rejects_kernel_threshold():
