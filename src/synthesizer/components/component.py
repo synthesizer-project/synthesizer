@@ -746,6 +746,10 @@ class Component(ABC):
                     f"Available photometry keys: {available_keys}"
                 )
 
+            # Parametric images are all made together below
+            if is_param:
+                continue
+
             out_images[label] = instrument.generate_images(
                 photometry=photometry_dict[label],
                 fov=fov,
@@ -755,6 +759,21 @@ class Component(ABC):
                 nthreads=nthreads,
                 emitter=self,
                 cosmo=cosmo,
+            )
+
+        # Make the images of every parametric model in a single call, so the
+        # populations' profiles are only integrated over the pixels once
+        if is_param and len(generate_labels) > 0:
+            out_images.update(
+                instrument.generate_parametric_images(
+                    photometries={
+                        label: photometry_dict[label]
+                        for label in generate_labels
+                    },
+                    fov=fov,
+                    nthreads=nthreads,
+                    emitter=self,
+                )
             )
 
         # OK, loop over the combination labels and make those images

@@ -17,6 +17,7 @@ from synthesizer.imaging.image import Image
 from synthesizer.imaging.image_collection import ImageCollection
 from synthesizer.imaging.image_generators import (
     _generate_image_collection_generic,
+    _generate_parametric_image_collections,
 )
 from synthesizer.instruments.filters import FilterCollection
 from synthesizer.instruments.instrument_base import _hashable_state
@@ -301,6 +302,40 @@ class PhotometricImager(PhotometricInstrument):
             nthreads=nthreads,
             emitter=emitter,
             cosmo=cosmo,
+        )
+
+    @timed("PhotometricImager.generate_parametric_images")
+    def generate_parametric_images(
+        self,
+        photometries,
+        fov,
+        nthreads,
+        emitter,
+    ):
+        """Generate the images of several models of a parametric emitter.
+
+        Every model's photometry is imaged in a single call so the emitter's
+        populations are only integrated over the pixels once.
+
+        Args:
+            photometries (dict): The PhotometryCollection of each model,
+                keyed by model label.
+            fov (unyt_quantity/tuple, unyt_quantity): Width of the images.
+            nthreads (int): Number of threads to use.
+            emitter (Component): The parametric emitter supplying the
+                morphology.
+
+        Returns:
+            dict: The ImageCollection of each model, keyed by model label.
+        """
+        # Delegate to the shared generator so the instrument owns the public
+        # imaging entry point
+        return _generate_parametric_image_collections(
+            photometries=photometries,
+            resolution=self.resolution,
+            fov=fov,
+            morphology=emitter.morphology,
+            nthreads=nthreads,
         )
 
     @timed("PhotometricImager.apply_psf")

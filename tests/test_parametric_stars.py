@@ -2372,6 +2372,40 @@ class TestPopulationAccessAndImaging:
         np.testing.assert_allclose(disk.initial_mass, 1e9 * Msun)
         np.testing.assert_allclose(stars[0].tau_v, 0.2)
 
+    def test_images_of_several_models_at_once(self, test_grid):
+        """Imaging several models together matches imaging each alone.
+
+        Every model's images are made in a single call, which must give
+        each model the images it would have on its own.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        filters = self._filters(test_grid)
+        imager = Instrument("img", filters=filters, resolution=0.2 * kpc)
+        per_pop = PacmanEmission(
+            test_grid, dust_curve=Calzetti2000(), per_population=True
+        )
+        stars = Stars.from_populations(self._bulge_and_disk(test_grid))
+        stars.get_spectra(per_pop)
+        stars.get_population_photo_lnu(filters)
+
+        # Image the models together and then each on its own
+        labels = ("emergent", "incident", "intrinsic")
+        together = stars.get_images_luminosity(
+            *labels, fov=20 * kpc, instrument=imager
+        )
+        for label in labels:
+            alone = stars.get_images_luminosity(
+                label, fov=20 * kpc, instrument=imager
+            )
+            for code in filters.filter_codes:
+                np.testing.assert_allclose(
+                    together[label][code].arr, alone[code].arr, rtol=1e-12
+                )
+                assert together[label][code].units == alone[code].units
+
     def test_bulge_and_disk_images(self, test_grid):
         """Images, cubes and line maps are the sum over the populations.
 

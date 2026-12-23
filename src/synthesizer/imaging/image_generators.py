@@ -1335,6 +1335,74 @@ def _generate_images_parametric_smoothed(
     return imgs
 
 
+@timed("_generate_parametric_image_collections")
+def _generate_parametric_image_collections(
+    photometries,
+    resolution,
+    fov,
+    morphology,
+    nthreads,
+):
+    """Generate the image collections of several parametric models at once.
+
+    Every model's photometry is imaged in a single call so the populations'
+    profiles are only integrated over the pixels once, however many models
+    and filters there are.
+
+    Args:
+        photometries (dict):
+            The PhotometryCollection of each model, keyed by model label.
+        resolution (unyt_quantity):
+            The resolution of the images.
+        fov (unyt_quantity/tuple, unyt_quantity):
+            The width of the images.
+        morphology (MorphologyBase):
+            The morphology of the populations.
+        nthreads (int):
+            The number of threads to use when smoothing the images.
+
+    Returns:
+        dict:
+            The ImageCollection of each model, keyed by model label.
+    """
+    # Avoid cyclic imports
+    from synthesizer.imaging import ImageCollection
+
+    # Stack every model's filters into one set of signals (the photometry
+    # of every model is stored in the same units)
+    keys = [
+        (label, code)
+        for label, phot in photometries.items()
+        for code in phot.filter_codes
+    ]
+    signals = np.concatenate(
+        [
+            phot.photometry.ndview.reshape(len(phot.filter_codes), -1)
+            for phot in photometries.values()
+        ]
+    )
+    units = next(iter(photometries.values())).photometry.units
+
+    # Make every image at once
+    imgs = ImageCollection(resolution=resolution, fov=fov)
+    imgs = _generate_images_parametric_smoothed(
+        imgs=imgs,
+        signals=unyt_array(signals, units, bypass_validation=True),
+        morphology=morphology,
+        labels=[str(ind) for ind in range(len(keys))],
+        nthreads=nthreads,
+    )
+
+    # Split the images back into each model's collection
+    out = {
+        label: ImageCollection(resolution=resolution, fov=fov)
+        for label in photometries
+    }
+    for ind, (label, code) in enumerate(keys):
+        out[label][code] = imgs[str(ind)]
+    return out
+
+
 @timed("_generate_image_collection_generic")
 def _generate_image_collection_generic(
     instrument,
