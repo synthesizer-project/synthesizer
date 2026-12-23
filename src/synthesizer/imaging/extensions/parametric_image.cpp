@@ -116,16 +116,17 @@ static const int MAX_SPLITS = 256;
  * to rounding in 1 - (1 - small).
  *
  * @param a: The shape (> 0).
+ * @param gln: The log of the gamma function of the shape, lgamma(a)
+ *             (computed once per profile, lgamma isn't thread safe).
  * @param x: The argument (>= 0).
  * @param upper: Whether to return the upper function Q = 1 - P rather than
  *               the lower function P.
  * @return P(a, x), or Q(a, x) if upper.
  */
-static double incomplete_gamma(double a, double x, bool upper) {
+static double incomplete_gamma(double a, double gln, double x, bool upper) {
   /* The ends of the range need no work. */
   if (x <= 0.0) return upper ? 1.0 : 0.0;
   if (x >= UNBOUNDED) return upper ? 0.0 : 1.0;
-  const double gln = std::lgamma(a);
   if (x < a + 1.0) {
     /* Series representation. */
     double ap = a, sum = 1.0 / a, del = sum;
@@ -165,6 +166,9 @@ struct Profile {
   double x0, y0, cos, sin, q, scale, index, bn, rlo, rhi;
   bool cusp, image_norm;
 
+  /* The log of the gamma function of a Sersic profile's 2n. */
+  double lgamma_2n = 0.0;
+
   /* The profile's (unnormalised) light over the whole plane. */
   double total;
 
@@ -183,9 +187,9 @@ struct Profile {
     cusp = p[P_CUSP] != 0.0;
     image_norm = p[P_IMGNORM] != 0.0;
     if (type == SERSIC) {
-      total =
-          2.0 * M_PI * index * q * scale * scale *
-          std::exp(bn - 2.0 * index * std::log(bn) + std::lgamma(2.0 * index));
+      lgamma_2n = std::lgamma(2.0 * index);
+      total = 2.0 * M_PI * index * q * scale * scale *
+              std::exp(bn - 2.0 * index * std::log(bn) + lgamma_2n);
     } else if (type == GAUSSIAN) {
       total = 2.0 * M_PI * q * scale * scale;
     } else {
@@ -220,7 +224,7 @@ struct Profile {
     if (r <= 0.0) return beyond ? 1.0 : 0.0;
     if (r >= UNBOUNDED) return beyond ? 0.0 : 1.0;
     if (type == SERSIC) {
-      return incomplete_gamma(2.0 * index,
+      return incomplete_gamma(2.0 * index, lgamma_2n,
                               bn * std::pow(r / scale, 1.0 / index), beyond);
     }
     const double u = r / scale;
