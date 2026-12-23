@@ -1634,6 +1634,26 @@ class TestImagingExtension:
             rtol=1e-12,
         )
 
+    def test_integer_signals(self):
+        """Integer signals and normalisations are imaged like floats."""
+        morph = PerPopulation(
+            [
+                Gaussian2D(-3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+                Gaussian2D(3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+            ]
+        )
+
+        # A single image with an integer signal and normalisation
+        img = Image(resolution=0.1 * kpc, fov=(10, 4) * kpc)
+        img.generate_img_smoothed(
+            unyt_array([2, 5], yr),
+            morphology=morph,
+            normalisation=unyt_array([1, 10], "Msun"),
+        )
+        nx, ny = img.arr.shape
+        np.testing.assert_allclose(img.arr[20, ny // 2], 2.0, rtol=1e-6)
+        np.testing.assert_allclose(img.arr[nx - 20, ny // 2], 5.0, rtol=1e-6)
+
     def test_signal_precision_sets_image_precision(self):
         """Float32 signals give float32 images."""
         annuli = Annuli(

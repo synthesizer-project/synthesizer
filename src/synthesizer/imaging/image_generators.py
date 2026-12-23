@@ -1164,31 +1164,21 @@ def _generate_image_parametric_smoothed(
                 f"and {npop})."
             )
 
-        # Unpack the image properties we need
-        res = img.resolution.value
-
         # Apply normalisation to original signal if needed
         if normalisation is not None:
-            # Make sure we are working on a copy of the signal so as not to
-            # modify the original
-            signal = signal.copy()
+            # Make sure we are working on a (floating point) copy of the
+            # signal so as not to modify the original
+            signal = signal.astype(np.result_type(signal.dtype, np.float32))
             signal *= normalisation.value
 
-    # Get the (npix_x, npix_y, Nimg) array of images
-    imgs_arr = make_parametric_images(
-        np.ascontiguousarray(signal.reshape(npop, 1)),
+    # Get the (npix_x, npix_y) image (the helper handles the signal dtype)
+    img.arr = _make_parametric_images(
         profiles,
-        res,
-        img.npix[0],
-        img.npix[1],
-        npop,
-        IMAGE_TOLERANCE,
-        1,
+        signal,
+        img.resolution,
+        img.npix,
         nthreads,
     )
-
-    # Store the image array into the image object
-    img.arr = imgs_arr[:, :, 0]
     img.units = (
         signal.units
         if isinstance(signal, (unyt_quantity, unyt_array))
@@ -1271,14 +1261,11 @@ def _generate_images_parametric_smoothed(
                 f"and {npop})."
             )
 
-        # Unpack the image properties we need
-        res = imgs.resolution.value
-
         # Apply normalisation to original signal if needed
         if normalisations is not None:
-            # Make sure we are working on a copy of the signals so as not to
-            # modify the original
-            signals = signals.copy()
+            # Make sure we are working on a (floating point) copy of the
+            # signals so as not to modify the original
+            signals = signals.astype(np.result_type(signals.dtype, np.float32))
 
             # Apply the normalisation to the corresponding signal
             for ind, key in enumerate(labels):
@@ -1288,16 +1275,13 @@ def _generate_images_parametric_smoothed(
         # signals to make the most of cache locality, so we transpose them.
         signals = signals.T
 
-    # Get the (npix_x, npix_y, Nimg) array of images
-    imgs_arr = make_parametric_images(
-        np.ascontiguousarray(signals),
+    # Get the (npix_x, npix_y, Nimg) array of images (the helper handles the
+    # signal dtype)
+    imgs_arr = _make_parametric_images(
         profiles,
-        res,
-        imgs.npix[0],
-        imgs.npix[1],
-        npop,
-        IMAGE_TOLERANCE,
-        signals.shape[1],
+        signals,
+        imgs.resolution,
+        imgs.npix,
         nthreads,
     )
 
