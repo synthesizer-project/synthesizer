@@ -1654,6 +1654,21 @@ class TestImagingExtension:
         np.testing.assert_allclose(img.arr[20, ny // 2], 2.0, rtol=1e-6)
         np.testing.assert_allclose(img.arr[nx - 20, ny // 2], 5.0, rtol=1e-6)
 
+    def test_cube_rejects_spectra_for_other_populations(self):
+        """A single annulus doesn't swallow the spectra of other populations.
+
+        Only spectra sharing a single profile are summed, a population
+        morphology needs a spectrum per population.
+        """
+        lam = np.linspace(1000, 2000, 5) * angstrom
+        lnu = unyt_array(np.ones((5, 5)), "erg/s/Hz")
+        annulus = Annuli(Sersic2D(r_eff=1 * kpc), unyt_array([0.0, 1.0], kpc))
+        cube = SpectralCube(resolution=0.1 * kpc, lam=lam, fov=(4, 3) * kpc)
+        with pytest.raises(exceptions.InconsistentArguments):
+            cube.generate_data_cube_smoothed(
+                Sed(lam, lnu=lnu), morphology=annulus, quantity="lnu"
+            )
+
     def test_signal_precision_sets_image_precision(self):
         """Float32 signals give float32 images."""
         annuli = Annuli(

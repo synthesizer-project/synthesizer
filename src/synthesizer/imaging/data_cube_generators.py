@@ -423,6 +423,9 @@ def _generate_ifu_parametric_smoothed(
         SpectralCube: The smoothed IFU.
     """
     with timer("_generate_ifu_parametric_smoothed.setup"):
+        # Avoid cyclic imports
+        from synthesizer.parametric.morphology import PopulationMorphology
+
         # Sample the spectra onto the wavelength grid
         sed = _resample_sed_onto_ifu(sed, ifu, quantity)
 
@@ -449,8 +452,13 @@ def _generate_ifu_parametric_smoothed(
         npop = profiles.shape[0]
 
         # Ensure the spectra is 2D with a spectra per population (spectra of
-        # populations sharing a single morphology just sum)
-        if spectra.ndim == 2 and npop == 1:
+        # populations sharing a single profile just sum, but a population
+        # morphology must have a spectra per population)
+        if (
+            spectra.ndim == 2
+            and npop == 1
+            and not isinstance(morphology, PopulationMorphology)
+        ):
             spectra = spectra.sum(axis=0)
         spectra = spectra.reshape(-1, sed.nlam)
 
