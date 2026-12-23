@@ -88,6 +88,23 @@ class TestPointSource:
         assert np.count_nonzero(grid) == 1
         assert pytest.approx(1.0, rel=1e-6) == grid.sum()
 
+    def test_offset_lands_in_its_pixel(self):
+        """The sampled point source lands in the same pixel as the image.
+
+        The coordinate grids have x along the first axis, so the offset's
+        pixel must be found along the same axes.
+        """
+        ps = PointSource(offset=unyt_array([1.03, -2.02], kpc))
+        xx, yy = ps._get_coordinate_grids(RESOLUTION, NPIX)
+        grid, _ = ps.compute_density_grid(xx, yy)
+        np.testing.assert_array_equal(
+            np.argwhere(grid),
+            np.argwhere(ps.get_density_grid(RESOLUTION, NPIX)),
+        )
+        i, j = np.argwhere(grid)[0]
+        assert pytest.approx(1.03, abs=RESOLUTION.value) == xx[i, j].value
+        assert pytest.approx(-2.02, abs=RESOLUTION.value) == yy[i, j].value
+
     def test_offset_without_units_raises(self):
         """Initializing PointSource without units raises TypeError."""
         with pytest.raises(exceptions.MissingUnits):

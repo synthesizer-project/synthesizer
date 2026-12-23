@@ -99,7 +99,7 @@ class MorphologyBase(ABC):
 
         plt.figure()
         plt.imshow(
-            np.log10(img),
+            np.log10(img).T,
             origin="lower",
             interpolation="nearest",
             vmin=-1,
@@ -467,10 +467,10 @@ class PointSource(MorphologyBase):
 
         if units == kpc and self.offset_kpc is not None:
             # find the pixel corresponding to the supplied offset
-            i = np.argmin(np.fabs(xx[0] - self.offset_kpc[0]))
-            j = np.argmin(np.fabs(yy[:, 0] - self.offset_kpc[1]))
+            i = np.argmin(np.fabs(xx[:, 0] - self.offset_kpc[0]))
+            j = np.argmin(np.fabs(yy[0] - self.offset_kpc[1]))
             # set the pixel value to 1.0
-            image[j, i] = 1.0
+            image[i, j] = 1.0
             return image, 1.0
         elif units == kpc and self.offset_kpc is None:
             raise exceptions.InconsistentArguments(
@@ -480,10 +480,10 @@ class PointSource(MorphologyBase):
 
         elif units == mas and self.offset_mas is not None:
             # find the pixel corresponding to the supplied offset
-            i = np.argmin(np.fabs(xx[0] - self.offset_mas[0]))
-            j = np.argmin(np.fabs(yy[:, 0] - self.offset_mas[1]))
+            i = np.argmin(np.fabs(xx[:, 0] - self.offset_mas[0]))
+            j = np.argmin(np.fabs(yy[0] - self.offset_mas[1]))
             # set the pixel value to 1.0
-            image[j, i] = 1.0
+            image[i, j] = 1.0
             return image, 1.0
         elif units == mas and self.offset_mas is None:
             raise exceptions.InconsistentArguments(
