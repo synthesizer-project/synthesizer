@@ -1970,6 +1970,7 @@ class Sed:
         from synthesizer.emission_models.transformers.dust_attenuation import (
             AttenuationLaw,
         )
+        from synthesizer.emission_models.utils import get_row_params
 
         # Ensure we have a dust curve
         if dust_curve is None:
@@ -2030,6 +2031,7 @@ class Sed:
             and tau_v.shape[0] == self._lnu.shape[0]
             and type(dust_curve).get_transmission
             is AttenuationLaw.get_transmission
+            and len(get_row_params(dust_curve_kwargs)) == 0
         ):
             # Ask the dust law for just the wavelength part of the attenuation
             # so the kernel can combine it with tau_v on the fly. The curve is

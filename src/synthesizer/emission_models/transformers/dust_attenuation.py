@@ -43,6 +43,7 @@ from unyt import (
 
 from synthesizer import exceptions
 from synthesizer.emission_models.transformers.transformer import Transformer
+from synthesizer.emission_models.utils import evaluate_per_row
 from synthesizer.extensions.particle_spectra import compute_particle_seds
 from synthesizer.grid import Grid
 from synthesizer.synth_warnings import warn
@@ -155,16 +156,18 @@ class AttenuationLaw(Transformer):
             np.ndarray of float:
                 The transmission at each wavelength. Either (lam.size,) in
                 shape for singular tau_v values or (tau_v.size, lam.size)
-                tau_v is an array.
+                if tau_v is an array (or any other parameter holds one value
+                per row, see get_row_params).
         """
         # Get the optical depth at each wavelength, from a curve carrying any
-        # parameters which were defined on the model or emitter
-        tau_x_v = self._with_params(**dust_curve_kwargs).get_tau(lam)
+        # parameters which were defined on the model or emitter (with a
+        # leading row axis if any hold one value per row)
+        tau_x_v = self._get_tau_with_params(lam, **dust_curve_kwargs)
 
         # Include the V band optical depth in the exponent
         # For a scalar we can just multiply but for an array we need to
         # broadcast
-        if np.isscalar(tau_v):
+        if np.isscalar(tau_v) or np.ndim(tau_v) == 0:
             exponent = tau_v * tau_x_v
         else:
             if np.ndim(lam) == 0:
@@ -173,6 +176,29 @@ class AttenuationLaw(Transformer):
                 exponent = tau_v[:, None] * tau_x_v
 
         return np.exp(-exponent)
+
+    def _get_tau_with_params(self, lam, **params):
+        """Compute the V-band normalised optical depth with some parameters.
+
+        Parameters holding one value per row (see get_row_params) give one
+        curve per row, evaluated once for each distinct set of values.
+
+        Args:
+            lam (np.ndarray of float):
+                The wavelengths (with units) at which to calculate the
+                optical depth.
+            **params (dict):
+                The parameters defined on the model or emitter.
+
+        Returns:
+            np.ndarray of float:
+                The optical depth relative to the V band, with shape
+                lam.shape, or (n_rows, *lam.shape) if any parameter holds
+                one value per row.
+        """
+        return evaluate_per_row(
+            params, lambda **row: self._with_params(**row).get_tau(lam)
+        )
 
     @accepts(lam=angstrom)
     def get_extinction_curve(self, lam, **dust_curve_kwargs):
@@ -201,13 +227,14 @@ class AttenuationLaw(Transformer):
         Returns:
             np.ndarray of float:
                 The normalised extinction curve ``tau(lambda)/tau(V)``
-                with shape ``lam.shape``.
+                with shape ``lam.shape``, or ``(n_rows, *lam.shape)`` if any
+                parameter holds one value per row (see get_row_params).
         """
         # The heavy lifting still lives in get_tau; this helper just gives
         # callers a clearer, attenuation-specific entry point. Any dynamically
         # set parameters are applied to a copy, leaving this curve alone for
         # anything else using it.
-        return self._with_params(**dust_curve_kwargs).get_tau(lam)
+        return self._get_tau_with_params(lam, **dust_curve_kwargs)
 
     def _check_required_params(self):
         """Set up the required parameters for the transformer.

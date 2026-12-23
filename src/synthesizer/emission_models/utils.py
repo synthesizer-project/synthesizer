@@ -263,6 +263,88 @@ def _finalize_param_value(
     return value
 
 
+def get_row_params(params):
+    """Find the parameters holding one value per row.
+
+    Transformer and generator parameters are single values, so an array of
+    several values (e.g. one per population or particle) holds one value per
+    row of the emission.
+
+    Args:
+        params (dict):
+            The parameters.
+
+    Returns:
+        dict:
+            The parameters holding one value per row (empty if none).
+
+    Raises:
+        InconsistentArguments:
+            If the parameters hold different numbers of values.
+    """
+    rows = {
+        key: value
+        for key, value in params.items()
+        if not isinstance(value, str) and np.size(value) > 1
+    }
+    sizes = {key: np.size(value) for key, value in rows.items()}
+    if len(set(sizes.values())) > 1:
+        raise exceptions.InconsistentArguments(
+            "Parameters with one value per row must all have the same "
+            f"number of values, got {sizes}."
+        )
+    return rows
+
+
+def evaluate_per_row(params, func):
+    """Evaluate a function of single parameter values for each row.
+
+    If any parameter holds one value per row (see get_row_params) the
+    function is called once for each distinct set of values and the results
+    are stacked along a new leading row axis. Otherwise it is called once
+    with the parameters as they are.
+
+    Args:
+        params (dict):
+            The parameters, passed to func as keyword arguments.
+        func (callable):
+            The function to evaluate, returning an array.
+
+    Returns:
+        np.ndarray:
+            The result of func, with a leading row axis if any parameter
+            holds one value per row.
+    """
+    rows = get_row_params(params)
+    if len(rows) == 0:
+        return func(**params)
+
+    # Find the distinct sets of per row values
+    fixed = {key: value for key, value in params.items() if key not in rows}
+    values = np.column_stack(
+        [
+            np.ravel(np.asarray(getattr(value, "value", value), np.float64))
+            for value in rows.values()
+        ]
+    )
+    _, first, inverse = np.unique(
+        values, axis=0, return_index=True, return_inverse=True
+    )
+    inverse = np.ravel(inverse)
+
+    # Evaluate each distinct set (indexing the original arrays keeps any
+    # units)
+    out = None
+    for index, row in enumerate(first):
+        result = np.asarray(
+            func(**fixed, **{key: value[row] for key, value in rows.items()})
+        )
+        if out is None:
+            out = np.empty((values.shape[0], *result.shape), result.dtype)
+        out[inverse == index] = result
+    return out
+
+
 def get_emission_label(emission):
     """Return the emission dictionary key for an emission.
 

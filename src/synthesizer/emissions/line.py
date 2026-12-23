@@ -1404,6 +1404,7 @@ class LineCollection:
         from synthesizer.emission_models.transformers.dust_attenuation import (
             AttenuationLaw,
         )
+        from synthesizer.emission_models.utils import get_row_params
 
         # Ensure we have a dust curve to apply
         if dust_curve is None:
@@ -1464,6 +1465,7 @@ class LineCollection:
             and tau_v.shape[0] == self._luminosity.shape[0]
             and type(dust_curve).get_transmission
             is AttenuationLaw.get_transmission
+            and len(get_row_params(dust_curve_kwargs)) == 0
         ):
             # Pull out just the wavelength-dependent extinction curve once and
             # reuse it for both luminosity and continuum. The curve is
