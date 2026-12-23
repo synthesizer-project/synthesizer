@@ -16,7 +16,7 @@ user.
 from copy import deepcopy
 
 import numpy as np
-from unyt import unyt_array, unyt_quantity
+from unyt import kpc, unyt_array, unyt_quantity
 from unyt.exceptions import UnitConversionError
 
 from synthesizer import exceptions
@@ -192,14 +192,26 @@ def _get_image_rows(morphology, resolution):
         if profile_rows is None or len(profile_rows) != 1:
             return None
 
+        # Convert the edges between physical and angular with the profile's
+        # cosmology and redshift if the image needs the other
+        radii = morphology.radii
+        if radii.units.dimensions != resolution.units.dimensions:
+            cosmo = getattr(morphology.profile, "cosmo", None)
+            redshift = getattr(morphology.profile, "redshift", None)
+            if cosmo is None or redshift is None:
+                raise exceptions.InconsistentUnits(
+                    f"The annulus radii ({radii.units}) are incompatible "
+                    f"with the resolution ({resolution.units}) and the "
+                    "profile has no cosmology and redshift to convert them."
+                )
+            if unit_is_compatible(radii, kpc):
+                radii = spatial_to_angular_at_z(radii, cosmo, redshift)
+            else:
+                radii = angular_to_spatial_at_z(radii, cosmo, redshift)
+
         # Get the edges in the units of the image
-        if morphology.radii.units.dimensions != resolution.units.dimensions:
-            raise exceptions.InconsistentUnits(
-                f"The annulus radii ({morphology.radii.units}) are "
-                f"incompatible with the resolution ({resolution.units})."
-            )
-        radii = morphology.radii.ndview * get_attr_unit_conversion(
-            morphology.radii.units, resolution.units
+        radii = radii.ndview * get_attr_unit_conversion(
+            radii.units, resolution.units
         )
 
         # Restrict the profile to each annulus in turn

@@ -1661,6 +1661,33 @@ class TestImagingExtension:
             grid = ps.get_density_grid(RESOLUTION, NPIX)
         assert np.all(grid == 0)
 
+    def test_annuli_radii_converted_with_the_profile_cosmology(self):
+        """Physical annulus radii can be imaged at an angular resolution.
+
+        The radii are converted with the profile's cosmology and redshift,
+        giving the same image as angular radii.
+        """
+        sersic = Sersic2D(
+            r_eff=150 * mas,
+            x_0=0 * mas,
+            y_0=0 * mas,
+            cosmo=COSMO,
+            redshift=REDSHIFT,
+        )
+        radii = unyt_array([0.0, 1.0, np.inf], kpc)
+        kpc_per_mas = COSMO.kpc_proper_per_arcmin(REDSHIFT).to("kpc/mas")
+        radii_mas = unyt_array([0.0, 1.0 / kpc_per_mas.value, np.inf], mas)
+        signals = np.array([1.0, 2.0])
+        np.testing.assert_allclose(
+            Annuli(sersic, radii).get_weighted_density_grid(
+                20 * mas, NPIX, signals
+            ),
+            Annuli(sersic, radii_mas).get_weighted_density_grid(
+                20 * mas, NPIX, signals
+            ),
+            rtol=1e-10,
+        )
+
     def test_cube_rejects_spectra_for_other_populations(self):
         """A single annulus doesn't swallow the spectra of other populations.
 
