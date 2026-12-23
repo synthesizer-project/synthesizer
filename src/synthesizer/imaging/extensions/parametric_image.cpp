@@ -764,8 +764,8 @@ static int populate_parametric_images_parallel(
   std::vector<double> centres((size_t)(npix_x + 4) * (npix_y + 4));
   std::vector<double> weights((size_t)npix_x * npix_y);
 
-  /* The number of populations emitting something whose profile has no light
-   * within their annulus. */
+  /* The number of populations emitting something with no light in the
+   * image. */
   int nlost = 0;
 
   /* Add each population to the images in turn. */
@@ -803,25 +803,24 @@ static int populate_parametric_images_parallel(
       }
     }
 
-    /* Does this population put all of its signal in the image? If so we
-     * normalise by its light within the image (and it is lost if it has
-     * none there). */
-    double scale = 1.0;
-    if (prof.image_norm) {
-      double total = 0.0;
+    /* How much of this population's light lands in the image? If none
+     * does it is lost (e.g. it lies entirely outside the image). */
+    double total = 0.0;
 #pragma omp parallel for num_threads(nthreads) schedule(static) \
     reduction(+ : total)
-      for (int i = 0; i < npix_x; i++) {
-        total += sum_pixel_row(weights, i, npix_y);
-      }
-      if (!(total > 0.0)) {
-        if (std::any_of(sig, sig + nimgs, [](SigReal v) { return v != 0; })) {
-          nlost++;
-        }
-        continue;
-      }
-      scale = 1.0 / total;
+    for (int i = 0; i < npix_x; i++) {
+      total += sum_pixel_row(weights, i, npix_y);
     }
+    if (!(total > 0.0)) {
+      if (std::any_of(sig, sig + nimgs, [](SigReal v) { return v != 0; })) {
+        nlost++;
+      }
+      continue;
+    }
+
+    /* Does this population put all of its signal in the image? If so we
+     * normalise by its light within the image. */
+    const double scale = prof.image_norm ? 1.0 / total : 1.0;
 
     /* Add this population's light times its signal to every image. */
 #pragma omp parallel for num_threads(nthreads) schedule(static)
@@ -865,8 +864,8 @@ static int populate_parametric_images_serial(
   std::vector<double> centres((size_t)(npix_x + 4) * (npix_y + 4));
   std::vector<double> weights((size_t)npix_x * npix_y);
 
-  /* The number of populations emitting something whose profile has no light
-   * within their annulus. */
+  /* The number of populations emitting something with no light in the
+   * image. */
   int nlost = 0;
 
   /* Add each population to the images in turn. */
@@ -901,23 +900,22 @@ static int populate_parametric_images_serial(
       }
     }
 
-    /* Does this population put all of its signal in the image? If so we
-     * normalise by its light within the image (and it is lost if it has
-     * none there). */
-    double scale = 1.0;
-    if (prof.image_norm) {
-      double total = 0.0;
-      for (int i = 0; i < npix_x; i++) {
-        total += sum_pixel_row(weights, i, npix_y);
-      }
-      if (!(total > 0.0)) {
-        if (std::any_of(sig, sig + nimgs, [](SigReal v) { return v != 0; })) {
-          nlost++;
-        }
-        continue;
-      }
-      scale = 1.0 / total;
+    /* How much of this population's light lands in the image? If none
+     * does it is lost (e.g. it lies entirely outside the image). */
+    double total = 0.0;
+    for (int i = 0; i < npix_x; i++) {
+      total += sum_pixel_row(weights, i, npix_y);
     }
+    if (!(total > 0.0)) {
+      if (std::any_of(sig, sig + nimgs, [](SigReal v) { return v != 0; })) {
+        nlost++;
+      }
+      continue;
+    }
+
+    /* Does this population put all of its signal in the image? If so we
+     * normalise by its light within the image. */
+    const double scale = prof.image_norm ? 1.0 / total : 1.0;
 
     /* Add this population's light times its signal to every image. */
     for (int i = 0; i < npix_x; i++) {

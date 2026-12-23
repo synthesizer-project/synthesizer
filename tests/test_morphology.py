@@ -1654,6 +1654,13 @@ class TestImagingExtension:
         np.testing.assert_allclose(img.arr[20, ny // 2], 2.0, rtol=1e-6)
         np.testing.assert_allclose(img.arr[nx - 20, ny // 2], 5.0, rtol=1e-6)
 
+    def test_point_source_outside_the_image_warns(self):
+        """A point source beyond the field of view is lost with a warning."""
+        ps = PointSource(offset=unyt_array([100.0, 0.0], kpc))
+        with pytest.warns(RuntimeWarning, match="no light to image"):
+            grid = ps.get_density_grid(RESOLUTION, NPIX)
+        assert np.all(grid == 0)
+
     def test_cube_rejects_spectra_for_other_populations(self):
         """A single annulus doesn't swallow the spectra of other populations.
 
