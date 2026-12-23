@@ -12,6 +12,7 @@ from synthesizer.emission_models.base_model import EmissionModel
 from synthesizer.emission_models.generators.dust.dust_emission_base import (
     DustEmission,
     optically_thin_luminosity,
+    sed_from_internal_units,
 )
 from synthesizer.emissions import LineCollection, Sed
 from synthesizer.units import accepts
@@ -102,6 +103,41 @@ class Blackbody(DustEmission):
 
         return f"Blackbody({', '.join(parts)})"
 
+    def _emission_per_luminosity(self, nu, redshift, lam=None, *, temperature):
+        """Get the emission per unit scaling luminosity for one parameter set.
+
+        Args:
+            nu (unyt_array):
+                The frequencies at which to evaluate the emission.
+            redshift (float):
+                The redshift for any CMB heating.
+            lam (unyt_array):
+                The wavelengths of nu when generating spectra, whose values
+                are then in the internal units of a Sed, or None for lines.
+            temperature (unyt_quantity):
+                The temperature of the blackbody.
+
+        Returns:
+            np.ndarray:
+                The emission normalised to unit luminosity over all
+                frequencies, times any CMB heating factor.
+        """
+        # Account for CMB heating
+        cmb_factor, temperature = self.apply_cmb_heating(
+            temperature=temperature,
+            emissivity=1.0,  # Blackbody emissivity=1
+            redshift=redshift,
+        )
+
+        # Compute the blackbody function (in a Sed's internal units for
+        # spectra) normalised to unit luminosity over all frequencies
+        lnu = planck(nu, temperature)
+        if lam is not None:
+            lnu = Sed(lam=lam, lnu=lnu)._lnu
+        lnu = lnu / optically_thin_luminosity(temperature)
+
+        return np.asarray(lnu) * cmb_factor
+
     @accepts(lams=angstrom)
     @timed("Blackbody._generate_spectra")
     @verify_out_precision()
@@ -147,43 +183,16 @@ class Blackbody(DustEmission):
         # Get the required parameters
         params = self._extract_params(model, emitter)
 
-        # Unpack the temperature
-        temperature = params["temperature"]
-
-        # Define frequencies
+        # Get the emission per unit luminosity (one row each if a parameter
+        # holds one value per population or particle)
         nu = (c / lams).to(Hz)
+        lnu = self._get_normalised_emission(params, nu, redshift, lam=lams)
 
-        # Account for CMB heating
-        cmb_factor, temperature = self.apply_cmb_heating(
-            temperature=temperature,
-            emissivity=1.0,  # Blackbody emissivity=1
-            redshift=redshift,
-        )
-
-        # Compute the planck function
-        lnu = planck(nu, temperature)
-
-        # Create an SED object for convenience
-        sed = Sed(lam=lams, lnu=lnu)
-
-        # Get the bolometric luminosity over all frequencies
-        bol_lum = optically_thin_luminosity(temperature)
-
-        # Normalise the blackbody spectrum
-        sed._lnu /= bol_lum
-        lnu = sed._lnu
-
-        # Get the scaling we will need
+        # Scale it by the luminosity it reprocesses, at the output precision
         scaling = self.get_scaling(emitter, model, emissions)
-
-        # Scale the normalised emission, at the output precision
-        sed._lnu = self.get_scaled_emission(
-            lnu,
-            scaling,
-            emitter,
-            model,
-            out_dtype,
-            cmb_factor,
+        sed = sed_from_internal_units(
+            lams,
+            self.get_scaled_emission(lnu, scaling, emitter, model, out_dtype),
         )
 
         return sed
@@ -242,40 +251,14 @@ class Blackbody(DustEmission):
         # Get the required parameters
         params = self._extract_params(model, emitter)
 
-        # Unpack the temperature
-        temperature = params["temperature"]
-
-        # Define frequencies
+        # Get the emission per unit luminosity at the line wavelengths (one
+        # row each if a parameter holds one value per population or particle)
         nu = (c / line_lams).to(Hz)
+        lnu = self._get_normalised_emission(params, nu, redshift)
 
-        # Account for CMB heating
-        cmb_factor, temperature = self.apply_cmb_heating(
-            temperature=temperature,
-            emissivity=1.0,  # Blackbody emissivity=1
-            redshift=redshift,
-        )
-
-        # Compute the planck function
-        lnu = planck(nu, temperature)
-
-        # Get the bolometric luminosity over all frequencies
-        bol_lum = optically_thin_luminosity(temperature)
-
-        # Normalise the blackbody spectrum
-        lnu /= bol_lum
-
-        # Normalise the spectrum and apply scaling with proper unit handling
+        # Scale it by the luminosity it reprocesses, at the output precision
         scaling = self.get_scaling(emitter, model, spectra)
-
-        # Scale the normalised emission, at the output precision
-        lnu = self.get_scaled_emission(
-            lnu,
-            scaling,
-            emitter,
-            model,
-            out_dtype,
-            cmb_factor,
-        )
+        lnu = self.get_scaled_emission(lnu, scaling, emitter, model, out_dtype)
 
         # OK, now we have used the Sed magic lets return the LineCollection
         # the outside world expects. Note that the line luminosities are

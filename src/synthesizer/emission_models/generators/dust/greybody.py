@@ -22,6 +22,7 @@ from synthesizer.emission_models.generators.dust.dust_emission_base import (
     DustEmission,
     integrate_over_all_frequencies,
     optically_thin_luminosity,
+    sed_from_internal_units,
 )
 from synthesizer.emissions import LineCollection, Sed
 from synthesizer.units import accepts
@@ -199,6 +200,45 @@ class Greybody(DustEmission):
             lambda nu: self._lnu(nu, temperature, emissivity), temperature
         )
 
+    def _emission_per_luminosity(
+        self, nu, redshift, lam=None, *, temperature, emissivity
+    ):
+        """Get the emission per unit scaling luminosity for one parameter set.
+
+        Args:
+            nu (unyt_array):
+                The frequencies at which to evaluate the emission.
+            redshift (float):
+                The redshift for any CMB heating.
+            lam (unyt_array):
+                The wavelengths of nu when generating spectra, whose values
+                are then in the internal units of a Sed, or None for lines.
+            temperature (unyt_quantity):
+                The temperature of the greybody.
+            emissivity (float):
+                The emissivity of the greybody.
+
+        Returns:
+            np.ndarray:
+                The emission normalised to unit luminosity over all
+                frequencies, times any CMB heating factor.
+        """
+        # Account for CMB heating
+        cmb_factor, temperature = self.apply_cmb_heating(
+            temperature=temperature,
+            emissivity=emissivity,
+            redshift=redshift,
+        )
+
+        # Compute the greybody function (in a Sed's internal units for
+        # spectra) normalised to unit luminosity over all frequencies
+        lnu = self._lnu(nu, temperature, emissivity)
+        if lam is not None:
+            lnu = Sed(lam=lam, lnu=lnu)._lnu
+        lnu = lnu / self._bolometric_luminosity(temperature, emissivity)
+
+        return np.asarray(lnu) * cmb_factor
+
     @accepts(lams=angstrom)
     @timed("Greybody._generate_spectra")
     @verify_out_precision()
@@ -244,44 +284,16 @@ class Greybody(DustEmission):
         # Get the required parameters
         params = self._extract_params(model, emitter)
 
-        # Unpack the parameters
-        temperature = params["temperature"]
-        emissivity = params["emissivity"]
-
-        # Define frequencies
+        # Get the emission per unit luminosity (one row each if a parameter
+        # holds one value per population or particle)
         nu = (c / lams).to(Hz)
+        lnu = self._get_normalised_emission(params, nu, redshift, lam=lams)
 
-        # Account for CMB heating
-        cmb_factor, temperature = self.apply_cmb_heating(
-            temperature=temperature,
-            emissivity=emissivity,
-            redshift=redshift,
-        )
-
-        # Compute the greybody function
-        lnu = self._lnu(nu, temperature, emissivity)
-
-        # Create an SED object for convenience
-        sed = Sed(lam=lams, lnu=lnu)
-
-        # Get the bolometric luminosity over all frequencies
-        bol_lum = self._bolometric_luminosity(temperature, emissivity)
-
-        # Normalise the greybody spectrum
-        sed._lnu /= bol_lum
-        lnu = sed._lnu
-
-        # Get the scaling we will need
+        # Scale it by the luminosity it reprocesses, at the output precision
         scaling = self.get_scaling(emitter, model, emissions)
-
-        # Scale the normalised emission, at the output precision
-        sed._lnu = self.get_scaled_emission(
-            lnu,
-            scaling,
-            emitter,
-            model,
-            out_dtype,
-            cmb_factor,
+        sed = sed_from_internal_units(
+            lams,
+            self.get_scaled_emission(lnu, scaling, emitter, model, out_dtype),
         )
 
         return sed
@@ -340,41 +352,14 @@ class Greybody(DustEmission):
         # Get the required parameters
         params = self._extract_params(model, emitter)
 
-        # Unpack the parameters
-        temperature = params["temperature"]
-        emissivity = params["emissivity"]
-
-        # Define frequencies
+        # Get the emission per unit luminosity at the line wavelengths (one
+        # row each if a parameter holds one value per population or particle)
         nu = (c / line_lams).to(Hz)
+        lnu = self._get_normalised_emission(params, nu, redshift)
 
-        # Account for CMB heating
-        cmb_factor, temperature = self.apply_cmb_heating(
-            temperature=temperature,
-            emissivity=emissivity,
-            redshift=redshift,
-        )
-
-        # Compute the greybody function
-        lnu = self._lnu(nu, temperature, emissivity)
-
-        # Get the bolometric luminosity over all frequencies
-        bol_lum = self._bolometric_luminosity(temperature, emissivity)
-
-        # Normalise the greybody spectrum
-        lnu /= bol_lum
-
-        # Normalise the spectrum and apply scaling with proper unit handling
+        # Scale it by the luminosity it reprocesses, at the output precision
         scaling = self.get_scaling(emitter, model, spectra)
-
-        # Scale the normalised emission, at the output precision
-        lnu = self.get_scaled_emission(
-            lnu,
-            scaling,
-            emitter,
-            model,
-            out_dtype,
-            cmb_factor,
-        )
+        lnu = self.get_scaled_emission(lnu, scaling, emitter, model, out_dtype)
 
         # Return as LineCollection with continuum only
         lines = LineCollection(

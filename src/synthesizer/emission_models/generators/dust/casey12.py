@@ -25,6 +25,7 @@ from synthesizer.emission_models.base_model import EmissionModel
 from synthesizer.emission_models.generators.dust.dust_emission_base import (
     DustEmission,
     integrate_over_all_frequencies,
+    sed_from_internal_units,
 )
 from synthesizer.emissions import LineCollection, Sed
 from synthesizer.synth_warnings import warn
@@ -84,7 +85,7 @@ class Casey12(DustEmission):
     n_bb: float
     lam_0: unyt_quantity
 
-    @accepts(temperature=K, lam_0=um)
+    @accepts(lam_0=um)
     def __init__(
         self,
         temperature: Optional[unyt_quantity] = None,
@@ -127,6 +128,15 @@ class Casey12(DustEmission):
             scaler (EmissionModel):
                 The name of the emission to use to scale the dust emission by.
         """
+        # A string is an alias for an emitter attribute, anything else needs
+        # units
+        if temperature is not None and not isinstance(temperature, str):
+            if not hasattr(temperature, "units"):
+                raise exceptions.MissingUnits(
+                    "temperature is missing units! Expected to be in K (or "
+                    "equivalent)."
+                )
+            temperature = temperature.to(K)
         self.temperature = temperature
         self.emissivity = emissivity
         self.alpha = alpha
@@ -370,6 +380,47 @@ class Casey12(DustEmission):
         )
         return power_law + blackbody
 
+    def _emission_per_luminosity(
+        self, nu, redshift, lam=None, *, temperature, emissivity, alpha
+    ):
+        """Get the emission per unit scaling luminosity for one parameter set.
+
+        Args:
+            nu (unyt_array):
+                The frequencies at which to evaluate the emission.
+            redshift (float):
+                The redshift for any CMB heating.
+            lam (unyt_array):
+                The wavelengths of nu when generating spectra, whose values
+                are then in the internal units of a Sed, or None for lines.
+            temperature (unyt_quantity):
+                The dust temperature.
+            emissivity (float):
+                The emissivity.
+            alpha (float):
+                The power law slope of the mid-IR emission.
+
+        Returns:
+            np.ndarray:
+                The emission normalised to unit luminosity over all
+                frequencies, times any CMB heating factor.
+        """
+        # Account for CMB heating
+        cmb_factor, temperature = self.apply_cmb_heating(
+            temperature=temperature,
+            emissivity=emissivity,
+            redshift=redshift,
+        )
+
+        # Compute the Casey12 function (in a Sed's internal units for
+        # spectra) normalised to unit luminosity over all frequencies
+        lnu = self._lnu(nu, temperature, emissivity, alpha)
+        if lam is not None:
+            lnu = Sed(lam=lam, lnu=lnu)._lnu
+        lnu = lnu / self._bolometric_luminosity(temperature, emissivity, alpha)
+
+        return np.asarray(lnu) * cmb_factor
+
     @accepts(lams=angstrom)
     @timed("Casey12._generate_spectra")
     @verify_out_precision()
@@ -415,45 +466,16 @@ class Casey12(DustEmission):
         # Get the required parameters
         params = self._extract_params(model, emitter)
 
-        # Unpack the parameters (any of which may vary per emitter)
-        temperature = params["temperature"]
-        emissivity = params["emissivity"]
-        alpha = params["alpha"]
-
-        # Define frequencies
+        # Get the emission per unit luminosity (one row each if a parameter
+        # holds one value per population or particle)
         nu = (c / lams).to(Hz)
+        lnu = self._get_normalised_emission(params, nu, redshift, lam=lams)
 
-        # Account for CMB heating
-        cmb_factor, temperature = self.apply_cmb_heating(
-            temperature=temperature,
-            emissivity=emissivity,
-            redshift=redshift,
-        )
-
-        # Compute the Casey12 function
-        lnu = self._lnu(nu, temperature, emissivity, alpha)
-
-        # Create an SED object for convenience
-        sed = Sed(lam=lams, lnu=lnu)
-
-        # Get the bolometric luminosity over all frequencies
-        bol_lum = self._bolometric_luminosity(temperature, emissivity, alpha)
-
-        # Normalise the Casey12 spectrum
-        sed._lnu /= bol_lum
-        lnu = sed._lnu
-
-        # Get the scaling we will need
+        # Scale it by the luminosity it reprocesses, at the output precision
         scaling = self.get_scaling(emitter, model, emissions)
-
-        # Scale the normalised emission, at the output precision
-        sed._lnu = self.get_scaled_emission(
-            lnu,
-            scaling,
-            emitter,
-            model,
-            out_dtype,
-            cmb_factor,
+        sed = sed_from_internal_units(
+            lams,
+            self.get_scaled_emission(lnu, scaling, emitter, model, out_dtype),
         )
 
         return sed
@@ -512,42 +534,14 @@ class Casey12(DustEmission):
         # Get the required parameters
         params = self._extract_params(model, emitter)
 
-        # Unpack the parameters (any of which may vary per emitter)
-        temperature = params["temperature"]
-        emissivity = params["emissivity"]
-        alpha = params["alpha"]
-
-        # Define frequencies
+        # Get the emission per unit luminosity at the line wavelengths (one
+        # row each if a parameter holds one value per population or particle)
         nu = (c / line_lams).to(Hz)
+        lnu = self._get_normalised_emission(params, nu, redshift)
 
-        # Account for CMB heating
-        cmb_factor, temperature = self.apply_cmb_heating(
-            temperature=temperature,
-            emissivity=emissivity,
-            redshift=redshift,
-        )
-
-        # Compute the Casey12 function
-        lnu = self._lnu(nu, temperature, emissivity, alpha)
-
-        # Get the bolometric luminosity over all frequencies
-        bol_lum = self._bolometric_luminosity(temperature, emissivity, alpha)
-
-        # Normalise the Casey12 spectrum
-        lnu /= bol_lum
-
-        # Normalise the spectrum and apply scaling with proper unit handling
+        # Scale it by the luminosity it reprocesses, at the output precision
         scaling = self.get_scaling(emitter, model, spectra)
-
-        # Scale the normalised emission, at the output precision
-        lnu = self.get_scaled_emission(
-            lnu,
-            scaling,
-            emitter,
-            model,
-            out_dtype,
-            cmb_factor,
-        )
+        lnu = self.get_scaled_emission(lnu, scaling, emitter, model, out_dtype)
 
         # Return as LineCollection with continuum only
         lines = LineCollection(

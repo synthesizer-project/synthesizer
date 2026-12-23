@@ -20,8 +20,11 @@ from unyt import Hz, K, c, erg, h, kb, pc, s, unyt_quantity
 from synthesizer import exceptions
 from synthesizer.emission_models.base_model import EmissionModel
 from synthesizer.emission_models.generators.generator import Generator
-from synthesizer.emission_models.utils import get_emission_label
-from synthesizer.units import Units, accepts
+from synthesizer.emission_models.utils import (
+    evaluate_per_row,
+    get_emission_label,
+)
+from synthesizer.units import Units, accepts, get_array_quantity_view
 from synthesizer.utils.integrate import trapezoid
 from synthesizer.utils.precision import get_float_dtype, resolve_out_dtype
 
@@ -142,6 +145,31 @@ def integrate_over_all_frequencies(lnu_func, temperature: unyt_quantity):
     lnu = lnu_func(nu).to(erg / s / Hz).value
     lum = trapezoid(lnu * nu.value, np.log(nu.value))
     return (lum * erg / s).to(Units().luminosity).value
+
+
+def sed_from_internal_units(lam, lnu):
+    """Make a Sed from luminosities in a Sed's internal units.
+
+    Args:
+        lam (unyt_array):
+            The wavelengths.
+        lnu (np.ndarray):
+            The spectral luminosity densities, in the units Sed stores them
+            in.
+
+    Returns:
+        Sed:
+            The spectra.
+    """
+    # Imported here to avoid a circular import
+    from synthesizer.emissions import Sed
+
+    unit = next(
+        cls.__dict__["lnu"].unit
+        for cls in Sed.__mro__
+        if "lnu" in cls.__dict__
+    )
+    return Sed(lam=lam, lnu=get_array_quantity_view(lnu, unit))
 
 
 class DustEmission(Generator):
@@ -356,6 +384,63 @@ class DustEmission(Generator):
             )
         else:
             return 1.0
+
+    def _emission_per_luminosity(self, nu, redshift, lam=None, **params):
+        """Get the emission per unit scaling luminosity for one parameter set.
+
+        Implemented by each dust emission generator: the emission normalised
+        to unit luminosity over all frequencies, times any CMB heating
+        factor.
+
+        Args:
+            nu (unyt_array):
+                The frequencies at which to evaluate the emission.
+            redshift (float):
+                The redshift for any CMB heating.
+            lam (unyt_array):
+                The wavelengths of nu when generating spectra, whose values
+                are then in the internal units of a Sed, or None for lines.
+            **params (dict):
+                A single value of each of the generator's parameters.
+
+        Returns:
+            np.ndarray:
+                The emission per unit scaling luminosity at each frequency.
+        """
+        raise NotImplementedError(
+            "_emission_per_luminosity must be implemented by dust emission "
+            "generators."
+        )
+
+    def _get_normalised_emission(self, params, nu, redshift, lam=None):
+        """Get the emission per unit scaling luminosity.
+
+        A parameter holding one value per row (e.g. per population) gives
+        one row of emission each, evaluated once for each distinct set of
+        parameters.
+
+        Args:
+            params (dict):
+                The generator's parameters (see _extract_params).
+            nu (unyt_array):
+                The frequencies at which to evaluate the emission.
+            redshift (float):
+                The redshift for any CMB heating.
+            lam (unyt_array):
+                The wavelengths of nu when generating spectra, or None for
+                lines (see _emission_per_luminosity).
+
+        Returns:
+            np.ndarray:
+                The emission per unit scaling luminosity, with a leading row
+                axis if any parameter holds one value per row.
+        """
+        return evaluate_per_row(
+            params,
+            lambda **row: self._emission_per_luminosity(
+                nu, redshift, lam=lam, **row
+            ),
+        )
 
     def get_scaled_emission(
         self,
