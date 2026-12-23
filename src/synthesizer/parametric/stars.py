@@ -35,6 +35,10 @@ from synthesizer.emission_models.utils import (
 )
 from synthesizer.grid import Grid
 from synthesizer.parametric.metal_dist import Common as ZDistCommon
+from synthesizer.parametric.morphology import (
+    PerPopulation,
+    PopulationMorphology,
+)
 from synthesizer.parametric.sf_hist import Common as SFHCommon
 from synthesizer.synth_warnings import warn
 from synthesizer.units import Quantity, accepts, convert_in_place
@@ -2619,9 +2623,9 @@ class Stars(StarsComponent):
 
         Parameters describing the populations (fesc, fesc_ly_alpha and any
         other keyword argument given to their Stars, e.g. tau_v) become per
-        population parameters (one value per population) when they differ.
-        Populations must share a morphology to keep it, otherwise the
-        combined Stars has none.
+        population parameters (one value per population) when they differ,
+        and populations with different morphologies get a PerPopulation
+        morphology.
 
         Populations passed by keyword are named by it, e.g.
         Stars.from_populations(disk=disk, bulge=bulge) gives stars["disk"]
@@ -2805,6 +2809,27 @@ class Stars(StarsComponent):
 
         return combined
 
+    def _check_morphology(self):
+        """Check a population morphology describes every population.
+
+        Raises:
+            InconsistentArguments:
+                If the morphology describes a different number of
+                populations to the number this Stars holds.
+        """
+        # A single profile is shared by however many populations there are
+        morphology = self.morphology
+        if not isinstance(morphology, PopulationMorphology):
+            return
+
+        # Otherwise each population needs its own entry
+        if morphology.npop != self.npop:
+            raise exceptions.InconsistentArguments(
+                f"The {morphology.__class__.__name__} morphology describes "
+                f"{morphology.npop} populations but the Stars holds "
+                f"{self.npop}."
+            )
+
     @staticmethod
     def _combine_morphologies(populations):
         """Combine the morphologies of a set of populations.
@@ -2816,17 +2841,43 @@ class Stars(StarsComponent):
         Returns:
             MorphologyBase:
                 The shared morphology if every population has the same one,
-                otherwise None.
+                otherwise a PerPopulation morphology (None if any population
+                has no morphology).
+
+        Raises:
+            InconsistentArguments:
+                If a morphology doesn't describe every population of its
+                Stars.
         """
-        # Keep the morphology only if every population shares it
+        # Each morphology must describe the populations of its Stars
+        for stars in populations:
+            stars._check_morphology()
+
+        # A morphology every population shares is kept, unless it describes
+        # the populations of each Stars separately (and so must be repeated
+        # for each)
         morphologies = [stars.morphology for stars in populations]
-        if all(morph is morphologies[0] for morph in morphologies):
+        if all(morph is morphologies[0] for morph in morphologies) and (
+            len(populations) == 1
+            or not isinstance(morphologies[0], PopulationMorphology)
+        ):
             return morphologies[0]
-        warn(
-            "The combined Stars have different morphologies, the combined "
-            "Stars will have no morphology."
-        )
-        return None
+        if any(morph is None for morph in morphologies):
+            warn(
+                "Some of the combined Stars have no morphology, the "
+                "combined Stars will have no morphology."
+            )
+            return None
+
+        # Each Stars covers its populations, a Stars with several
+        # populations sharing one morphology repeats it for each
+        entries = []
+        for stars, morph in zip(populations, morphologies):
+            if isinstance(morph, PopulationMorphology):
+                entries.append(morph)
+            else:
+                entries.extend([morph] * stars.npop)
+        return PerPopulation(entries)
 
     def __getitem__(self, key):
         """Get a single population as its own Stars.
@@ -2843,7 +2894,8 @@ class Stars(StarsComponent):
 
         Raises:
             InconsistentArguments:
-                If there is no population with that name or index.
+                If there is no population with that name or index, or the
+                morphology doesn't describe every population.
         """
         # Get the population's index from its name or (possibly negative)
         # index
@@ -2875,6 +2927,13 @@ class Stars(StarsComponent):
                 if not isinstance(value, np.ndarray):
                     value = np.asarray(value)
                 params[name] = value[index]
+
+        # And its morphology
+        self._check_morphology()
+        morphology = self.morphology
+        if isinstance(morphology, PopulationMorphology):
+            morphology = morphology.get_population_morphology(index)
+        params["morphology"] = morphology
 
         population = self._from_bins(
             {axis: edges.copy() for axis, edges in self._bin_edges.items()},
