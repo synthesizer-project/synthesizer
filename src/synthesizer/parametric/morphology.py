@@ -1539,6 +1539,32 @@ class PopulationMorphology(MorphologyBase):
             )
         return signals
 
+    def _check_index(self, index):
+        """Check a population index, wrapping negative indices.
+
+        Args:
+            index (int):
+                The population's index (negative indices count from the
+                end).
+
+        Returns:
+            int:
+                The (non-negative) index.
+
+        Raises:
+            InconsistentArguments:
+                If there is no such population.
+        """
+        # Count negative indices from the end like a list would
+        wrapped = index + self.npop if index < 0 else index
+
+        # Make sure the population exists
+        if not 0 <= wrapped < self.npop:
+            raise exceptions.InconsistentArguments(
+                f"Population {index} doesn't exist ({self.npop} populations)."
+            )
+        return wrapped
+
     def get_density_grid(self, resolution, npix, nthreads=1):
         """Get the fraction of the light falling in each pixel.
 
@@ -1649,6 +1675,9 @@ class PerPopulation(PopulationMorphology):
             InconsistentArguments:
                 If there is no such population.
         """
+        # Make sure the population exists
+        index = self._check_index(index)
+
         # Walk the morphologies until we reach the one holding the population
         start = 0
         for morphology, count in zip(self.morphologies, self._counts):
@@ -1657,9 +1686,6 @@ class PerPopulation(PopulationMorphology):
                     return morphology.get_population_morphology(index - start)
                 return morphology
             start += count
-        raise exceptions.InconsistentArguments(
-            f"Population {index} doesn't exist ({self.npop} populations)."
-        )
 
     def get_weighted_density_grid(self, resolution, npix, signals, nthreads=1):
         """Get the sum of each population's density grid times its signal.
@@ -1763,7 +1789,14 @@ class Annuli(PopulationMorphology):
         Returns:
             Annuli:
                 The single annulus.
+
+        Raises:
+            InconsistentArguments:
+                If there is no such annulus.
         """
+        # Make sure the annulus exists
+        index = self._check_index(index)
+
         return Annuli(self.profile, self.radii[index : index + 2])
 
     def get_weighted_density_grid(
@@ -1771,8 +1804,8 @@ class Annuli(PopulationMorphology):
         resolution,
         npix,
         signals,
-        supersample=None,
         nthreads=1,
+        supersample=None,
     ):
         """Get the sum of each annulus' density grid times its signal.
 
@@ -1790,12 +1823,12 @@ class Annuli(PopulationMorphology):
                 The number of pixels in each dimension.
             signals (np.ndarray):
                 The signal of each annulus, with shape (npop, ...).
+            nthreads (int):
+                The number of threads to use.
             supersample (int):
                 The number of samples per pixel along each axis for profiles
                 the imaging extension doesn't know (defaults to
                 DEFAULT_SUPERSAMPLE).
-            nthreads (int):
-                The number of threads to use.
 
         Returns:
             np.ndarray:

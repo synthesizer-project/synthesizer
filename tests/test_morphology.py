@@ -1232,6 +1232,28 @@ class TestPopulationMorphologies:
         assert single.npop == 1
         np.testing.assert_allclose(single.radii.value, [1.0, 2.0])
 
+    def test_population_index_wraps_and_is_checked(self):
+        """Negative indices count from the end, bad indices are rejected."""
+        bulge = Sersic2D(r_eff=1 * kpc, sersic_index=4)
+        annuli = Annuli(
+            Sersic2D(r_eff=3 * kpc), unyt_array([0.0, 1.0, 2.0, 4.0], kpc)
+        )
+        morph = PerPopulation([annuli, bulge])
+
+        # The last population of each
+        assert morph.get_population_morphology(-1) is bulge
+        np.testing.assert_allclose(
+            annuli.get_population_morphology(-1).radii.value, [2.0, 4.0]
+        )
+
+        # Populations that don't exist
+        for index in (-5, 4):
+            with pytest.raises(exceptions.InconsistentArguments):
+                morph.get_population_morphology(index)
+        for index in (-4, 3):
+            with pytest.raises(exceptions.InconsistentArguments):
+                annuli.get_population_morphology(index)
+
     def test_population_morphology_needs_signals(self):
         """A morphology of several populations has no single density grid."""
         morph = PerPopulation(
