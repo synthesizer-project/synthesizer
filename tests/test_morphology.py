@@ -1703,6 +1703,27 @@ class TestImagingExtension:
                 Sed(lam, lnu=lnu), morphology=annulus, quantity="lnu"
             )
 
+    def test_shared_profiles_are_imaged_once(self):
+        """Populations sharing a profile image as one with their summed signal.
+
+        Each population has a signal in two images, so the trailing axes
+        must be summed too.
+        """
+        bulge = Sersic2D(r_eff=1 * kpc, sersic_index=4)
+        disk = Sersic2D(r_eff=3 * kpc, ellipticity=0.5)
+        shared = PerPopulation([bulge, disk, bulge, bulge])
+        merged = PerPopulation([bulge, disk])
+        signals = np.arange(8.0).reshape(4, 2)
+        np.testing.assert_allclose(
+            shared.get_weighted_density_grid(RESOLUTION, NPIX, signals),
+            merged.get_weighted_density_grid(
+                RESOLUTION,
+                NPIX,
+                np.array([signals[[0, 2, 3]].sum(axis=0), signals[1]]),
+            ),
+            rtol=1e-12,
+        )
+
     def test_signal_precision_sets_image_precision(self):
         """Float32 signals give float32 images."""
         annuli = Annuli(

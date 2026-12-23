@@ -20,12 +20,9 @@ from unyt import angstrom
 
 from synthesizer import exceptions
 from synthesizer.imaging.extensions.image import make_img
-from synthesizer.imaging.extensions.parametric_image import (
-    make_parametric_images,
-)
 from synthesizer.imaging.image_generators import (
-    IMAGE_TOLERANCE,
     _get_image_profiles,
+    _make_parametric_images,
     _prepare_component_image_labels,
     _prepare_galaxy_image_labels,
     _standardize_imaging_units,
@@ -470,19 +467,12 @@ def _generate_ifu_parametric_smoothed(
                 f"{npop}). Did you forget to use a per_population model?"
             )
 
-        # Get some IFU properties we'll need
-        res = ifu.resolution.value
-
     # Generate the smoothed IFU from the prepared population inputs
-    ifu.arr = make_parametric_images(
-        spectra,
+    ifu.arr = _make_parametric_images(
         profiles,
-        res,
-        ifu.npix[0],
-        ifu.npix[1],
-        npop,
-        IMAGE_TOLERANCE,
-        sed.nlam,
+        spectra,
+        ifu.resolution,
+        ifu.npix,
         nthreads,
     )
 

@@ -311,6 +311,17 @@ def _make_parametric_images(rows, signals, resolution, npix, nthreads=1):
             f"signals for {len(signals)}."
         )
 
+    # Populations sharing a profile (e.g. many populations with one
+    # Sersic2D) only need integrating once, so sum their signals
+    rows = np.ascontiguousarray(rows, dtype=np.float64)
+    unique, inverse = np.unique(rows, axis=0, return_inverse=True)
+    if len(unique) < len(rows):
+        summed = np.zeros(
+            (len(unique),) + signals.shape[1:], dtype=signals.dtype
+        )
+        np.add.at(summed, inverse.ravel(), signals)
+        rows, signals = unique, summed
+
     # The signal axes follow the image's
     shape = (int(npix[0]), int(npix[1])) + signals.shape[1:]
     signals = signals.reshape(len(rows), -1)
@@ -318,7 +329,7 @@ def _make_parametric_images(rows, signals, resolution, npix, nthreads=1):
     # Make every image at once
     return make_parametric_images(
         np.ascontiguousarray(signals),
-        np.ascontiguousarray(rows, dtype=np.float64),
+        rows,
         float(resolution.value),
         int(npix[0]),
         int(npix[1]),
