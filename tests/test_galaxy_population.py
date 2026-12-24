@@ -1,8 +1,8 @@
-"""Tests for stacking many Stars as populations of one Stars.
+"""Tests for GalaxyPopulation.
 
-Tests cover Stars.get_grid_weights and Stars.from_grid_weights: stacked
-galaxies, each with its own SFH, metallicity distribution and emitter
-parameters, emit per population as they do alone.
+Tests cover getting the emission of many parametric galaxies, each with its
+own SFH, metallicity distribution and emitter parameters, at once: each
+galaxy's emission must be what it is on its own.
 """
 
 import numpy as np
@@ -10,9 +10,9 @@ import pytest
 from unyt import Msun, Myr, yr
 
 from synthesizer import exceptions
-from synthesizer.emission_models import PacmanEmission
+from synthesizer.emission_models import BimodalPacmanEmission, PacmanEmission
 from synthesizer.emission_models.attenuation import Calzetti2000
-from synthesizer.parametric import SFH, Stars, ZDist
+from synthesizer.parametric import SFH, GalaxyPopulation, Stars, ZDist
 
 LINE_IDS = ["H 1 6562.80A", "H 1 4861.32A", "O 3 5006.84A"]
 
@@ -57,27 +57,8 @@ def _galaxies(grid, params):
     ]
 
 
-def _stack(grid, galaxies, params):
-    """Stack galaxies as the populations of one Stars.
-
-    Args:
-        grid (Grid):
-            The grid to stack on.
-        galaxies (list of Stars):
-            The galaxies.
-        params (dict):
-            One value per galaxy of each emitter parameter.
-
-    Returns:
-        Stars:
-            The galaxies as populations.
-    """
-    weights = np.stack([gal.get_grid_weights(grid) for gal in galaxies])
-    return Stars.from_grid_weights(grid, weights, **params)
-
-
 def _compare(grid, make_model, params, lines=True):
-    """Check per population emission against each galaxy on its own.
+    """Check each galaxy's emission against the galaxy on its own.
 
     Args:
         grid (Grid):
@@ -90,27 +71,22 @@ def _compare(grid, make_model, params, lines=True):
             Whether to compare the lines too.
     """
     galaxies = _galaxies(grid, params)
-    stacked = _stack(grid, galaxies, params)
+    population = GalaxyPopulation(grid, galaxies, **params)
 
+    # (Lines from dust emission need the spectra first, so use one model)
     model = make_model()
     model.set_per_population(True)
-    stacked.get_spectra(model)
-    expected = np.array(
-        [gal.get_spectra(make_model()).lnu.ndview for gal in galaxies]
-    )
-    np.testing.assert_allclose(
-        stacked.population_spectra[model.label].lnu.ndview,
-        expected,
-        rtol=1e-12,
-        atol=0,
-    )
-
+    spectra = population.get_spectra(model)
     if lines:
-        model = make_model()
-        model.set_per_population(True)
-        stacked.get_lines(LINE_IDS, model)
-        got = stacked.population_lines[model.label]
-        for i, gal in enumerate(galaxies):
+        got = population.get_lines(LINE_IDS, model)
+    for i, gal in enumerate(galaxies):
+        np.testing.assert_allclose(
+            spectra.lnu.ndview[i],
+            gal.get_spectra(make_model()).lnu.ndview,
+            rtol=1e-12,
+            atol=0,
+        )
+        if lines:
             alone = gal.get_lines(LINE_IDS, make_model())
             np.testing.assert_allclose(
                 got.luminosity.ndview[i], alone.luminosity.ndview, rtol=1e-12
@@ -120,8 +96,8 @@ def _compare(grid, make_model, params, lines=True):
             )
 
 
-class TestGridWeights:
-    """Tests for Stars.get_grid_weights and Stars.from_grid_weights."""
+class TestGalaxyPopulation:
+    """Tests for GalaxyPopulation."""
 
     def test_weights_hold_the_mass(self, test_grid):
         """The weights are on the grid's axes and hold all the mass.
@@ -130,34 +106,35 @@ class TestGridWeights:
             test_grid (Grid):
                 The test grid fixture.
         """
-        for gal in _galaxies(test_grid, {}):
-            weights = gal.get_grid_weights(test_grid)
-            assert weights.shape == (
-                test_grid.log10ages.size,
-                test_grid.metallicities.size,
-            )
-            np.testing.assert_allclose(weights.sum(), 1e9, rtol=1e-12)
+        population = GalaxyPopulation(test_grid, _galaxies(test_grid, {}))
+        assert population.ngalaxies == 5
+        assert population.weights.shape == (
+            5,
+            test_grid.log10ages.size,
+            test_grid.metallicities.size,
+        )
+        np.testing.assert_allclose(
+            population.weights.sum(axis=(1, 2)), 1e9, rtol=1e-12
+        )
 
-    def test_single_population_round_trip(self, test_grid):
-        """A Stars made from its own grid weights has the same emission.
+    def test_one_galaxy(self, test_grid):
+        """A population of one galaxy has the galaxy's emission.
 
         Args:
             test_grid (Grid):
                 The test grid fixture.
         """
         gal = _galaxies(test_grid, {"tau_v": [0.4] * 5})[1]
-        copy = Stars.from_grid_weights(
-            test_grid, gal.get_grid_weights(test_grid), tau_v=0.4
-        )
         model = PacmanEmission(test_grid, dust_curve=Calzetti2000())
+        expected = gal.get_spectra(model).lnu
+        model.set_per_population(True)
+        population = GalaxyPopulation(test_grid, [gal], tau_v=0.4)
         np.testing.assert_allclose(
-            copy.get_spectra(model).lnu,
-            gal.get_spectra(model).lnu,
-            rtol=1e-12,
+            population.get_spectra(model).lnu[0], expected, rtol=1e-12
         )
 
-    def test_stacked_emission(self, test_grid):
-        """Stacked galaxies emit as they do alone, with their own params.
+    def test_emission(self, test_grid):
+        """Each galaxy gets its own emission, with its own parameters.
 
         Args:
             test_grid (Grid):
@@ -174,27 +151,33 @@ class TestGridWeights:
             params,
         )
 
-    def test_names(self, test_grid):
-        """Populations can be named.
+    def test_stars_unchanged(self, test_grid):
+        """The galaxies' own Stars get no emission.
 
         Args:
             test_grid (Grid):
                 The test grid fixture.
         """
-        galaxies = _galaxies(test_grid, {})[:2]
-        stacked = Stars.from_grid_weights(
-            test_grid,
-            np.stack([gal.get_grid_weights(test_grid) for gal in galaxies]),
-            names=["a", "b"],
-        )
-        assert stacked.population_names == ["a", "b"]
+        galaxies = _galaxies(test_grid, {})
+        model = PacmanEmission(test_grid)
+        model.set_per_population(True)
+        GalaxyPopulation(test_grid, galaxies, tau_v=0.5).get_spectra(model)
+        assert all(len(gal.spectra) == 0 for gal in galaxies)
 
-    def test_bad_weights(self, test_grid):
-        """Weights not matching the grid's axes raise.
+    def test_model_checks(self, test_grid):
+        """Models that wouldn't give each galaxy's emission exactly raise.
 
         Args:
             test_grid (Grid):
                 The test grid fixture.
         """
-        with pytest.raises(exceptions.InconsistentArguments, match="shape"):
-            Stars.from_grid_weights(test_grid, np.ones((3, 4)))
+        population = GalaxyPopulation(test_grid, _galaxies(test_grid, {}))
+        with pytest.raises(
+            exceptions.InconsistentArguments, match="per population"
+        ):
+            population.get_spectra(PacmanEmission(test_grid))
+
+        model = BimodalPacmanEmission(test_grid, dust_curve_ism=Calzetti2000())
+        model.set_per_population(True)
+        with pytest.raises(exceptions.InconsistentArguments, match="masked"):
+            population.get_spectra(model)
