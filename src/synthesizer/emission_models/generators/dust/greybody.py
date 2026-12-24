@@ -55,7 +55,8 @@ class Greybody(DustEmission):
     temperature and emissivity are optional. A value set on the generator is
     a fixed override that takes priority over any value on the emitter (only
     an EmissionModel's fixed_parameters take priority over it). If left as
-    None they are read from the emitter.
+    None they are read from the emitter, and a string names the attribute to
+    read instead (e.g. temperature="dust_temperature").
     """
 
     temperature: Optional[unyt_quantity]
