@@ -40,6 +40,12 @@ class Blackbody(DustEmission):
     that takes priority over any value on the emitter (only an
     EmissionModel's fixed_parameters take priority over it). If left as None
     it is read from the emitter.
+
+    It can also hold one value per particle (an array, set on the
+    generator or the emitter), giving each particle its own dust emission.
+    Within an emission model this needs a per-particle model (see
+    EmissionModel.set_per_particle), so that each particle's emission is
+    scaled by the luminosity its own dust absorbs.
     """
 
     temperature: Optional[unyt_quantity]
@@ -55,10 +61,11 @@ class Blackbody(DustEmission):
         """Initialise the blackbody base class.
 
         Args:
-            temperature (unyt_quantity, optional):
+            temperature (unyt_quantity/unyt_array, optional):
                 The temperature of the blackbody. If given, this overrides
                 any temperature on the emitter. If None, it is read from the
-                emitter.
+                emitter. An array holds one value per particle (see the
+                class docstring).
             do_cmb_heating (bool):
                 Should we apply cmb heating?
             intrinsic (EmissionModel):
@@ -101,6 +108,39 @@ class Blackbody(DustEmission):
             parts.append("do_cmb_heating=True")
 
         return f"Blackbody({', '.join(parts)})"
+
+    def _emission_per_luminosity(self, nu, redshift, temperature):
+        """Get the emission per unit scaling luminosity.
+
+        A temperature with one value per particle is a column of shape
+        (nparticles, 1), giving one row of emission per particle.
+
+        Args:
+            nu (unyt_array):
+                The frequencies at which to evaluate the emission.
+            redshift (float):
+                The redshift for any CMB heating.
+            temperature (unyt_quantity/unyt_array):
+                The temperature of the blackbody.
+
+        Returns:
+            unyt_array:
+                The emission normalised to unit luminosity over all
+                frequencies, times any CMB heating factor.
+        """
+        # Account for CMB heating
+        cmb_factor, temperature = self.apply_cmb_heating(
+            temperature=temperature,
+            emissivity=1.0,  # Blackbody emissivity=1
+            redshift=redshift,
+        )
+
+        # Compute the blackbody function normalised to unit luminosity over
+        # all frequencies
+        lnu = planck(nu, temperature)
+        lnu *= cmb_factor / optically_thin_luminosity(temperature)
+
+        return lnu
 
     @accepts(lams=angstrom)
     @timed("Blackbody._generate_spectra")
@@ -147,43 +187,20 @@ class Blackbody(DustEmission):
         # Get the required parameters
         params = self._extract_params(model, emitter)
 
-        # Unpack the temperature
-        temperature = params["temperature"]
-
-        # Define frequencies
+        # Get the emission per unit luminosity (one row per particle if a
+        # parameter holds one value per particle)
         nu = (c / lams).to(Hz)
-
-        # Account for CMB heating
-        cmb_factor, temperature = self.apply_cmb_heating(
-            temperature=temperature,
-            emissivity=1.0,  # Blackbody emissivity=1
-            redshift=redshift,
+        sed = Sed(
+            lam=lams,
+            lnu=self._get_normalised_emission(
+                params, nu, redshift, emitter=emitter, model=model
+            ),
         )
 
-        # Compute the planck function
-        lnu = planck(nu, temperature)
-
-        # Create an SED object for convenience
-        sed = Sed(lam=lams, lnu=lnu)
-
-        # Get the bolometric luminosity over all frequencies
-        bol_lum = optically_thin_luminosity(temperature)
-
-        # Normalise the blackbody spectrum
-        sed._lnu /= bol_lum
-        lnu = sed._lnu
-
-        # Get the scaling we will need
+        # Scale it by the luminosity it reprocesses, at the output precision
         scaling = self.get_scaling(emitter, model, emissions)
-
-        # Scale the normalised emission, at the output precision
         sed._lnu = self.get_scaled_emission(
-            lnu,
-            scaling,
-            emitter,
-            model,
-            out_dtype,
-            cmb_factor,
+            sed._lnu, scaling, emitter, model, out_dtype
         )
 
         return sed
@@ -242,40 +259,16 @@ class Blackbody(DustEmission):
         # Get the required parameters
         params = self._extract_params(model, emitter)
 
-        # Unpack the temperature
-        temperature = params["temperature"]
-
-        # Define frequencies
+        # Get the emission per unit luminosity at the line wavelengths (one
+        # row per particle if a parameter holds one value per particle)
         nu = (c / line_lams).to(Hz)
-
-        # Account for CMB heating
-        cmb_factor, temperature = self.apply_cmb_heating(
-            temperature=temperature,
-            emissivity=1.0,  # Blackbody emissivity=1
-            redshift=redshift,
+        lnu = self._get_normalised_emission(
+            params, nu, redshift, emitter=emitter, model=model
         )
 
-        # Compute the planck function
-        lnu = planck(nu, temperature)
-
-        # Get the bolometric luminosity over all frequencies
-        bol_lum = optically_thin_luminosity(temperature)
-
-        # Normalise the blackbody spectrum
-        lnu /= bol_lum
-
-        # Normalise the spectrum and apply scaling with proper unit handling
+        # Scale it by the luminosity it reprocesses, at the output precision
         scaling = self.get_scaling(emitter, model, spectra)
-
-        # Scale the normalised emission, at the output precision
-        lnu = self.get_scaled_emission(
-            lnu,
-            scaling,
-            emitter,
-            model,
-            out_dtype,
-            cmb_factor,
-        )
+        lnu = self.get_scaled_emission(lnu, scaling, emitter, model, out_dtype)
 
         # OK, now we have used the Sed magic lets return the LineCollection
         # the outside world expects. Note that the line luminosities are
