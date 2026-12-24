@@ -179,7 +179,7 @@ class Generator(ABC):
 
         # Look up everything else on the model and then the emitter (never
         # falling back to the generator, where these are None or aliases)
-        params = get_params(
+        found = get_params(
             [
                 aliases.get(p, p)
                 for p in self._required_params
@@ -190,8 +190,14 @@ class Generator(ABC):
             emitter,
             preserve_units=True,
         )
-        for param, alias in aliases.items():
-            params[param] = params.pop(alias, None)
+
+        # Map each parameter to the value found under its name or alias
+        # (several parameters can share an alias, or alias each other)
+        params = {
+            p: found.get(aliases.get(p, p))
+            for p in self._required_params
+            if p not in overrides
+        }
         params.update(overrides)
 
         # Check if any of the required parameters are missing (iterating

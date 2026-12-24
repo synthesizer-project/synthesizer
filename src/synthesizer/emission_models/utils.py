@@ -333,16 +333,18 @@ def evaluate_per_row(params, func):
     inverse = np.ravel(inverse)
 
     # Evaluate each distinct set (indexing the original arrays keeps any
-    # units)
-    out = None
-    for index, row in enumerate(first):
-        result = np.asarray(
-            func(**fixed, **{key: value[row] for key, value in rows.items()})
-        )
-        if out is None:
-            out = np.empty((values.shape[0], *result.shape), result.dtype)
-        out[inverse == index] = result
-    return out
+    # units), then give every row its set's result
+    distinct = np.stack(
+        [
+            np.asarray(
+                func(
+                    **fixed, **{key: value[row] for key, value in rows.items()}
+                )
+            )
+            for row in first
+        ]
+    )
+    return distinct[inverse]
 
 
 def get_emission_label(emission):

@@ -2015,6 +2015,24 @@ class Sed:
                     f"({tau_v.shape}, {self._lnu.shape})"
                 )
 
+        # Likewise dust curve parameters holding one value per row (e.g. per
+        # particle) need one spectrum per value
+        row_params = get_row_params(dust_curve_kwargs)
+        if len(row_params) > 0:
+            names = ", ".join(f"'{name}'" for name in row_params)
+            n_rows = np.size(next(iter(row_params.values())))
+            if self._lnu.ndim < 2:
+                raise exceptions.InconsistentArguments(
+                    f"Dust curve parameters {names} hold {n_rows} values, "
+                    "which are only applicable for Seds containing multiple "
+                    "spectra (one per value)"
+                )
+            if self._lnu.shape[0] != n_rows:
+                raise exceptions.InconsistentArguments(
+                    f"Dust curve parameters {names} hold {n_rows} values, "
+                    f"incompatible with spectra of shape {self._lnu.shape}"
+                )
+
         # Get the unit without making a copy
         units = get_quantity_unit(self, "lnu")
 
@@ -2031,7 +2049,7 @@ class Sed:
             and tau_v.shape[0] == self._lnu.shape[0]
             and type(dust_curve).get_transmission
             is AttenuationLaw.get_transmission
-            and len(get_row_params(dust_curve_kwargs)) == 0
+            and len(row_params) == 0
         ):
             # Ask the dust law for just the wavelength part of the attenuation
             # so the kernel can combine it with tau_v on the fly. The curve is

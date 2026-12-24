@@ -1449,6 +1449,24 @@ class LineCollection:
                     f"({tau_v.shape}, {self.lum.shape})"
                 )
 
+        # Dust curve parameters holding one value per row (e.g. per
+        # particle) need one row of lines per value
+        row_params = get_row_params(dust_curve_kwargs)
+        if len(row_params) > 0:
+            names = ", ".join(f"'{name}'" for name in row_params)
+            n_rows = np.size(next(iter(row_params.values())))
+            if self._luminosity.ndim < 2:
+                raise exceptions.InconsistentArguments(
+                    f"Dust curve parameters {names} hold {n_rows} values, "
+                    "which are only applicable for Lines with one row of "
+                    "lines per value"
+                )
+            if self._luminosity.shape[0] != n_rows:
+                raise exceptions.InconsistentArguments(
+                    f"Dust curve parameters {names} hold {n_rows} values, "
+                    f"incompatible with lines of shape {self.lum.shape}"
+                )
+
         # Get the units without making a copy
         lum_units = get_quantity_unit(self, "luminosity")
         cont_units = get_quantity_unit(self, "continuum")
@@ -1465,7 +1483,7 @@ class LineCollection:
             and tau_v.shape[0] == self._luminosity.shape[0]
             and type(dust_curve).get_transmission
             is AttenuationLaw.get_transmission
-            and len(get_row_params(dust_curve_kwargs)) == 0
+            and len(row_params) == 0
         ):
             # Pull out just the wavelength-dependent extinction curve once and
             # reuse it for both luminosity and continuum. The curve is

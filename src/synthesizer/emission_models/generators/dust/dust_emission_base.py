@@ -23,6 +23,7 @@ from synthesizer.emission_models.generators.generator import Generator
 from synthesizer.emission_models.utils import (
     evaluate_per_row,
     get_emission_label,
+    get_row_params,
 )
 from synthesizer.units import Units, accepts, get_array_quantity_view
 from synthesizer.utils.integrate import trapezoid
@@ -412,12 +413,16 @@ class DustEmission(Generator):
             "generators."
         )
 
-    def _get_normalised_emission(self, params, nu, redshift, lam=None):
+    def _get_normalised_emission(
+        self, params, nu, redshift, lam=None, emitter=None, model=None
+    ):
         """Get the emission per unit scaling luminosity.
 
-        A parameter holding one value per row (e.g. per population) gives
-        one row of emission each, evaluated once for each distinct set of
-        parameters.
+        A parameter holding one value per row (e.g. per particle) gives one
+        row of emission each, evaluated once for each distinct set of
+        parameters. Within an emission model each row is scaled by its own
+        luminosity, so this needs a per-particle model with one value per
+        particle.
 
         Args:
             params (dict):
@@ -429,12 +434,42 @@ class DustEmission(Generator):
             lam (unyt_array):
                 The wavelengths of nu when generating spectra, or None for
                 lines (see _emission_per_luminosity).
+            emitter (Stars/Gas/BlackHole):
+                The object emitting the emission (None outside a model).
+            model (EmissionModel):
+                The emission model generating the emission (None when
+                generating without a model).
 
         Returns:
             np.ndarray:
                 The emission per unit scaling luminosity, with a leading row
                 axis if any parameter holds one value per row.
+
+        Raises:
+            InconsistentArguments:
+                If a parameter holds one value per row but the model isn't
+                per-particle, or doesn't hold one value per particle.
         """
+        rows = get_row_params(params)
+        if model is not None and len(rows) > 0:
+            names = ", ".join(f"'{name}'" for name in rows)
+            n_rows = np.size(next(iter(rows.values())))
+            if not model.per_particle:
+                raise exceptions.InconsistentArguments(
+                    f"{type(self).__name__} parameters {names} hold "
+                    f"{n_rows} values, but the emission model "
+                    f"'{model.label}' isn't per-particle, so its emission "
+                    "is scaled by one integrated luminosity. Use a "
+                    "per-particle model (set_per_particle(True)) to give "
+                    "each particle its own values."
+                )
+            n_particles = getattr(emitter, "nparticles", None)
+            if n_particles is not None and n_rows != n_particles:
+                raise exceptions.InconsistentArguments(
+                    f"{type(self).__name__} parameters {names} hold "
+                    f"{n_rows} values, but the emitter has {n_particles} "
+                    "particles."
+                )
         return evaluate_per_row(
             params,
             lambda **row: self._emission_per_luminosity(

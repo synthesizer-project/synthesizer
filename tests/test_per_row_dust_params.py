@@ -7,9 +7,11 @@ Tests cover:
 - the per row helpers in synthesizer.emission_models.utils
 """
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
-from unyt import K, Msun, Myr, angstrom
+from unyt import Hz, K, Msun, Myr, angstrom, mK
 
 from synthesizer import exceptions
 from synthesizer.emission_models import PacmanEmission
@@ -17,6 +19,7 @@ from synthesizer.emission_models.attenuation import Calzetti2000, PowerLaw
 from synthesizer.emission_models.generators.dust.blackbody import Blackbody
 from synthesizer.emission_models.generators.dust.casey12 import Casey12
 from synthesizer.emission_models.generators.dust.greybody import Greybody
+from synthesizer.emission_models.parameters import ParameterList
 from synthesizer.emission_models.utils import evaluate_per_row, get_row_params
 from synthesizer.particle import Stars
 
@@ -154,6 +157,33 @@ class TestPerParticleDustCurves:
                 rtol=1e-14,
             )
 
+    def test_needs_one_spectrum_per_value(self, test_grid):
+        """Per-row curve parameters need one spectrum (or row) per value.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        stars = _stars({})
+        stars.tau_v = 0.5
+        spectra = stars.get_spectra(PacmanEmission(test_grid))
+        lines = stars.get_lines(LINE_IDS, PacmanEmission(test_grid))
+        slopes = np.array([0.1, 0.2])
+        for emission in (spectra, lines):
+            with pytest.raises(
+                exceptions.InconsistentArguments, match="'slope' hold 2"
+            ):
+                emission.apply_attenuation(0.5, Calzetti2000(), slope=slopes)
+
+        # Several spectra, but not one per value
+        model = PacmanEmission(test_grid)
+        model.set_per_particle(True)
+        stars.get_spectra(model)
+        with pytest.raises(exceptions.InconsistentArguments, match="shape"):
+            stars.particle_spectra[model.label].apply_attenuation(
+                0.5, Calzetti2000(), slope=slopes
+            )
+
 
 class TestPerParticleDustEmission:
     """Tests for dust emission parameters with one value per particle."""
@@ -226,6 +256,84 @@ class TestPerParticleDustEmission:
         with pytest.raises(exceptions.MissingUnits):
             Casey12(temperature=40, emissivity=1.5, alpha=2.0)
 
+    def test_casey12_temperature_declarations(self):
+        """A ParameterList of temperatures is checked and converted to K."""
+        generator = Casey12(
+            temperature=ParameterList([20000 * mK, 60 * K], labels=["a", "b"]),
+            emissivity=1.5,
+            alpha=2.0,
+        )
+        assert isinstance(generator.temperature, ParameterList)
+        assert all(t.units == K for t in generator.temperature.values)
+        np.testing.assert_allclose(
+            [t.value for t in generator.temperature.values], [20, 60]
+        )
+        with pytest.raises(exceptions.MissingUnits):
+            Casey12(temperature=ParameterList([20, 60], labels=["a", "b"]))
+
+    def test_shared_aliases(self):
+        """Parameters can share an alias, or alias another parameter."""
+        generator = Casey12(
+            temperature=40 * K, emissivity="beta", alpha="beta"
+        )
+        params = generator._extract_params(None, SimpleNamespace(beta=2.0))
+        assert params["emissivity"] == 2.0 and params["alpha"] == 2.0
+
+        generator = Casey12(temperature=40 * K, alpha="emissivity")
+        params = generator._extract_params(
+            None, SimpleNamespace(emissivity=1.8)
+        )
+        assert params["emissivity"] == 1.8 and params["alpha"] == 1.8
+
+    def test_needs_per_particle_model(self, test_grid):
+        """Per-particle values need a per-particle model, one per particle.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+
+        def model(per_particle):
+            model = PacmanEmission(
+                test_grid,
+                dust_curve=Calzetti2000(),
+                dust_emission=Greybody(temperature="dust_T", emissivity=1.5),
+            )
+            model.set_per_particle(per_particle)
+            return model
+
+        # An integrated model scales by one luminosity, for spectra and lines
+        # (whose spectra come from a per-particle model here)
+        stars = _stars({"dust_T": self.PARAMS["dust_T"]})
+        stars.tau_v = 0.5
+        with pytest.raises(
+            exceptions.InconsistentArguments, match="isn't per-particle"
+        ):
+            stars.get_spectra(model(False))
+        stars.get_spectra(model(True))
+        with pytest.raises(
+            exceptions.InconsistentArguments, match="isn't per-particle"
+        ):
+            stars.get_lines(LINE_IDS, model(False))
+
+        # One value per particle
+        stars = _stars({})
+        stars.tau_v = 0.5
+        stars.dust_T = self.PARAMS["dust_T"][:3]
+        with pytest.raises(
+            exceptions.InconsistentArguments, match="has 5 particles"
+        ):
+            stars.get_spectra(model(True))
+
+        # Without a model every row is evaluated (unscaled)
+        generator = Greybody(temperature=self.PARAMS["dust_T"], emissivity=1.5)
+        rows = generator._get_normalised_emission(
+            generator._extract_params(None, None),
+            np.logspace(11, 13, 20) * Hz,
+            0.0,
+        )
+        assert np.shape(rows) == (5, 20)
+
 
 class TestPerRowHelpers:
     """Tests for get_row_params and evaluate_per_row."""
@@ -259,6 +367,20 @@ class TestPerRowHelpers:
         np.testing.assert_array_equal(
             out, [[1, 5, 9], [2, 6, 9], [1, 5, 9], [3, 6, 9]]
         )
+
+    def test_many_rows(self):
+        """Every row gets its own set's result, in order."""
+        rng = np.random.default_rng(1)
+        x = rng.integers(0, 50, 2000).astype(float)
+        calls = []
+
+        def func(x):
+            calls.append(x)
+            return np.array([x, 2 * x])
+
+        out = evaluate_per_row({"x": x}, func)
+        assert len(calls) == np.unique(x).size
+        np.testing.assert_array_equal(out, np.column_stack([x, 2 * x]))
 
     def test_no_rows(self):
         """Without per row values the function is called as it is."""

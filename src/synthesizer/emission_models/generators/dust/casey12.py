@@ -37,6 +37,20 @@ if TYPE_CHECKING:
     from synthesizer.components.component import Component
 
 
+@accepts(temperature=K)
+def _temperature_in_kelvin(temperature):
+    """Check a temperature has units and convert it to K.
+
+    Args:
+        temperature (unyt_quantity/unyt_array/ParameterList):
+            The temperature.
+
+    Returns:
+        The temperature in K.
+    """
+    return temperature
+
+
 class Casey12(DustEmission):
     """A class to generate dust emission spectra using the Casey (2012) model.
 
@@ -128,15 +142,10 @@ class Casey12(DustEmission):
             scaler (EmissionModel):
                 The name of the emission to use to scale the dust emission by.
         """
-        # A string is an alias for an emitter attribute, anything else needs
-        # units
+        # A string is an alias for an emitter attribute, anything else (a
+        # value, or a declaration such as a ParameterList) needs units
         if temperature is not None and not isinstance(temperature, str):
-            if not hasattr(temperature, "units"):
-                raise exceptions.MissingUnits(
-                    "temperature is missing units! Expected to be in K (or "
-                    "equivalent)."
-                )
-            temperature = temperature.to(K)
+            temperature = _temperature_in_kelvin(temperature)
         self.temperature = temperature
         self.emissivity = emissivity
         self.alpha = alpha
@@ -469,7 +478,9 @@ class Casey12(DustEmission):
         # Get the emission per unit luminosity (one row each if a parameter
         # holds one value per population or particle)
         nu = (c / lams).to(Hz)
-        lnu = self._get_normalised_emission(params, nu, redshift, lam=lams)
+        lnu = self._get_normalised_emission(
+            params, nu, redshift, lam=lams, emitter=emitter, model=model
+        )
 
         # Scale it by the luminosity it reprocesses, at the output precision
         scaling = self.get_scaling(emitter, model, emissions)
@@ -537,7 +548,9 @@ class Casey12(DustEmission):
         # Get the emission per unit luminosity at the line wavelengths (one
         # row each if a parameter holds one value per population or particle)
         nu = (c / line_lams).to(Hz)
-        lnu = self._get_normalised_emission(params, nu, redshift)
+        lnu = self._get_normalised_emission(
+            params, nu, redshift, emitter=emitter, model=model
+        )
 
         # Scale it by the luminosity it reprocesses, at the output precision
         scaling = self.get_scaling(emitter, model, spectra)

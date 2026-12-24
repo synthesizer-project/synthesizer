@@ -186,7 +186,9 @@ class Blackbody(DustEmission):
         # Get the emission per unit luminosity (one row each if a parameter
         # holds one value per population or particle)
         nu = (c / lams).to(Hz)
-        lnu = self._get_normalised_emission(params, nu, redshift, lam=lams)
+        lnu = self._get_normalised_emission(
+            params, nu, redshift, lam=lams, emitter=emitter, model=model
+        )
 
         # Scale it by the luminosity it reprocesses, at the output precision
         scaling = self.get_scaling(emitter, model, emissions)
@@ -254,7 +256,9 @@ class Blackbody(DustEmission):
         # Get the emission per unit luminosity at the line wavelengths (one
         # row each if a parameter holds one value per population or particle)
         nu = (c / line_lams).to(Hz)
-        lnu = self._get_normalised_emission(params, nu, redshift)
+        lnu = self._get_normalised_emission(
+            params, nu, redshift, emitter=emitter, model=model
+        )
 
         # Scale it by the luminosity it reprocesses, at the output precision
         scaling = self.get_scaling(emitter, model, spectra)
