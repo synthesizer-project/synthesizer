@@ -49,7 +49,7 @@ def test_matches_exact(cls, lam):
         cls (type): The IGM model.
         lam (unyt_array): The rest-frame wavelengths.
     """
-    igm = cls().tabulate(lam=lam, **SETTINGS)
+    igm = cls().tabulate(lam, **SETTINGS)
     for z in REDSHIFTS:
         tabulated = igm.get_transmission(z, lam * (1 + z))
         exact = _exact(igm, z, lam * (1 + z))
@@ -64,8 +64,8 @@ def test_matches_exact(cls, lam):
 
 def test_cgm_is_exact(lam):
     """Asada25's CGM is computed exactly, not interpolated."""
-    with_cgm = Asada25().tabulate(lam=lam, **SETTINGS)
-    without = Asada25(add_cgm=False).tabulate(lam=lam, **SETTINGS)
+    with_cgm = Asada25().tabulate(lam, **SETTINGS)
+    without = Asada25(add_cgm=False).tabulate(lam, **SETTINGS)
     red = lam.value > 1216
     for z in (5.99, 6.0, 7.3):
         lam_obs = lam * (1 + z)
@@ -90,7 +90,7 @@ def test_batch_matches_single(cls, lam):
     """
     # Rows in and outside the table, tabulated and exact
     z = np.array([0.3, 3.1, 6.2, 9.9, 12.0])
-    for igm in (cls(), cls().tabulate(lam=lam, **SETTINGS)):
+    for igm in (cls(), cls().tabulate(lam, **SETTINGS)):
         batch = igm.get_transmission_batch(z, lam)
         assert batch.shape == (z.size, lam.size)
         for row, zi in zip(batch, z):
@@ -98,10 +98,15 @@ def test_batch_matches_single(cls, lam):
                 row, igm.get_transmission(zi, lam * (1 + zi)), rtol=1e-12
             )
 
+        # Interpolating with several threads gives the same rows
+        np.testing.assert_array_equal(
+            igm.get_transmission_batch(z, lam, nthreads=2), batch
+        )
+
 
 def test_falls_back_to_exact(lam):
     """Anything the tables can't answer is computed exactly."""
-    igm = Inoue14().tabulate(lam=lam, **SETTINGS)
+    igm = Inoue14().tabulate(lam, **SETTINGS)
     z = 3.0
 
     # A redshift outside the table
@@ -118,27 +123,11 @@ def test_falls_back_to_exact(lam):
     )
 
     # Observed wavelengths that aren't the rest-frame array times 1 + z
-    # (e.g. with a peculiar velocity)
-    shifted = lam * (1 + z) * 1.001
-    np.testing.assert_array_equal(
-        igm.get_transmission(z, shifted), _exact(igm, z, shifted)
-    )
-
-
-def test_tabulated_when_seen_twice(lam):
-    """A new wavelength array is tabulated the min_hits-th time it is seen."""
-    igm = Inoue14().tabulate(**SETTINGS)
-    z = 3.0
-    first = igm.get_transmission(z, lam * (1 + z))
-    np.testing.assert_array_equal(first, _exact(igm, z, lam * (1 + z)))
-    assert len(igm._table._entries) == 0
-    igm.get_transmission(z + 0.5, lam * (1 + z + 0.5))
-    assert len(igm._table._entries) == 1
-
-    # Tabulated straight away with min_hits=1
-    igm = Inoue14().tabulate(min_hits=1, **SETTINGS)
-    igm.get_transmission(z, lam * (1 + z))
-    assert len(igm._table._entries) == 1
+    # (e.g. with a peculiar velocity), or another wavelength array
+    for lam_obs in (lam * (1 + z) * 1.001, lam[::2] * (1 + z)):
+        np.testing.assert_array_equal(
+            igm.get_transmission(z, lam_obs), _exact(igm, z, lam_obs)
+        )
 
 
 def test_sed_fluxes(test_grid):
@@ -151,7 +140,7 @@ def test_sed_fluxes(test_grid):
 
     point = test_grid.get_grid_point(log10ages=6.5, metallicities=0.01)
     sed = test_grid.get_sed_at_grid_point(point, spectra_type="incident")
-    igm = Inoue14().tabulate(lam=test_grid.lam, **SETTINGS)
+    igm = Inoue14().tabulate(test_grid.lam, **SETTINGS)
 
     # (Below ~1 A the exact transmission overflows, so isn't compared)
     keep = test_grid.lam.value > 100
@@ -165,19 +154,15 @@ def test_sed_fluxes(test_grid):
 
 
 def test_identity_and_copies(lam):
-    """Tabulation is part of a model's identity, and copies share tables."""
-    tabulated = Inoue14().tabulate(**SETTINGS)
-    assert tabulated != Inoue14()
-    assert tabulated == Inoue14().tabulate(**SETTINGS)
-    assert hash(tabulated) == hash(Inoue14().tabulate(**SETTINGS))
-    assert tabulated != Inoue14().tabulate(z_max=10.0, dz=0.1)
-    assert tabulated.is_tabulated and not Inoue14().is_tabulated
-    assert tabulated.untabulate() == Inoue14()
+    """A tabulated model is only equal to its copies, which share tables."""
+    igm = Inoue14().tabulate(lam, **SETTINGS)
+    copied = copy.deepcopy(igm)
+    assert copied._tables is igm._tables
+    assert copied == igm and hash(copied) == hash(igm)
+    assert igm != Inoue14()
+    assert igm != Inoue14().tabulate(lam, **SETTINGS)
 
-    igm = Inoue14().tabulate(lam=lam, **SETTINGS)
-    assert copy.deepcopy(igm)._table is igm._table
     restored = pickle.loads(pickle.dumps(igm))
-    assert len(restored._table._entries) == 1
     np.testing.assert_array_equal(
         restored.get_transmission(4.0, lam * 5.0),
         igm.get_transmission(4.0, lam * 5.0),
@@ -188,18 +173,15 @@ def test_tabulate_checks(lam):
     """Models that can't be tabulated as asked raise."""
     # A parameter naming an attribute of the emitter has no value to use
     with pytest.raises(exceptions.InconsistentArguments, match="values"):
-        Inoue14(scale_tau="igm_scale_tau").tabulate()
-
-    # Absorption redward of the wavelengths a model says it tabulates
-    class Truncated(Inoue14):
-        _tabulated_lam_rest_max = 1000.0
-
-    with pytest.raises(exceptions.InconsistentArguments, match="redward"):
-        Truncated().tabulate(lam=lam, **SETTINGS)
+        Inoue14(scale_tau="igm_scale_tau").tabulate(lam)
 
     with pytest.raises(exceptions.InconsistentArguments, match="z_max"):
-        Inoue14().tabulate(z_max=1.0, z_min=2.0)
+        Inoue14().tabulate(lam, z_max=1.0, z_min=2.0)
 
-    # Wavelengths given without units are taken to be in Angstrom
-    igm = Inoue14().tabulate(lam=lam.value, **SETTINGS)
-    assert len(igm._table._entries) == 1
+    # Wavelengths given without units are taken to be in Angstrom, and only
+    # the wavelengths absorbed (blueward of Lyman-alpha) are tabulated
+    igm = Inoue14().tabulate([lam.value, lam[::2]], **SETTINGS)
+    assert len(igm._tables.tables) == 2
+    _, absorbed, logtau = igm._tables.tables[0]
+    np.testing.assert_array_equal(absorbed, lam.value < 1216)
+    assert logtau.shape == (igm._tables.z_grid.size, absorbed.sum())

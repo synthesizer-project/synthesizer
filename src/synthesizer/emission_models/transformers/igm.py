@@ -9,7 +9,6 @@ and are not designed to be used directly by the user.
 
 import copy
 import os
-import threading
 from functools import lru_cache
 
 import matplotlib.pyplot as plt
@@ -20,10 +19,11 @@ from synthesizer import exceptions
 from synthesizer.emission_models.transformers.transformer import Transformer
 from synthesizer.emission_models.utils import get_params
 from synthesizer.exceptions import UnimplementedFunctionality
-from synthesizer.units import accepts
+from synthesizer.extensions.grid_interpolation import interpolate_grid_array
+from synthesizer.units import accepts, get_values_in_unit
 from synthesizer.utils import sigmoid
 from synthesizer.utils.operation_timers import timed
-from synthesizer.utils.util_funcs import obj_to_hashable
+from synthesizer.utils.util_funcs import dicts_equal, obj_to_hashable
 
 # Define the path to the data files
 filepath = os.path.abspath(__file__)
@@ -79,306 +79,156 @@ class _TransmissionKey:
             return NotImplemented
         return (
             self.redshift == other.redshift
-            and self.params.keys() == other.params.keys()
-            and all(
-                np.array_equal(self.params[key], other.params[key])
-                for key in self.params
-            )
+            and dicts_equal(self.params, other.params)
             and np.array_equal(self.lam_obs, other.lam_obs)
         )
 
 
-def _same_params(a, b):
-    """Check two resolved IGM parameter dicts hold the same values.
+class _IGMTables:
+    """Tables of an IGM model's log(tau), one per rest-frame wavelength array.
 
-    Args:
-        a (dict): Resolved parameters.
-        b (dict): Resolved parameters.
-
-    Returns:
-        bool: Whether they hold the same values.
-    """
-    return a.keys() == b.keys() and all(np.array_equal(a[k], b[k]) for k in a)
-
-
-def _angstrom_values(lam):
-    """Get wavelengths as a float64 array in Angstrom.
-
-    Args:
-        lam (unyt_array/array): Wavelengths (Angstrom if unitless).
-
-    Returns:
-        np.ndarray: The wavelengths in Angstrom.
-    """
-    if hasattr(lam, "units"):
-        return np.asarray(lam.to_value(angstrom), dtype=np.float64)
-    return np.asarray(lam, dtype=np.float64)
-
-
-class _TableEntry:
-    """The tabulated transmission for one rest-frame wavelength array.
+    See IGMBase.tabulate. Each table holds log(tau) at every redshift of the
+    tables for the wavelengths the model absorbs at any of them, and is
+    interpolated in log(1 + z) by the grid interpolation extension. Tables
+    are only read once built, so copies of the model share them.
 
     Attributes:
-        lam_rest (np.ndarray): The rest-frame wavelengths (Angstrom).
-        blue (slice/np.ndarray): The wavelengths that are tabulated (those
-            blueward of the model's _tabulated_lam_rest_max).
-        logtau (np.ndarray): log(tau) at each redshift of the table and
-            each tabulated wavelength, with shape (n_z, n_blue).
-        atol (np.ndarray): How far a wavelength array can be from lam_rest
-            and still match it.
+        params (dict): The model parameters the tables were built with.
+        z_grid (np.ndarray): The redshifts of the tables.
+        log1pz (np.ndarray): log(1 + z) at each redshift of the tables.
+        tables (list): (lam_rest, absorbed, logtau) for each wavelength
+            array, where absorbed masks the tabulated wavelengths and logtau
+            has shape (n_z, number absorbed).
     """
 
-    __slots__ = ("lam_rest", "blue", "logtau", "atol")
-
-    def __init__(self, lam_rest, blue, logtau, rtol):
-        """Store the table for one wavelength array.
+    def __init__(self, igm, lams, z_min, z_max, dz, dtype):
+        """Tabulate a model (see IGMBase.tabulate for the arguments).
 
         Args:
-            lam_rest (np.ndarray): The rest-frame wavelengths (Angstrom).
-            blue (slice/np.ndarray): The tabulated wavelengths.
-            logtau (np.ndarray): log(tau), with shape (n_z, n_blue).
-            rtol (float): The relative tolerance for matching wavelengths.
-        """
-        self.lam_rest = lam_rest
-        self.blue = blue
-        self.logtau = logtau
-        self.atol = rtol * np.abs(lam_rest)
-
-    def matches(self, lam_rest):
-        """Check a wavelength array is this entry's (within tolerance).
-
-        Args:
-            lam_rest (np.ndarray): Rest-frame wavelengths (Angstrom).
-
-        Returns:
-            bool: Whether the arrays match.
-        """
-        ref, atol = self.lam_rest, self.atol
-        if lam_rest.shape != ref.shape:
-            return False
-        if abs(lam_rest[0] - ref[0]) > atol[0]:
-            return False
-        if abs(lam_rest[-1] - ref[-1]) > atol[-1]:
-            return False
-        return bool(np.all(np.abs(lam_rest - ref) <= atol))
-
-
-class _IGMTable:
-    """Tables of an IGM model's transmission (see IGMBase.tabulate).
-
-    For each rest-frame wavelength array seen, log(tau) is tabulated on a
-    grid of redshifts and interpolated linearly in log(1 + z). The tables
-    hold the model's own parameters at the time it was tabulated.
-
-    Attributes:
-        params (dict): The model parameters the tables are built with.
-        z_grid (np.ndarray): The redshifts of the table.
-        z_min (float): The lowest redshift of the table.
-        z_max (float): The highest redshift of the table.
-        dz (float): The redshift spacing of the table.
-        min_hits (int): How many times a wavelength array must be seen
-            before it is tabulated.
-        max_tables (int): The most wavelength arrays held at once.
-        dtype (np.dtype): The storage type of log(tau).
-        rtol (float): The relative tolerance for matching wavelengths.
-    """
-
-    def __init__(
-        self, params, z_min, z_max, dz, min_hits, max_tables, dtype, rtol
-    ):
-        """Set up empty tables (see IGMBase.tabulate for the arguments).
-
-        Args:
-            params (dict): The model parameters the tables are built with.
-            z_min (float): The lowest redshift of the table.
-            z_max (float): The highest redshift of the table.
-            dz (float): The redshift spacing of the table.
-            min_hits (int): How many times a wavelength array must be seen
-                before it is tabulated.
-            max_tables (int): The most wavelength arrays held at once.
-            dtype (np.dtype): The storage type of log(tau).
-            rtol (float): The relative tolerance for matching wavelengths.
+            igm (IGMBase): The model to tabulate.
+            lams (list): The rest-frame wavelength arrays to tabulate.
+            z_min (float): The lowest redshift of the tables.
+            z_max (float): The highest redshift of the tables.
+            dz (float): The redshift spacing of the tables.
+            dtype (np.dtype): The storage type of the tables.
         """
         if z_max <= z_min or dz <= 0:
             raise exceptions.InconsistentArguments(
                 "Tabulating an IGM needs z_max > z_min and dz > 0."
             )
+        self.params = copy.deepcopy(igm._get_igm_params(None))
         n_z = int(np.ceil((z_max - z_min) / dz - 1e-9)) + 1
-        self.params = params
-        self.z_min = float(z_min)
-        self.dz = float(dz)
-        self.z_grid = self.z_min + self.dz * np.arange(n_z)
-        self.z_max = float(self.z_grid[-1])
-        self._log1pz = np.log1p(self.z_grid)
-        self.min_hits = int(min_hits)
-        self.max_tables = int(max_tables)
-        self.dtype = np.dtype(dtype)
-        self.rtol = float(rtol)
-
-        # The entries are replaced (never modified) so that lookups can
-        # read them without a lock
-        self._entries = ()
-        self._pending = []
-        self._lock = threading.Lock()
-
-    @property
-    def key(self):
-        """The settings defining the tabulated transmissions."""
-        return (self.z_min, self.z_max, self.dz, self.dtype.str)
+        self.z_grid = z_min + dz * np.arange(n_z)
+        self.log1pz = np.log1p(self.z_grid).astype(dtype)
+        self.tables = [
+            self._build(
+                igm, np.array(get_values_in_unit(lam, angstrom)), dtype
+            )
+            for lam in lams
+        ]
 
     def __deepcopy__(self, memo):
         """Share the tables between copies (they are never modified)."""
         return self
 
-    def __getstate__(self):
-        """Drop the lock (and arrays seen too few times) when pickling."""
-        state = self.__dict__.copy()
-        del state["_lock"]
-        state["_pending"] = []
-        return state
-
-    def __setstate__(self, state):
-        """Restore the tables and recreate the lock."""
-        self.__dict__.update(state)
-        self._lock = threading.Lock()
-
-    def covers(self, redshift, params):
-        """Check the tables can give a transmission.
-
-        Args:
-            redshift (float/np.ndarray): The redshift(s).
-            params (dict): The resolved model parameters.
-
-        Returns:
-            bool/np.ndarray: Whether each redshift is covered (all False if
-                the parameters aren't the ones tabulated).
-        """
-        inside = (redshift >= self.z_min) & (redshift <= self.z_max)
-        if not _same_params(params, self.params):
-            return inside & False
-        return inside
-
-    def _find(self, lam_rest):
-        """Get the entry for a wavelength array if there is one."""
-        for entry in self._entries:
-            if entry.matches(lam_rest):
-                return entry
-        return None
-
-    def entry(self, igm, lam_rest, hits=1):
-        """Get the entry for a wavelength array, tabulating it if due.
-
-        Args:
-            igm (IGMBase): The model to tabulate.
-            lam_rest (np.ndarray): Rest-frame wavelengths (Angstrom).
-            hits (int): How many times the array is being seen.
-
-        Returns:
-            _TableEntry: The entry, or None if the array hasn't been seen
-                min_hits times yet.
-        """
-        found = self._find(lam_rest)
-        if found is not None:
-            return found
-        with self._lock:
-            found = self._find(lam_rest)
-            if found is not None:
-                return found
-            for pending in self._pending:
-                if pending[0].matches(lam_rest):
-                    pending[1] += hits
-                    break
-            else:
-                pending = [
-                    _TableEntry(lam_rest.copy(), None, None, self.rtol),
-                    hits,
-                ]
-                self._pending = (self._pending + [pending])[-32:]
-            if pending[1] < self.min_hits:
-                return None
-            self._pending = [p for p in self._pending if p is not pending]
-            found = self._build(igm, lam_rest.copy())
-            self._entries = (self._entries + (found,))[-self.max_tables :]
-            return found
-
-    def _build(self, igm, lam_rest):
+    def _build(self, igm, lam_rest, dtype):
         """Tabulate log(tau) for one rest-frame wavelength array.
 
         Args:
             igm (IGMBase): The model to tabulate.
             lam_rest (np.ndarray): Rest-frame wavelengths (Angstrom).
+            dtype (np.dtype): The storage type of the table.
 
         Returns:
-            _TableEntry: The table.
+            tuple: (lam_rest, absorbed, logtau), see the class docstring.
         """
-        lam_max = igm._tabulated_lam_rest_max
-        is_blue = lam_rest < lam_max
-        blue = np.flatnonzero(is_blue)
-        if blue.size and blue[-1] - blue[0] + 1 == blue.size:
-            blue = slice(int(blue[0]), int(blue[-1]) + 1)
-
         # The models overflow far blueward of the Lyman limit (e.g. below
         # ~1 A), which they handle by clipping, so don't warn for each
         # redshift of the table
+        logtau = np.empty((self.z_grid.size, lam_rest.size), dtype)
+        absorbed = np.zeros(lam_rest.size, dtype=bool)
         with np.errstate(over="ignore", invalid="ignore"):
-            # Check the transmission is 1 redward of the tabulated wavelengths
-            if not is_blue.all():
-                lam_red = lam_rest[~is_blue]
-                for z in (self.z_grid[-1], 0.5 * (self.z_min + self.z_max)):
-                    transmission = igm._tabulated_transmission(
-                        z, lam_red * (1.0 + z) * angstrom, self.params
+            for i, z in enumerate(self.z_grid):
+                transmission = np.asarray(
+                    igm._tabulated_transmission(
+                        z, lam_rest * (1.0 + z) * angstrom, self.params
                     )
-                    if np.any(np.abs(np.asarray(transmission) - 1.0) > 1e-12):
-                        raise exceptions.InconsistentArguments(
-                            f"{igm!r} absorbs redward of the {lam_max} A it "
-                            "tabulates up to."
-                        )
+                )
+                tau = -np.log(np.clip(transmission, 1e-300, 1.0))
+                absorbed |= tau > 0
+                logtau[i] = np.log(np.maximum(tau, 1e-30))
 
-            lam_blue = lam_rest[blue]
-            logtau = np.empty(
-                (self.z_grid.size, lam_blue.size), dtype=self.dtype
-            )
-            if lam_blue.size:
-                for i, z in enumerate(self.z_grid):
-                    transmission = np.asarray(
-                        igm._tabulated_transmission(
-                            float(z),
-                            lam_blue * (1.0 + z) * angstrom,
-                            self.params,
-                        ),
-                        dtype=np.float64,
-                    )
-                    tau = -np.log(np.clip(transmission, 1e-300, 1.0))
-                    logtau[i] = np.log(np.maximum(tau, 1e-30))
-                igm._prepare_table(lam_blue, self.z_grid, logtau)
-        return _TableEntry(lam_rest, blue, logtau, self.rtol)
+        # Only keep the wavelengths absorbed at some redshift (roughly those
+        # blueward of Lyman-alpha), the rest are transmitted at every one
+        logtau = np.ascontiguousarray(logtau[:, absorbed])
+        igm._prepare_table(lam_rest[absorbed], self.z_grid, logtau)
+        return lam_rest, absorbed, logtau
 
-    def transmission(self, igm, redshift, lam_rest, params, entry):
-        """Interpolate the transmission at many redshifts.
+    def find(self, lam_rest, params):
+        """Get the table for a wavelength array and the model's parameters.
+
+        Args:
+            lam_rest (np.ndarray): Rest-frame wavelengths (Angstrom), which
+                match a tabulated array if within a relative 1e-8 of it
+                (lam * (1 + z) / (1 + z) isn't exactly lam).
+            params (dict): The resolved model parameters.
+
+        Returns:
+            tuple: The table (see the class docstring), or None if there is
+                none for these wavelengths and parameters.
+        """
+        if not dicts_equal(params, self.params):
+            return None
+        for table in self.tables:
+            if table[0].shape == lam_rest.shape and np.allclose(
+                lam_rest, table[0], rtol=1e-8, atol=0.0
+            ):
+                return table
+        return None
+
+    def inside(self, redshift):
+        """Check which redshifts the tables cover.
+
+        Args:
+            redshift (float/np.ndarray): The redshift(s).
+
+        Returns:
+            bool/np.ndarray: Whether each redshift is covered.
+        """
+        return (redshift >= self.z_grid[0]) & (redshift <= self.z_grid[-1])
+
+    def interpolate(self, igm, table, redshift, lam_rest, params, nthreads=1):
+        """Interpolate the transmission at redshifts the tables cover.
 
         Args:
             igm (IGMBase): The tabulated model.
-            redshift (np.ndarray): The redshifts (all covered by the table).
-            lam_rest (np.ndarray): Rest-frame wavelengths (Angstrom).
+            table (tuple): The table for the wavelengths (see find).
+            redshift (np.ndarray): The redshifts.
+            lam_rest (np.ndarray): The rest-frame wavelengths asked for
+                (Angstrom), matching the table's.
             params (dict): The resolved model parameters.
-            entry (_TableEntry): The entry for lam_rest.
+            nthreads (int): The number of threads to interpolate with.
 
         Returns:
             np.ndarray: The transmission, with shape (n_z, n_lam).
         """
+        _, absorbed, logtau = table
         out = np.ones((redshift.size, lam_rest.size))
-        if entry.logtau.shape[1]:
-            # Interpolate log(tau) linearly in log(1 + z): at fixed rest
-            # wavelength the optical depths are power laws in (1 + z)
-            index = ((redshift - self.z_min) / self.dz).astype(np.int64)
-            index = np.clip(index, 0, self.z_grid.size - 2)
-            weight = (np.log1p(redshift) - self._log1pz[index]) / (
-                self._log1pz[index + 1] - self._log1pz[index]
+        if logtau.shape[1] and redshift.size:
+            # At fixed rest wavelength the optical depths are power laws in
+            # 1 + z, so log(tau) is interpolated linearly in log(1 + z)
+            logtau_z = interpolate_grid_array(
+                logtau,
+                (self.log1pz,),
+                (np.log1p(redshift),),
+                1,
+                redshift.size,
+                logtau.shape[1],
+                "cic",
+                nthreads,
+                np.dtype(np.float64),
             )
-            logtau = entry.logtau[index].astype(np.float64)
-            logtau *= (1.0 - weight)[:, None]
-            logtau += weight[:, None] * entry.logtau[index + 1]
-            out[:, entry.blue] = np.exp(-np.exp(logtau))
+            out[:, absorbed] = np.exp(-np.exp(logtau_z))
         return igm._finish_tabulated(out, redshift, lam_rest, params)
 
 
@@ -393,10 +243,8 @@ class IGMBase(Transformer):
         name (str): Name of the model.
     """
 
-    # The rest-frame wavelength (Angstrom) redward of which the tabulated
-    # part of the transmission (_tabulated_transmission) is exactly 1, so
-    # that only bluer wavelengths are tabulated (infinite tabulates all)
-    _tabulated_lam_rest_max = np.inf
+    # The tables of the transmission, if tabulated (see tabulate)
+    _tables = None
 
     def __init__(self, name, required_params=()):
         """Initialize the IGMBase class.
@@ -410,9 +258,6 @@ class IGMBase(Transformer):
         """
         self.name = name
 
-        # The tables of the transmission, if tabulated (see tabulate)
-        self._table = None
-
         # Initialize the base class
         Transformer.__init__(self, required_params=required_params)
 
@@ -424,7 +269,7 @@ class IGMBase(Transformer):
         """Compare IGM type and transmission-defining configuration."""
         if type(self) is not type(other):
             return NotImplemented
-        return self._tabulation_key() == other._tabulation_key() and all(
+        return self._tables is other._tables and all(
             np.array_equal(getattr(self, key), getattr(other, key))
             for key in getattr(self, "_equality_params", self._required_params)
         )
@@ -434,7 +279,7 @@ class IGMBase(Transformer):
         return hash(
             (
                 type(self),
-                self._tabulation_key(),
+                self._tables is None,
                 obj_to_hashable(
                     [
                         getattr(self, key)
@@ -446,26 +291,7 @@ class IGMBase(Transformer):
             )
         )
 
-    def _tabulation_key(self):
-        """Get the settings of the tables (None if not tabulated)."""
-        table = getattr(self, "_table", None)
-        return None if table is None else table.key
-
-    @property
-    def is_tabulated(self):
-        """Whether the transmission is tabulated (see tabulate)."""
-        return getattr(self, "_table", None) is not None
-
-    def tabulate(
-        self,
-        z_max=20.0,
-        dz=0.02,
-        lam=None,
-        z_min=0.0,
-        min_hits=2,
-        max_tables=8,
-        dtype=np.float32,
-    ):
+    def tabulate(self, lam, z_max=20.0, dz=0.02, z_min=0.0, dtype=np.float32):
         """Tabulate the transmission, to get it quickly at any redshift.
 
         Computing the transmission at a new redshift costs several
@@ -474,83 +300,57 @@ class IGMBase(Transformer):
         redshift and wavelengths repeat exactly. Observing many sources at
         different redshifts therefore spends most of its time here.
 
-        A tabulated model instead tabulates log(tau) on each rest-frame
-        wavelength array it is used with, at every redshift of a grid, and
+        A tabulated model instead tabulates log(tau) on rest-frame
+        wavelength arrays (e.g. grid.lam), at every redshift of a grid, and
         interpolates it linearly in log(1 + z) (at fixed rest wavelength the
         optical depths are power laws in 1 + z, so this is accurate except
         near the redshifts where they switch). Spectra observed at redshift
         z have observed wavelengths lam * (1 + z), so every redshift maps
         back to the same rest-frame array. With the defaults, on that grid
-        a lookup takes ~0.08 ms (~70 times faster than Inoue14), and above
-        100 A in the rest frame the transmission differs from the exact one
-        by at most 4e-4 (band magnitudes by < 1e-4).
+        tabulating takes ~2 s, a lookup ~0.1 ms, and above 100 A in the rest
+        frame the transmission differs from the exact one by at most 4e-4
+        (band magnitudes by < 1e-4).
 
-        A wavelength array is tabulated the min_hits-th time it is seen,
-        which costs one exact evaluation per redshift of the table (~2 s
-        for Inoue14 on that grid), or straight away if given as lam. Anything
-        the tables can't answer is computed exactly: redshifts outside
-        [z_min, z_max], observed wavelengths that aren't a tabulated array
-        times 1 + z (e.g. spectra with a peculiar velocity), and parameters
-        other than the model's own (e.g. a scale_tau set on the emitter).
+        Anything the tables can't answer is computed exactly: redshifts
+        outside [z_min, z_max], observed wavelengths that aren't a tabulated
+        array times 1 + z (e.g. spectra with a peculiar velocity or on
+        another wavelength array), and parameters other than the model's own
+        (e.g. a scale_tau set on the emitter).
 
-        A tabulated model isn't equal to an exact one (or one tabulated with
-        different settings), since their transmissions differ slightly.
+        A tabulated model is only equal to itself (and its copies), since
+        its transmission differs slightly from an exact one.
 
         Args:
-            z_max (float): The highest redshift of the table.
-            dz (float): The redshift spacing of the table.
-            lam (unyt_array/list): Rest-frame wavelength array(s) to tabulate
-                straight away, e.g. grid.lam.
-            z_min (float): The lowest redshift of the table.
-            min_hits (int): Tabulate a wavelength array the min_hits-th time
-                it is seen (computing it exactly until then), so arrays only
-                seen once don't cost a table.
-            max_tables (int): The most wavelength arrays tabulated at once
-                (the oldest is dropped). Each table holds n_z x n_lam values
-                of dtype for the wavelengths blueward of Lyman-alpha, e.g.
-                14 MB for a BPASS grid with the defaults.
+            lam (unyt_array/list): The rest-frame wavelength array(s) to
+                tabulate (Angstrom if unitless). Each table holds n_z values
+                of dtype for every wavelength the model absorbs, e.g. 14 MB
+                for a BPASS grid with the defaults.
+            z_max (float): The highest redshift of the tables.
+            dz (float): The redshift spacing of the tables.
+            z_min (float): The lowest redshift of the tables.
             dtype (np.dtype): The storage type of the tables.
 
         Returns:
-            IGMBase: This model, e.g. igm = Inoue14().tabulate().
+            IGMBase: This model, e.g. igm = Inoue14().tabulate(grid.lam).
 
         Raises:
             InconsistentArguments: If a parameter of the model names an
                 attribute of the emitter rather than holding a value.
         """
         try:
-            params = copy.deepcopy(self._get_igm_params(None))
+            self._tables = _IGMTables(
+                self,
+                lam if isinstance(lam, (list, tuple)) else [lam],
+                z_min,
+                z_max,
+                dz,
+                dtype,
+            )
         except exceptions.MissingAttribute as err:
             raise exceptions.InconsistentArguments(
                 f"Can't tabulate {self!r}: its parameters must be values, "
                 "not names of attributes of the emitter."
             ) from err
-        self._table = _IGMTable(
-            params,
-            z_min,
-            z_max,
-            dz,
-            min_hits,
-            max_tables,
-            dtype,
-            rtol=1e-8,
-        )
-        if lam is not None:
-            for this_lam in lam if isinstance(lam, (list, tuple)) else [lam]:
-                self._table.entry(
-                    self,
-                    _angstrom_values(this_lam).reshape(-1),
-                    hits=self._table.min_hits,
-                )
-        return self
-
-    def untabulate(self):
-        """Compute the transmission exactly again, dropping any tables.
-
-        Returns:
-            IGMBase: This model.
-        """
-        self._table = None
         return self
 
     def get_transmission(
@@ -577,20 +377,18 @@ class IGMBase(Transformer):
         params = self._get_igm_params(emitter, model, emission)
 
         # Look the transmission up if the model is tabulated (see tabulate)
-        table = getattr(self, "_table", None)
+        tables = self._tables
         if (
-            table is not None
+            tables is not None
             and np.ndim(redshift) == 0
             and np.ndim(lam_obs) == 1
-            and len(lam_obs) > 0
-            and table.covers(float(redshift), params)
+            and tables.inside(redshift)
         ):
-            z = float(redshift)
-            lam_rest = _angstrom_values(lam_obs) / (1.0 + z)
-            entry = table.entry(self, lam_rest)
-            if entry is not None:
-                return table.transmission(
-                    self, np.array([z]), lam_rest, params, entry
+            lam_rest = get_values_in_unit(lam_obs, angstrom) / (1 + redshift)
+            table = tables.find(lam_rest, params)
+            if table is not None:
+                return tables.interpolate(
+                    self, table, np.array([float(redshift)]), lam_rest, params
                 )[0]
 
         return self._cached_transmission(
@@ -598,7 +396,14 @@ class IGMBase(Transformer):
         )
 
     def get_transmission_batch(
-        self, redshift, lam_rest, emitter=None, *, model=None, emission=None
+        self,
+        redshift,
+        lam_rest,
+        emitter=None,
+        *,
+        model=None,
+        emission=None,
+        nthreads=1,
     ):
         """Compute the transmission of many sources on one rest-frame grid.
 
@@ -618,26 +423,25 @@ class IGMBase(Transformer):
                 parameters.
             emission (Sed/LineCollection, optional): Emission to look up
                 parameters on after the model and before the emitter.
+            nthreads (int): The number of threads to interpolate with.
 
         Returns:
             np.ndarray: The transmission, with shape (n_sources, n_lam).
         """
         z = np.asarray(redshift, dtype=np.float64).reshape(-1)
-        lam = _angstrom_values(lam_rest).reshape(-1)
+        lam = get_values_in_unit(lam_rest, angstrom).reshape(-1)
         params = self._get_igm_params(emitter, model, emission)
         out = np.empty((z.size, lam.size))
         exact = np.ones(z.size, dtype=bool)
 
-        table = getattr(self, "_table", None)
-        if table is not None and z.size and lam.size:
-            covered = table.covers(z, params)
-            if covered.any():
-                entry = table.entry(self, lam, hits=int(covered.sum()))
-                if entry is not None:
-                    out[covered] = table.transmission(
-                        self, z[covered], lam, params, entry
-                    )
-                    exact = ~covered
+        tables = self._tables
+        table = tables.find(lam, params) if tables is not None else None
+        if table is not None:
+            inside = tables.inside(z)
+            out[inside] = tables.interpolate(
+                self, table, z[inside], lam, params, nthreads
+            )
+            exact = ~inside
 
         for row in np.flatnonzero(exact):
             out[row] = self._cached_transmission(
@@ -869,10 +673,6 @@ class Inoue14(IGMBase):
         adla1 (array): Coefficients for the Damped Lyman-alpha absorption.
         adla2 (array): Coefficients for the Damped Lyman-alpha absorption.
     """
-
-    # Every optical depth term only absorbs at lam_obs < lam_j (1 + z), and
-    # the longest lam_j is Lyman-alpha (1215.67 A)
-    _tabulated_lam_rest_max = 1216.0
 
     def __init__(self, scale_tau=1.0):
         """Initialize the Inoue14 class with a scaling factor for tau."""
@@ -1173,9 +973,6 @@ class Madau96(IGMBase):
 
     _equality_params = ("lams", "coefficients")
 
-    # Wavelengths beyond lams[0] (1 + z) are transmitted
-    _tabulated_lam_rest_max = 1216.0
-
     def __init__(self):
         """Initialize the Madau96 class."""
         # Initialize the base class
@@ -1367,10 +1164,6 @@ class Asada25(IGMBase):
         adla1 (array): Coefficients for the Damped Lyman-alpha absorption.
         adla2 (array): Coefficients for the Damped Lyman-alpha absorption.
     """
-
-    # The IGM part is Inoue14's, which only absorbs blueward of Lyman-alpha
-    # (the CGM, which reaches redward, is computed exactly when tabulated)
-    _tabulated_lam_rest_max = 1216.0
 
     def __init__(
         self,
