@@ -21,11 +21,11 @@ from synthesizer import exceptions
 from synthesizer.emission_models.base_model import EmissionModel
 from synthesizer.emission_models.generators.generator import Generator
 from synthesizer.emission_models.utils import (
-    evaluate_per_row,
+    check_per_particle_params,
     get_emission_label,
-    get_row_params,
+    get_per_particle_params,
 )
-from synthesizer.units import Units, accepts, get_array_quantity_view
+from synthesizer.units import Units, accepts
 from synthesizer.utils.integrate import trapezoid
 from synthesizer.utils.precision import get_float_dtype, resolve_out_dtype
 
@@ -45,6 +45,9 @@ def get_cmb_heating_factor(
 
     (See implementation in da Cunha+2013)
 
+    The temperature and emissivity can be arrays (e.g. one value per
+    particle) which broadcast against each other.
+
     Args:
         temperature (unyt_array):
             The temperature of the dust.
@@ -53,22 +56,24 @@ def get_cmb_heating_factor(
         redshift (float):
             The redshift of the galaxy
     """
-    # Temperature of CMB at redshift=0
-    _T_cmb_0 = 2.73 * K
+    # Work with the temperatures in K, since unyt can't raise a quantity to
+    # an array of powers (one emissivity per particle)
+    _T_dust = temperature.ndview
+    _T_cmb_0 = 2.73
     _T_cmb_redshift = _T_cmb_0 * (1 + redshift)
     _exp_factor = 4.0 + emissivity
 
     # Updated temperature accounting for CMB heating
     _temperature = (
-        temperature**_exp_factor
+        _T_dust**_exp_factor
         + _T_cmb_redshift**_exp_factor
         - _T_cmb_0**_exp_factor
     ) ** (1 / _exp_factor)
 
     # Factor by which the CMB boosts the infrared luminosity
-    cmb_factor: float = (_temperature / temperature) ** (4 + emissivity)
+    cmb_factor: float = (_temperature / _T_dust) ** _exp_factor
 
-    return cmb_factor, _temperature
+    return cmb_factor, _temperature * K
 
 
 @accepts(temperature=K)
@@ -131,6 +136,10 @@ def integrate_over_all_frequencies(lnu_func, temperature: unyt_quantity):
     holds all of the emission of a thermal spectrum at this temperature, so
     the result does not depend on the grid the spectrum is evaluated on.
 
+    Parameters with one value per particle are columns of shape
+    (nparticles, 1), so the spectra are evaluated on an (nparticles, 4096)
+    grid and integrated along its last axis.
+
     Args:
         lnu_func (callable):
             A function returning lnu (erg/s/Hz) for frequencies nu.
@@ -138,39 +147,19 @@ def integrate_over_all_frequencies(lnu_func, temperature: unyt_quantity):
             The dust temperature.
 
     Returns:
-        float:
+        float/np.ndarray:
             The bolometric luminosity in the luminosity unit of
-            Sed.bolometric_luminosity.
+            Sed.bolometric_luminosity, with shape (nparticles, 1) if a
+            parameter holds one value per particle.
     """
     nu = np.logspace(-6, 2, 4096) * (kb * temperature / h).to(Hz)
-    lnu = lnu_func(nu).to(erg / s / Hz).value
-    lum = trapezoid(lnu * nu.value, np.log(nu.value))
+    lnu = lnu_func(nu).to(erg / s / Hz).ndview
+    lum = trapezoid(lnu * nu.ndview, np.log(nu.ndview), axis=-1)
+
+    # One value per particle comes back as a column, like the parameters
+    if np.ndim(lum) > 0:
+        lum = lum[:, np.newaxis]
     return (lum * erg / s).to(Units().luminosity).value
-
-
-def sed_from_internal_units(lam, lnu):
-    """Make a Sed from luminosities in a Sed's internal units.
-
-    Args:
-        lam (unyt_array):
-            The wavelengths.
-        lnu (np.ndarray):
-            The spectral luminosity densities, in the units Sed stores them
-            in.
-
-    Returns:
-        Sed:
-            The spectra.
-    """
-    # Imported here to avoid a circular import
-    from synthesizer.emissions import Sed
-
-    unit = next(
-        cls.__dict__["lnu"].unit
-        for cls in Sed.__mro__
-        if "lnu" in cls.__dict__
-    )
-    return Sed(lam=lam, lnu=get_array_quantity_view(lnu, unit))
 
 
 class DustEmission(Generator):
@@ -386,27 +375,27 @@ class DustEmission(Generator):
         else:
             return 1.0
 
-    def _emission_per_luminosity(self, nu, redshift, lam=None, **params):
-        """Get the emission per unit scaling luminosity for one parameter set.
+    def _emission_per_luminosity(self, nu, redshift, **params):
+        """Get the emission per unit scaling luminosity.
 
         Implemented by each dust emission generator: the emission normalised
         to unit luminosity over all frequencies, times any CMB heating
-        factor.
+        factor. Parameters holding one value per particle are columns of
+        shape (nparticles, 1), so the result broadcasts to one row per
+        particle.
 
         Args:
             nu (unyt_array):
                 The frequencies at which to evaluate the emission.
             redshift (float):
                 The redshift for any CMB heating.
-            lam (unyt_array):
-                The wavelengths of nu when generating spectra, whose values
-                are then in the internal units of a Sed, or None for lines.
             **params (dict):
-                A single value of each of the generator's parameters.
+                The generator's parameters.
 
         Returns:
-            np.ndarray:
-                The emission per unit scaling luminosity at each frequency.
+            unyt_array:
+                The emission (erg/s/Hz) per unit scaling luminosity (in the
+                luminosity unit of Sed.bolometric_luminosity).
         """
         raise NotImplementedError(
             "_emission_per_luminosity must be implemented by dust emission "
@@ -414,15 +403,14 @@ class DustEmission(Generator):
         )
 
     def _get_normalised_emission(
-        self, params, nu, redshift, lam=None, emitter=None, model=None
+        self, params, nu, redshift, emitter=None, model=None
     ):
         """Get the emission per unit scaling luminosity.
 
-        A parameter holding one value per row (e.g. per particle) gives one
-        row of emission each, evaluated once for each distinct set of
-        parameters. Within an emission model each row is scaled by its own
-        luminosity, so this needs a per-particle model with one value per
-        particle.
+        A parameter holding one value per particle gives one row of emission
+        per particle. Within an emission model each row is then scaled by
+        its particle's own luminosity, so the model must be per particle,
+        with one value per particle of the emitter.
 
         Args:
             params (dict):
@@ -431,9 +419,6 @@ class DustEmission(Generator):
                 The frequencies at which to evaluate the emission.
             redshift (float):
                 The redshift for any CMB heating.
-            lam (unyt_array):
-                The wavelengths of nu when generating spectra, or None for
-                lines (see _emission_per_luminosity).
             emitter (Stars/Gas/BlackHole):
                 The object emitting the emission (None outside a model).
             model (EmissionModel):
@@ -441,40 +426,38 @@ class DustEmission(Generator):
                 generating without a model).
 
         Returns:
-            np.ndarray:
-                The emission per unit scaling luminosity, with a leading row
-                axis if any parameter holds one value per row.
+            unyt_array:
+                The emission per unit scaling luminosity, with shape
+                (nparticles, nu.size) if any parameter holds one value per
+                particle and (nu.size,) otherwise.
 
         Raises:
             InconsistentArguments:
-                If a parameter holds one value per row but the model isn't
-                per-particle, or doesn't hold one value per particle.
+                If a parameter holds one value per particle but the model
+                isn't per particle, or doesn't hold one value per particle.
         """
-        rows = get_row_params(params)
-        if model is not None and len(rows) > 0:
-            names = ", ".join(f"'{name}'" for name in rows)
-            n_rows = np.size(next(iter(rows.values())))
-            if not model.per_particle:
-                raise exceptions.InconsistentArguments(
-                    f"{type(self).__name__} parameters {names} hold "
-                    f"{n_rows} values, but the emission model "
-                    f"'{model.label}' isn't per-particle, so its emission "
-                    "is scaled by one integrated luminosity. Use a "
-                    "per-particle model (set_per_particle(True)) to give "
-                    "each particle its own values."
-                )
-            n_particles = getattr(emitter, "nparticles", None)
-            if n_particles is not None and n_rows != n_particles:
-                raise exceptions.InconsistentArguments(
-                    f"{type(self).__name__} parameters {names} hold "
-                    f"{n_rows} values, but the emitter has {n_particles} "
-                    "particles."
-                )
-        return evaluate_per_row(
-            params,
-            lambda **row: self._emission_per_luminosity(
-                nu, redshift, lam=lam, **row
-            ),
+        if model is None:
+            per_particle = get_per_particle_params(params)
+        elif model.per_particle:
+            per_particle = check_per_particle_params(
+                params, emitter.nparticles, "the emitter"
+            )
+        else:
+            per_particle = check_per_particle_params(
+                params, None, f"the emission model '{model.label}'"
+            )
+
+        # Pass values per particle as columns, so the (elementwise) maths
+        # broadcasts them against the frequencies
+        return self._emission_per_luminosity(
+            nu,
+            redshift,
+            **{
+                key: np.reshape(value, (-1, 1))
+                if key in per_particle
+                else value
+                for key, value in params.items()
+            },
         )
 
     def get_scaled_emission(
@@ -484,14 +467,13 @@ class DustEmission(Generator):
         emitter,
         model,
         out_dtype=None,
-        cmb_factor=1.0,
     ):
         """Get the normalised emission scaled by the scaling luminosity.
 
         The normalised emission (per unit luminosity, on the wavelength or
         line grid) is multiplied by the scaling from get_scaling, one per
-        particle for per-particle models, and by the CMB heating factor. The
-        product is written straight into an array at the output precision.
+        particle for per-particle models. The product is written straight
+        into an array at the output precision.
 
         Args:
             normalised (np.ndarray):
@@ -505,20 +487,18 @@ class DustEmission(Generator):
             out_dtype (np.dtype):
                 The output precision. Defaults to the global default output
                 dtype.
-            cmb_factor (float):
-                The CMB heating factor.
 
         Returns:
             np.ndarray:
                 The scaled emission, (nparticles, n) for per-particle models
                 and (n,) otherwise.
         """
-        scaling = np.asarray(getattr(scaling, "value", scaling))
+        scaling = np.asarray(getattr(scaling, "ndview", scaling))
         if model is not None and model.per_particle:
             if scaling.ndim == 0:
                 scaling = np.full(emitter.nparticles, scaling)
             scaling = scaling[:, np.newaxis]
-        normalised = np.asarray(normalised) * cmb_factor
+        normalised = np.asarray(normalised)
         out = np.empty(
             np.broadcast_shapes(normalised.shape, scaling.shape),
             dtype=resolve_out_dtype(out_dtype),

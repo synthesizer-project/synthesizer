@@ -1970,7 +1970,9 @@ class Sed:
         from synthesizer.emission_models.transformers.dust_attenuation import (
             AttenuationLaw,
         )
-        from synthesizer.emission_models.utils import get_row_params
+        from synthesizer.emission_models.utils import (
+            check_per_particle_params,
+        )
 
         # Ensure we have a dust curve
         if dust_curve is None:
@@ -2015,23 +2017,13 @@ class Sed:
                     f"({tau_v.shape}, {self._lnu.shape})"
                 )
 
-        # Likewise dust curve parameters holding one value per row (e.g. per
-        # particle) need one spectrum per value
-        row_params = get_row_params(dust_curve_kwargs)
-        if len(row_params) > 0:
-            names = ", ".join(f"'{name}'" for name in row_params)
-            n_rows = np.size(next(iter(row_params.values())))
-            if self._lnu.ndim < 2:
-                raise exceptions.InconsistentArguments(
-                    f"Dust curve parameters {names} hold {n_rows} values, "
-                    "which are only applicable for Seds containing multiple "
-                    "spectra (one per value)"
-                )
-            if self._lnu.shape[0] != n_rows:
-                raise exceptions.InconsistentArguments(
-                    f"Dust curve parameters {names} hold {n_rows} values, "
-                    f"incompatible with spectra of shape {self._lnu.shape}"
-                )
+        # Likewise dust curve parameters holding one value per particle need
+        # one row per particle
+        per_particle = check_per_particle_params(
+            dust_curve_kwargs,
+            self._lnu.shape[0] if self._lnu.ndim > 1 else None,
+            "the Sed",
+        )
 
         # Get the unit without making a copy
         units = get_quantity_unit(self, "lnu")
@@ -2049,7 +2041,11 @@ class Sed:
             and tau_v.shape[0] == self._lnu.shape[0]
             and type(dust_curve).get_transmission
             is AttenuationLaw.get_transmission
-            and len(row_params) == 0
+            # NOTE: a dust curve parameter with one value per particle gives
+            # every particle its own curve, which the separable kernel can't
+            # take, so these fall back to the full (nparticles, nlam)
+            # transmission below (slower, and with more memory)
+            and len(per_particle) == 0
         ):
             # Ask the dust law for just the wavelength part of the attenuation
             # so the kernel can combine it with tau_v on the fly. The curve is

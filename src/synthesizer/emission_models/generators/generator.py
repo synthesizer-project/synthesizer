@@ -141,10 +141,6 @@ class Generator(ABC):
             2. The generator itself (if not None)
             3. The emitter object
 
-        A string set on the generator is an alias: the value is looked up on
-        the model and then the emitter under that name instead (as for
-        transformers).
-
         Note that this differs from Transformers, where values on the
         transformer are the final fallback after the emitter.
 
@@ -163,41 +159,24 @@ class Generator(ABC):
                 If any of the required parameters can't be found.
         """
         # Parameters set on the generator override the emitter, but not the
-        # model's fixed parameters. A string on the generator is an alias,
-        # i.e. the name to look the value up under instead.
+        # model's fixed parameters
         model_fixed = model.fixed_parameters if model is not None else {}
-        overrides = {}
-        aliases = {}
-        for param in self._required_params:
-            value = getattr(self, param, None)
-            if value is None or param in model_fixed:
-                continue
-            if isinstance(value, str):
-                aliases[param] = value
-            else:
-                overrides[param] = value
+        overrides = {
+            param: getattr(self, param)
+            for param in self._required_params
+            if getattr(self, param, None) is not None
+            and param not in model_fixed
+        }
 
         # Look up everything else on the model and then the emitter (never
-        # falling back to the generator, where these are None or aliases)
-        found = get_params(
-            [
-                aliases.get(p, p)
-                for p in self._required_params
-                if p not in overrides
-            ],
+        # falling back to the generator, where these are None)
+        params = get_params(
+            [p for p in self._required_params if p not in overrides],
             model,
             None,
             emitter,
             preserve_units=True,
         )
-
-        # Map each parameter to the value found under its name or alias
-        # (several parameters can share an alias, or alias each other)
-        params = {
-            p: found.get(aliases.get(p, p))
-            for p in self._required_params
-            if p not in overrides
-        }
         params.update(overrides)
 
         # Check if any of the required parameters are missing (iterating

@@ -12,7 +12,6 @@ from synthesizer.emission_models.base_model import EmissionModel
 from synthesizer.emission_models.generators.dust.dust_emission_base import (
     DustEmission,
     optically_thin_luminosity,
-    sed_from_internal_units,
 )
 from synthesizer.emissions import LineCollection, Sed
 from synthesizer.units import accepts
@@ -41,6 +40,12 @@ class Blackbody(DustEmission):
     that takes priority over any value on the emitter (only an
     EmissionModel's fixed_parameters take priority over it). If left as None
     it is read from the emitter.
+
+    It can also hold one value per particle (an array, set on the
+    generator or the emitter), giving each particle its own dust emission.
+    Within an emission model this needs a per-particle model (see
+    EmissionModel.set_per_particle), so that each particle's emission is
+    scaled by the luminosity its own dust absorbs.
     """
 
     temperature: Optional[unyt_quantity]
@@ -56,10 +61,11 @@ class Blackbody(DustEmission):
         """Initialise the blackbody base class.
 
         Args:
-            temperature (unyt_quantity, optional):
+            temperature (unyt_quantity/unyt_array, optional):
                 The temperature of the blackbody. If given, this overrides
                 any temperature on the emitter. If None, it is read from the
-                emitter.
+                emitter. An array holds one value per particle (see the
+                class docstring).
             do_cmb_heating (bool):
                 Should we apply cmb heating?
             intrinsic (EmissionModel):
@@ -103,22 +109,22 @@ class Blackbody(DustEmission):
 
         return f"Blackbody({', '.join(parts)})"
 
-    def _emission_per_luminosity(self, nu, redshift, lam=None, *, temperature):
-        """Get the emission per unit scaling luminosity for one parameter set.
+    def _emission_per_luminosity(self, nu, redshift, temperature):
+        """Get the emission per unit scaling luminosity.
+
+        A temperature with one value per particle is a column of shape
+        (nparticles, 1), giving one row of emission per particle.
 
         Args:
             nu (unyt_array):
                 The frequencies at which to evaluate the emission.
             redshift (float):
                 The redshift for any CMB heating.
-            lam (unyt_array):
-                The wavelengths of nu when generating spectra, whose values
-                are then in the internal units of a Sed, or None for lines.
-            temperature (unyt_quantity):
+            temperature (unyt_quantity/unyt_array):
                 The temperature of the blackbody.
 
         Returns:
-            np.ndarray:
+            unyt_array:
                 The emission normalised to unit luminosity over all
                 frequencies, times any CMB heating factor.
         """
@@ -129,14 +135,12 @@ class Blackbody(DustEmission):
             redshift=redshift,
         )
 
-        # Compute the blackbody function (in a Sed's internal units for
-        # spectra) normalised to unit luminosity over all frequencies
+        # Compute the blackbody function normalised to unit luminosity over
+        # all frequencies
         lnu = planck(nu, temperature)
-        if lam is not None:
-            lnu = Sed(lam=lam, lnu=lnu)._lnu
-        lnu = lnu / optically_thin_luminosity(temperature)
+        lnu *= cmb_factor / optically_thin_luminosity(temperature)
 
-        return np.asarray(lnu) * cmb_factor
+        return lnu
 
     @accepts(lams=angstrom)
     @timed("Blackbody._generate_spectra")
@@ -183,18 +187,20 @@ class Blackbody(DustEmission):
         # Get the required parameters
         params = self._extract_params(model, emitter)
 
-        # Get the emission per unit luminosity (one row each if a parameter
-        # holds one value per population or particle)
+        # Get the emission per unit luminosity (one row per particle if a
+        # parameter holds one value per particle)
         nu = (c / lams).to(Hz)
-        lnu = self._get_normalised_emission(
-            params, nu, redshift, lam=lams, emitter=emitter, model=model
+        sed = Sed(
+            lam=lams,
+            lnu=self._get_normalised_emission(
+                params, nu, redshift, emitter=emitter, model=model
+            ),
         )
 
         # Scale it by the luminosity it reprocesses, at the output precision
         scaling = self.get_scaling(emitter, model, emissions)
-        sed = sed_from_internal_units(
-            lams,
-            self.get_scaled_emission(lnu, scaling, emitter, model, out_dtype),
+        sed._lnu = self.get_scaled_emission(
+            sed._lnu, scaling, emitter, model, out_dtype
         )
 
         return sed
@@ -254,7 +260,7 @@ class Blackbody(DustEmission):
         params = self._extract_params(model, emitter)
 
         # Get the emission per unit luminosity at the line wavelengths (one
-        # row each if a parameter holds one value per population or particle)
+        # row per particle if a parameter holds one value per particle)
         nu = (c / line_lams).to(Hz)
         lnu = self._get_normalised_emission(
             params, nu, redshift, emitter=emitter, model=model

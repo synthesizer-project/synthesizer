@@ -43,7 +43,7 @@ from unyt import (
 
 from synthesizer import exceptions
 from synthesizer.emission_models.transformers.transformer import Transformer
-from synthesizer.emission_models.utils import evaluate_per_row
+from synthesizer.emission_models.utils import get_per_particle_params
 from synthesizer.extensions.particle_spectra import compute_particle_seds
 from synthesizer.grid import Grid
 from synthesizer.synth_warnings import warn
@@ -144,30 +144,30 @@ class AttenuationLaw(Transformer):
         Args:
             tau_v (float/np.ndarray of float):
                 Optical depth in the V-band. Can either be a single float or
-                array.
+                array (one value per particle).
             lam (np.ndarray of float):
                 The wavelengths (with units) at which to calculate
                 transmission.
             **dust_curve_kwargs (dict):
                 Additional keyword arguments to be passed to the dust curve
-                which have been defined on the emitter or model.
+                which have been defined on the emitter or model. Each can be
+                a single value or an array of one value per particle.
 
         Returns:
             np.ndarray of float:
                 The transmission at each wavelength. Either (lam.size,) in
-                shape for singular tau_v values or (tau_v.size, lam.size)
-                if tau_v is an array (or any other parameter holds one value
-                per row, see get_row_params).
+                shape for singular values or (nparticles, lam.size) if tau_v
+                or any other parameter holds one value per particle.
         """
         # Get the optical depth at each wavelength, from a curve carrying any
-        # parameters which were defined on the model or emitter (with a
-        # leading row axis if any hold one value per row)
+        # parameters which were defined on the model or emitter (one row per
+        # particle if any hold one value per particle)
         tau_x_v = self._get_tau_with_params(lam, **dust_curve_kwargs)
 
         # Include the V band optical depth in the exponent
         # For a scalar we can just multiply but for an array we need to
         # broadcast
-        if np.isscalar(tau_v) or np.ndim(tau_v) == 0:
+        if np.ndim(tau_v) == 0:
             exponent = tau_v * tau_x_v
         else:
             if np.ndim(lam) == 0:
@@ -180,8 +180,9 @@ class AttenuationLaw(Transformer):
     def _get_tau_with_params(self, lam, **params):
         """Compute the V-band normalised optical depth with some parameters.
 
-        Parameters holding one value per row (see get_row_params) give one
-        curve per row, evaluated once for each distinct set of values.
+        Parameters holding one value per particle give one curve per
+        particle. The curves (get_tau) take single parameter values, so the
+        curve is evaluated once for each distinct set of values.
 
         Args:
             lam (np.ndarray of float):
@@ -193,12 +194,44 @@ class AttenuationLaw(Transformer):
         Returns:
             np.ndarray of float:
                 The optical depth relative to the V band, with shape
-                lam.shape, or (n_rows, *lam.shape) if any parameter holds
-                one value per row.
+                lam.shape, or (nparticles, *lam.shape) if any parameter
+                holds one value per particle.
         """
-        return evaluate_per_row(
-            params, lambda **row: self._with_params(**row).get_tau(lam)
+        per_particle = get_per_particle_params(params)
+        if len(per_particle) == 0:
+            return self._with_params(**params).get_tau(lam)
+
+        # Find the distinct sets of values (indexing the original arrays
+        # below keeps any units)
+        values = np.column_stack(
+            [
+                np.ravel(getattr(value, "ndview", value))
+                for value in per_particle.values()
+            ]
         )
+        _, first, inverse = np.unique(
+            values, axis=0, return_index=True, return_inverse=True
+        )
+
+        # Evaluate the curve for each distinct set, then give each particle
+        # its set's curve
+        curves = np.stack(
+            [
+                np.asarray(
+                    self._with_params(
+                        **{
+                            **params,
+                            **{
+                                key: value[index]
+                                for key, value in per_particle.items()
+                            },
+                        }
+                    ).get_tau(lam)
+                )
+                for index in first
+            ]
+        )
+        return curves[np.ravel(inverse)]
 
     @accepts(lam=angstrom)
     def get_extinction_curve(self, lam, **dust_curve_kwargs):
@@ -222,13 +255,14 @@ class AttenuationLaw(Transformer):
                 Additional keyword arguments to be passed to the dust curve
                 which have been defined on the emitter or model.  These are
                 applied to a copy of this curve for the computation,
-                leaving this curve unchanged.
+                leaving this curve unchanged. Each can be a single value or
+                an array of one value per particle.
 
         Returns:
             np.ndarray of float:
                 The normalised extinction curve ``tau(lambda)/tau(V)``
-                with shape ``lam.shape``, or ``(n_rows, *lam.shape)`` if any
-                parameter holds one value per row (see get_row_params).
+                with shape ``lam.shape``, or ``(nparticles, *lam.shape)`` if
+                any parameter holds one value per particle.
         """
         # The heavy lifting still lives in get_tau; this helper just gives
         # callers a clearer, attenuation-specific entry point. Any dynamically

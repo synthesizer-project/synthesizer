@@ -263,12 +263,12 @@ def _finalize_param_value(
     return value
 
 
-def get_row_params(params):
-    """Find the parameters holding one value per row.
+def get_per_particle_params(params):
+    """Find the parameters holding one value per particle.
 
     Transformer and generator parameters are single values, so an array of
-    several values (e.g. one per population or particle) holds one value per
-    row of the emission.
+    several values holds one value per particle (or per population of a
+    parametric emitter).
 
     Args:
         params (dict):
@@ -276,75 +276,64 @@ def get_row_params(params):
 
     Returns:
         dict:
-            The parameters holding one value per row (empty if none).
+            The parameters holding one value per particle (empty if none).
 
     Raises:
         InconsistentArguments:
             If the parameters hold different numbers of values.
     """
-    rows = {
+    per_particle = {
         key: value
         for key, value in params.items()
         if not isinstance(value, str) and np.size(value) > 1
     }
-    sizes = {key: np.size(value) for key, value in rows.items()}
+    sizes = {key: np.size(value) for key, value in per_particle.items()}
     if len(set(sizes.values())) > 1:
         raise exceptions.InconsistentArguments(
-            "Parameters with one value per row must all have the same "
+            "Parameters with one value per particle must all hold the same "
             f"number of values, got {sizes}."
         )
-    return rows
+    return per_particle
 
 
-def evaluate_per_row(params, func):
-    """Evaluate a function of single parameter values for each row.
-
-    If any parameter holds one value per row (see get_row_params) the
-    function is called once for each distinct set of values and the results
-    are stacked along a new leading row axis. Otherwise it is called once
-    with the parameters as they are.
+def check_per_particle_params(params, nparticles, target):
+    """Check parameters with one value per particle fit what they apply to.
 
     Args:
         params (dict):
-            The parameters, passed to func as keyword arguments.
-        func (callable):
-            The function to evaluate, returning an array.
+            The parameters.
+        nparticles (int):
+            The number of particles of the emission (or emitter) the
+            parameters are applied to, or None if it isn't per particle.
+        target (str):
+            What the parameters are applied to, for the error message (e.g.
+            "the Sed").
 
     Returns:
-        np.ndarray:
-            The result of func, with a leading row axis if any parameter
-            holds one value per row.
+        dict:
+            The parameters holding one value per particle (empty if none).
+
+    Raises:
+        InconsistentArguments:
+            If any parameter holds one value per particle and the target
+            isn't per particle or has another number of particles.
     """
-    rows = get_row_params(params)
-    if len(rows) == 0:
-        return func(**params)
-
-    # Find the distinct sets of per row values
-    fixed = {key: value for key, value in params.items() if key not in rows}
-    values = np.column_stack(
-        [
-            np.ravel(np.asarray(getattr(value, "value", value), np.float64))
-            for value in rows.values()
-        ]
-    )
-    _, first, inverse = np.unique(
-        values, axis=0, return_index=True, return_inverse=True
-    )
-    inverse = np.ravel(inverse)
-
-    # Evaluate each distinct set (indexing the original arrays keeps any
-    # units), then give every row its set's result
-    distinct = np.stack(
-        [
-            np.asarray(
-                func(
-                    **fixed, **{key: value[row] for key, value in rows.items()}
-                )
-            )
-            for row in first
-        ]
-    )
-    return distinct[inverse]
+    per_particle = get_per_particle_params(params)
+    if len(per_particle) == 0:
+        return per_particle
+    names = ", ".join(f"'{name}'" for name in per_particle)
+    nvalues = np.size(next(iter(per_particle.values())))
+    if nparticles is None:
+        raise exceptions.InconsistentArguments(
+            f"Parameters {names} hold {nvalues} values (one per particle), "
+            f"but {target} isn't per particle."
+        )
+    if nvalues != nparticles:
+        raise exceptions.InconsistentArguments(
+            f"Parameters {names} hold {nvalues} values (one per particle), "
+            f"but {target} has {nparticles} particles."
+        )
+    return per_particle
 
 
 def get_emission_label(emission):
