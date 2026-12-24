@@ -203,3 +203,15 @@ def test_accepts_var_keyword_preserves_arrays():
     out = func(graphite=np.array([1.0, 2.0]) * g / cm**2)
 
     assert out["graphite"].shape == (2,)
+
+
+def test_accepts_passes_strings_through():
+    """A string (an alias naming an attribute) has no units to check."""
+
+    @accepts(length=m)
+    def func(length):
+        return length
+
+    assert func("galaxy_size") == "galaxy_size"
+    with pytest.raises(exceptions.MissingUnits):
+        func(1.0)

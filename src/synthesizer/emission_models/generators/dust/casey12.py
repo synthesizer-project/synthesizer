@@ -73,9 +73,11 @@ class Casey12(DustEmission):
     temperature, emissivity and alpha are optional. A value set on the
     generator is a fixed override that takes priority over any value on the
     emitter (only an EmissionModel's fixed_parameters take priority over it).
-    If left as None they are read from the emitter. The power-law turnover
-    wavelength (lam_c) and normalisation (n_pl) depend on these parameters,
-    so they are derived when emission is generated and never stored.
+    If left as None they are read from the emitter, and a string names the
+    attribute to read instead (e.g. temperature="dust_temperature"). The
+    power-law turnover wavelength (lam_c) and normalisation (n_pl) depend
+    on these parameters, so they are derived when emission is generated and
+    never stored.
     """
 
     temperature: Optional[unyt_quantity]
