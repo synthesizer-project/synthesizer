@@ -838,13 +838,21 @@ def get_values_in_unit(value, unit):
             The values in the unit (a view of value's buffer if no
             conversion was needed, so treat it as read-only).
     """
+    # Imported here to avoid a circular import (util_funcs imports units)
+    from synthesizer.utils.util_funcs import get_attr_unit_conversion
+
+    # Values without units are already in the unit
     if not has_units(value):
         return numpy.asarray(value)
+
+    # Values already in the unit come back as a view
     if isinstance(unit, str):
         unit = _parse_unit(unit)
     if value.units == unit:
         return value.ndview
-    return value.to(unit).ndview
+
+    # Otherwise scale them into a new array, leaving value untouched
+    return value.ndview * get_attr_unit_conversion(value.units, unit)
 
 
 def unyt_to_ndview(arr, unit=None):

@@ -166,11 +166,11 @@ class MorphologyBase(ABC):
 
         # Convert the 1D grid into 2D grids coordinate grids (with x along the
         # first axis, as in an image)
-        xx, yy = (
-            np.meshgrid(xbin_centres, ybin_centres, indexing="ij")
-            * resolution.units
+        xx, yy = np.meshgrid(xbin_centres, ybin_centres, indexing="ij")
+        return (
+            unyt_array(xx, resolution.units, bypass_validation=True),
+            unyt_array(yy, resolution.units, bypass_validation=True),
         )
-        return xx, yy
 
     @staticmethod
     def _get_subpixel_offsets(supersample):
@@ -284,7 +284,7 @@ class MorphologyBase(ABC):
                 )
                 return density_grid
             return density_grid / total_in_fov
-        return density_grid * resolution.value**2 / total
+        return density_grid * float(resolution.ndview) ** 2 / total
 
     def get_weighted_density_grid(self, resolution, npix, signals, nthreads=1):
         """Get the density grid times the signal of the population.
@@ -708,7 +708,7 @@ class Gaussian2D(MorphologyBase):
             np.arctan2(major[1], major[0]),
             np.sqrt(eigvals[0] / eigvals[1]),
             scale=np.sqrt(eigvals[1]) * scale,
-            cusp=np.sqrt(eigvals[0]) * scale < resolution.value,
+            cusp=np.sqrt(eigvals[0]) * scale < float(resolution.ndview),
         )
 
     def get_enclosed_fraction(self, radius):

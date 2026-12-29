@@ -330,7 +330,7 @@ def _make_parametric_images(rows, signals, resolution, npix, nthreads=1):
     return make_parametric_images(
         np.ascontiguousarray(signals),
         rows,
-        float(resolution.value),
+        float(resolution.ndview),
         int(npix[0]),
         int(npix[1]),
         len(rows),
@@ -1208,7 +1208,7 @@ def _generate_image_parametric_smoothed(
             # Make sure we are working on a (floating point) copy of the
             # signal so as not to modify the original
             signal = signal.astype(np.result_type(signal.dtype, np.float32))
-            signal *= normalisation.value
+            signal *= normalisation.ndview
 
     # Get the (npix_x, npix_y) image (the helper handles the signal dtype)
     img.arr = _make_parametric_images(

@@ -1801,8 +1801,12 @@ class IntegratedParametricExtractor(ParametricExtractorBase):
         return LineCollection(
             line_ids=self._grid.line_ids,
             lam=self._grid.line_lams,
-            lum=lum * self._line_lum_grid.units,
-            cont=cont * self._line_cont_grid.units,
+            lum=unyt_array(
+                lum, self._line_lum_grid.units, bypass_validation=True
+            ),
+            cont=unyt_array(
+                cont, self._line_cont_grid.units, bypass_validation=True
+            ),
         )
 
 
@@ -2079,8 +2083,12 @@ class PopulationExtractor(IntegratedParametricExtractor):
             nthreads,
             out_dtype,
         )
-        lum = lum * self._line_lum_grid.units
-        cont = cont * self._line_cont_grid.units
+        lum = unyt_array(
+            lum, self._line_lum_grid.units, bypass_validation=True
+        )
+        cont = unyt_array(
+            cont, self._line_cont_grid.units, bypass_validation=True
+        )
         return (
             LineCollection(
                 line_ids=self._grid.line_ids,

@@ -783,7 +783,9 @@ class Stars(StarsComponent):
         if self._instant_sf is not None and not isinstance(
             self._instant_sf, unyt_quantity
         ):
-            self._instant_sf = self._instant_sf * self.ages.units
+            self._instant_sf = unyt_quantity(
+                self._instant_sf, units=self.ages.units
+            )
 
         # Bin the ages
         age_edges, age_masses = self._get_age_bins(0.0)
@@ -1389,7 +1391,7 @@ class Stars(StarsComponent):
         # that edge lands exactly on zero rather than a round off either
         # side of it
         offset = self._snap_to_bin_edge(
-            "ages", convert_in_place(age_offset, yr).value
+            "ages", float(convert_in_place(age_offset, yr).ndview)
         )
 
         # Get the fraction of each age bin that had formed by then. Mass is
@@ -1907,7 +1909,7 @@ class Stars(StarsComponent):
         new._set_bins(
             edges, masses, self._bin_units if units is None else units
         )
-        new.initial_mass = np.sum(masses) * Msun
+        new.initial_mass = unyt_quantity(np.sum(masses), units="Msun")
         new.population_names = None if names is None else list(names)
         return new
 
@@ -2683,7 +2685,7 @@ class Stars(StarsComponent):
             np.ascontiguousarray(masses),
             units,
         )
-        stars.initial_mass = np.sum(masses) * Msun
+        stars.initial_mass = unyt_quantity(np.sum(masses), units="Msun")
 
         # Name the populations, one name each
         if names is not None:
@@ -2859,7 +2861,9 @@ class Stars(StarsComponent):
             # Keep a single value if the populations agree
             if np.all(values == values[0]):
                 values = values[0]
-            params[name] = values if units is None else values * units
+            params[name] = (
+                values if units is None else unyt_array(values, units=units)
+            )
 
         # Combine the morphologies
         params["morphology"] = cls._combine_morphologies(populations)
@@ -3533,6 +3537,10 @@ class Stars(StarsComponent):
         Returns:
             unyt_quantity:
                 The average SFR over the specified time range in Msun/yr.
+
+        Raises:
+            ValueError:
+                If the start of t_range isn't before its end.
         """
         # Support unyt quantities in t_range (converting the scalars without
         # touching the caller's quantities)
@@ -3546,18 +3554,15 @@ class Stars(StarsComponent):
             raise ValueError("Start of t_range must be less than its end.")
 
         # Get the mass formed in the range
-        mask = self.get_mask("ages", t_start * yr, ">=")
-        mask = self.get_mask("ages", t_end * yr, "<", mask=mask)
-        mass = (
-            np.sum(
-                self._bins_to_axes(
-                    self._bin_edges, self._bin_masses, mask=mask
-                )
-            )
-            * Msun
-        ).in_base("galactic")
+        mask = self.get_mask("ages", unyt_quantity(t_start, units="yr"), ">=")
+        mask = self.get_mask(
+            "ages", unyt_quantity(t_end, units="yr"), "<", mask=mask
+        )
+        mass = np.sum(
+            self._bins_to_axes(self._bin_edges, self._bin_masses, mask=mask)
+        )
 
-        return mass / ((t_end - t_start) * yr)
+        return unyt_quantity(mass / (t_end - t_start), units="Msun/yr")
 
     def calculate_surviving_sfzh(self, grid: Grid):
         """Calculate the surviving SFZH of the stellar population.

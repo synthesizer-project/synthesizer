@@ -13,7 +13,7 @@ from functools import lru_cache
 
 import matplotlib.pyplot as plt
 import numpy as np
-from unyt import angstrom
+from unyt import angstrom, unyt_array
 
 from synthesizer import exceptions
 from synthesizer.emission_models.transformers.transformer import Transformer
@@ -151,7 +151,13 @@ class _IGMTables:
             for i, z in enumerate(self.z_grid):
                 transmission = np.asarray(
                     igm._tabulated_transmission(
-                        z, lam_rest * (1.0 + z) * angstrom, self.params
+                        z,
+                        unyt_array(
+                            lam_rest * (1.0 + z),
+                            angstrom,
+                            bypass_validation=True,
+                        ),
+                        self.params,
                     )
                 )
                 tau = -np.log(np.clip(transmission, 1e-300, 1.0))
@@ -446,7 +452,11 @@ class IGMBase(Transformer):
         for row in np.flatnonzero(exact):
             out[row] = self._cached_transmission(
                 _TransmissionKey(
-                    z[row], lam * (1.0 + z[row]) * angstrom, params
+                    z[row],
+                    unyt_array(
+                        lam * (1.0 + z[row]), angstrom, bypass_validation=True
+                    ),
+                    params,
                 )
             )
         return out
@@ -1577,7 +1587,11 @@ class Asada25(IGMBase):
             # The CGM optical depth per unit column density only depends on
             # the rest-frame wavelength
             tau_per_column = np.asarray(
-                self.tau_cgm(1.0, 0.0, lam_rest * angstrom)
+                self.tau_cgm(
+                    1.0,
+                    0.0,
+                    unyt_array(lam_rest, angstrom, bypass_validation=True),
+                )
             )
             n_hi = 10 ** self.lgNHI_z(
                 redshift[high], sigmoid_params=params["sigmoid_params"]
