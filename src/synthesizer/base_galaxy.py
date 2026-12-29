@@ -1202,6 +1202,50 @@ class BaseGalaxy:
             quantity_to_plot=quantity_to_plot,
         )
 
+    def get_fraction_outside_grid(self, grid, model=None):
+        """Get the fraction of each component outside a grid's axes.
+
+        See Component.get_fraction_outside_grid. Only components with values
+        along every axis of the grid (e.g. stars for a stellar grid) are
+        included.
+
+        Args:
+            grid (Grid):
+                The grid to compare to.
+            model (EmissionModel):
+                The emission model, for attributes given as its fixed
+                parameters, or None.
+
+        Returns:
+            dict:
+                The fraction of each component outside the grid's axes,
+                keyed by the component's attribute name (e.g. "stars").
+
+        Raises:
+            MissingAttribute:
+                If no component has values along every axis of the grid
+                (the error says what the last component was missing).
+        """
+        # Get the fraction of each component with values along every axis,
+        # remembering why any others were skipped
+        fractions = {}
+        error = None
+        for name in ("stars", "gas", "black_holes"):
+            component = getattr(self, name, None)
+            if component is None:
+                continue
+            try:
+                fractions[name] = component.get_fraction_outside_grid(
+                    grid, model
+                )
+            except exceptions.MissingAttribute as err:
+                error = err
+
+        # If no component fits the grid, say why rather than return nothing
+        if not fractions and error is not None:
+            raise error
+        return fractions
+
     def get_spectra(
         self,
         emission_model,
@@ -3676,21 +3720,25 @@ class BaseGalaxy:
             combined_spectra (bool/list, string/string):
                 The specific combined galaxy spectroscopy to plot.
                 (e.g "total")
+
                     - If True all spectra are plotted.
                     - If a list of strings each specifc spectra is plotted.
                     - If a single string then only that spectra is plotted.
             stellar_spectra (bool/list, string/string):
                 The specific stellar spectroscopy to plot. (e.g. "incident")
+
                     - If True all spectra are plotted.
                     - If a list of strings each specifc spectra is plotted.
                     - If a single string then only that spectra is plotted.
             gas_spectra (bool/list, string/string):
                 The specific gas spectroscopy to plot. (e.g. "total")
+
                     - If True all spectra are plotted.
                     - If a list of strings each specifc spectra is plotted.
                     - If a single string then only that spectra is plotted.
             black_hole_spectra (bool/list, string/string):
                 The specific black hole spectroscopy to plot. (e.g "blr")
+
                     - If True all spectra are plotted.
                     - If a list of strings each specifc spectra is plotted.
                     - If a single string then only that spectra is plotted.
@@ -3942,6 +3990,7 @@ class BaseGalaxy:
         this galaxies properties and attach them to the stars component ready
         for using the dust curve transformer in calls to get_spectra. This
         function will attach:
+
             - self.stars.tau_v (V-band optical depth)
             - self.stars.B_0 (uv bump amplitude)
             - self.stars.B_1s (linear slope term, scaled by 1e-3)

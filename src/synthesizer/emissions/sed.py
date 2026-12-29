@@ -1970,6 +1970,9 @@ class Sed:
         from synthesizer.emission_models.transformers.dust_attenuation import (
             AttenuationLaw,
         )
+        from synthesizer.emission_models.utils import (
+            check_per_particle_params,
+        )
 
         # Ensure we have a dust curve
         if dust_curve is None:
@@ -2014,6 +2017,14 @@ class Sed:
                     f"({tau_v.shape}, {self._lnu.shape})"
                 )
 
+        # Likewise dust curve parameters holding one value per particle need
+        # one row per particle
+        per_particle = check_per_particle_params(
+            dust_curve_kwargs,
+            self._lnu.shape[0] if self._lnu.ndim > 1 else None,
+            "the Sed",
+        )
+
         # Get the unit without making a copy
         units = get_quantity_unit(self, "lnu")
 
@@ -2030,6 +2041,11 @@ class Sed:
             and tau_v.shape[0] == self._lnu.shape[0]
             and type(dust_curve).get_transmission
             is AttenuationLaw.get_transmission
+            # NOTE: a dust curve parameter with one value per particle gives
+            # every particle its own curve, which the separable kernel can't
+            # take, so these fall back to the full (nparticles, nlam)
+            # transmission below (slower, and with more memory)
+            and len(per_particle) == 0
         ):
             # Ask the dust law for just the wavelength part of the attenuation
             # so the kernel can combine it with tau_v on the fly. The curve is
@@ -2456,10 +2472,11 @@ class Sed:
                 minimum and maximum wavelength of the spectra.
 
         Returns:
-            fig (matplotlib.pyplot.figure):
-                The matplotlib figure object for the plot.
-            ax (matplotlib.axes):
-                The matplotlib axes object containing the plotted data.
+            tuple:
+                fig (matplotlib.pyplot.figure):
+                    The matplotlib figure object for the plot.
+                ax (matplotlib.axes):
+                    The matplotlib axes object containing the plotted data.
         """
         # First ensure we have a valid Sed object to work with
         if self.ndim != 2:
@@ -2714,10 +2731,11 @@ def plot_spectra(
             spectra. Defaults to "lnu".
 
     Returns:
-        fig (matplotlib.pyplot.figure):
-            The matplotlib figure object for the plot.
-        ax (matplotlib.axes):
-            The matplotlib axes object containing the plotted data.
+        tuple:
+            fig (matplotlib.pyplot.figure):
+                The matplotlib figure object for the plot.
+            ax (matplotlib.axes):
+                The matplotlib axes object containing the plotted data.
     """
     # Check we have been given a valid quantity_to_plot
     if quantity_to_plot not in (

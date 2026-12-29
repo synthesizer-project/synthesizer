@@ -16,6 +16,7 @@ user.
 from copy import deepcopy
 
 import numpy as np
+from scipy import sparse
 from unyt import kpc, unyt_array, unyt_quantity
 from unyt.exceptions import UnitConversionError
 
@@ -316,11 +317,19 @@ def _make_parametric_images(rows, signals, resolution, npix, nthreads=1):
     rows = np.ascontiguousarray(rows, dtype=np.float64)
     unique, inverse = np.unique(rows, axis=0, return_inverse=True)
     if len(unique) < len(rows):
-        summed = np.zeros(
-            (len(unique),) + signals.shape[1:], dtype=signals.dtype
+        # Sum each profile's signals with a sparse (profile, population)
+        # matrix, much faster than np.add.at and without a dense matrix
+        npop = len(rows)
+        members = sparse.csr_matrix(
+            (
+                np.ones(npop, dtype=signals.dtype),
+                (inverse.ravel(), np.arange(npop)),
+            ),
+            shape=(len(unique), npop),
         )
-        np.add.at(summed, inverse.ravel(), signals)
-        rows, signals = unique, summed
+        summed = members @ signals.reshape(npop, -1)
+        rows = unique
+        signals = summed.reshape((len(unique),) + signals.shape[1:])
 
     # The signal axes follow the image's
     shape = (int(npix[0]), int(npix[1])) + signals.shape[1:]
@@ -330,7 +339,7 @@ def _make_parametric_images(rows, signals, resolution, npix, nthreads=1):
     return make_parametric_images(
         np.ascontiguousarray(signals),
         rows,
-        float(resolution.value),
+        float(resolution.ndview),
         int(npix[0]),
         int(npix[1]),
         len(rows),
@@ -344,7 +353,7 @@ def _standardize_sph_kernel(kernel):
     """Return an SPH kernel lookup array for smoothing backends.
 
     Args:
-        kernel (np.ndarray or Kernel):
+        kernel (np.ndarray or kernel_functions.Kernel):
             Either a raw kernel lookup array or a ``Kernel`` instance.
 
     Returns:
@@ -812,7 +821,7 @@ def _generate_image_particle_smoothed(
         smoothing_lengths (unyt_array of float):
             The smoothing lengths of the particles. These will be converted to
             the image resolution units.
-        kernel (np.ndarray or Kernel):
+        kernel (np.ndarray or kernel_functions.Kernel):
             The kernel lookup table, or a ``Kernel`` instance to extract it
             from.
         kernel_threshold (float):
@@ -904,6 +913,14 @@ def _generate_image_particle_smoothed(
 
     # Convert the public kernel input into the lookup array used by the
     # smoothing backend.
+    # The kernels always end at the support radius (see kernel_gamma)
+    if kernel_threshold != 1:
+        raise exceptions.InconsistentArguments(
+            "Kernel truncation isn't supported, kernel_threshold must be 1 "
+            f"(got {kernel_threshold}). The kernel size comes from the "
+            "particles' kernel_gamma."
+        )
+
     kernel_arr = _standardize_sph_kernel(kernel)
 
     # Get the (npix_x, npix_y, Nimg) array of images
@@ -980,7 +997,7 @@ def _generate_images_particle_smoothed(
         labels (list):
             The labels of the signals to use for the images. This must have a
             length equal to the number of images in the collection.
-        kernel (np.ndarray or Kernel):
+        kernel (np.ndarray or kernel_functions.Kernel):
             The kernel lookup table, or a ``Kernel`` instance to extract it
             from.
         kernel_threshold (float):
@@ -1086,6 +1103,14 @@ def _generate_images_particle_smoothed(
 
     # Convert the public kernel input into the lookup array used by the
     # smoothing backend.
+    # The kernels always end at the support radius (see kernel_gamma)
+    if kernel_threshold != 1:
+        raise exceptions.InconsistentArguments(
+            "Kernel truncation isn't supported, kernel_threshold must be 1 "
+            f"(got {kernel_threshold}). The kernel size comes from the "
+            "particles' kernel_gamma."
+        )
+
     kernel_arr = _standardize_sph_kernel(kernel)
 
     # Get the (Nimg, npix_x, npix_y) array of images
@@ -1171,9 +1196,6 @@ def _generate_image_parametric_smoothed(
         Image: The smoothed image.
     """
     with timer("_generate_image_parametric_smoothed.setup"):
-        # Avoid cyclic imports
-        from synthesizer.imaging import Image
-
         # Get the profile of each population in the image's units
         profiles = _get_image_profiles(morphology, img.resolution)
         npop = profiles.shape[0]
@@ -1187,40 +1209,41 @@ def _generate_image_parametric_smoothed(
                 f"and {npop})."
             )
 
-        # Apply normalisation to original signal if needed
+        # Get the signals to image, with the normalisation (and the signal
+        # weighted by it) imaged in the same call if we have one
+        units = (
+            signal.units
+            if isinstance(signal, (unyt_quantity, unyt_array))
+            else None
+        )
+        values = np.asarray(getattr(signal, "ndview", signal))
         if normalisation is not None:
-            # Make sure we are working on a (floating point) copy of the
-            # signal so as not to modify the original
-            signal = signal.astype(np.result_type(signal.dtype, np.float32))
-            signal *= normalisation.value
+            # (a single normalisation applies to every population)
+            norm = np.broadcast_to(
+                np.asarray(getattr(normalisation, "ndview", normalisation)),
+                values.shape,
+            )
+            # (at the signal's floating point precision, as a copy so the
+            # original is untouched)
+            weighted = values.astype(np.result_type(values.dtype, np.float32))
+            weighted *= norm
+            values = np.stack((weighted, norm.astype(weighted.dtype)), axis=1)
 
-    # Get the (npix_x, npix_y) image (the helper handles the signal dtype)
-    img.arr = _make_parametric_images(
+    # Get the (npix_x, npix_y) image(s) (the helper handles the dtype)
+    arr = _make_parametric_images(
         profiles,
-        signal,
+        values,
         img.resolution,
         img.npix,
         nthreads,
     )
-    img.units = (
-        signal.units
-        if isinstance(signal, (unyt_quantity, unyt_array))
-        else None
-    )
 
-    # Apply the normalisation if needed
+    # Normalise the image by the normalisation property if needed
     if normalisation is not None:
         with timer("_generate_image_parametric_smoothed.normalise"):
-            norm_img = Image(resolution=img.resolution, fov=img.fov)
-            norm_img = _generate_image_parametric_smoothed(
-                norm_img,
-                signal=normalisation,
-                morphology=morphology,
-                nthreads=nthreads,
-            )
-
-            # Normalise the image by the normalisation property
-            img.arr /= norm_img.arr
+            arr = arr[..., 0] / arr[..., 1]
+    img.arr = arr
+    img.units = units
 
     return img
 
@@ -1368,20 +1391,26 @@ def _generate_parametric_image_collections(
     # Avoid cyclic imports
     from synthesizer.imaging import ImageCollection
 
-    # Stack every model's filters into one set of signals (the photometry
-    # of every model is stored in the same units)
+    # Stack every model's filters into one set of signals, in the first
+    # model's units (photometry can be converted in place, so the models
+    # needn't share units)
     keys = [
         (label, code)
         for label, phot in photometries.items()
         for code in phot.filter_codes
     ]
+    units = next(iter(photometries.values())).photometry.units
     signals = np.concatenate(
         [
-            phot.photometry.ndview.reshape(len(phot.filter_codes), -1)
+            (
+                phot.photometry.ndview
+                if phot.photometry.units == units
+                else phot.photometry.ndview
+                * get_attr_unit_conversion(phot.photometry.units, units)
+            ).reshape(len(phot.filter_codes), -1)
             for phot in photometries.values()
         ]
     )
-    units = next(iter(photometries.values())).photometry.units
 
     # Make every image at once
     imgs = ImageCollection(resolution=resolution, fov=fov)

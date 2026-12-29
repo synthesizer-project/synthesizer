@@ -21,6 +21,7 @@ from synthesizer.emission_models.extractors.extractor import (
     ParticleExtractor,
     PopulationExtractor,
 )
+from synthesizer.emission_models.generators.generator import Generator
 from synthesizer.emission_models.utils import cache_model_params, get_param
 from synthesizer.emissions import LineCollection, Sed
 from synthesizer.extensions.reductions import (
@@ -64,12 +65,26 @@ def check_population_params(this_model, emitter, operator):
     if this_model.per_population or getattr(emitter, "npop", 1) <= 1:
         return
 
-    # Check every parameter the operator needs (templates have none)
-    for name in getattr(operator, "_required_params", ()):
+    # Get the parameters the operator will actually use. A generator
+    # resolves its own (where a value set on it overrides the emitter's),
+    # while a transformer's are looked up one by one (templates have none)
+    if isinstance(operator, Generator):
         try:
-            value = get_param(name, this_model, None, emitter, obj=operator)
+            params = operator._extract_params(this_model, emitter)
         except exceptions.MissingAttribute:
-            continue  # the operator will report this itself
+            return  # the generator will report this itself
+    else:
+        params = {}
+        for name in getattr(operator, "_required_params", ()):
+            try:
+                params[name] = get_param(
+                    name, this_model, None, emitter, obj=operator
+                )
+            except exceptions.MissingAttribute:
+                continue  # the operator will report this itself
+
+    # Check every parameter
+    for name, value in params.items():
         if np.size(value) == emitter.npop:
             raise exceptions.InconsistentArguments(
                 f"{name} has one value per population on this "
@@ -228,7 +243,6 @@ class Extraction:
             lam_mask=this_model._lam_mask,
             grid_assignment_method=grid_assignment_method,
             nthreads=nthreads,
-            do_grid_check=False,
             out_dtype=out_dtype,
         )
 
@@ -400,7 +414,6 @@ class Extraction:
             lam_mask=lam_mask,
             grid_assignment_method=grid_assignment_method,
             nthreads=nthreads,
-            do_grid_check=False,
             out_dtype=out_dtype,
         )
 

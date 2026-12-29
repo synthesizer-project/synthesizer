@@ -13,7 +13,7 @@ from functools import lru_cache
 
 import matplotlib.pyplot as plt
 import numpy as np
-from unyt import angstrom
+from unyt import angstrom, unyt_array
 
 from synthesizer import exceptions
 from synthesizer.emission_models.transformers.transformer import Transformer
@@ -151,7 +151,13 @@ class _IGMTables:
             for i, z in enumerate(self.z_grid):
                 transmission = np.asarray(
                     igm._tabulated_transmission(
-                        z, lam_rest * (1.0 + z) * angstrom, self.params
+                        z,
+                        unyt_array(
+                            lam_rest * (1.0 + z),
+                            angstrom,
+                            bypass_validation=True,
+                        ),
+                        self.params,
                     )
                 )
                 tau = -np.log(np.clip(transmission, 1e-300, 1.0))
@@ -169,8 +175,10 @@ class _IGMTables:
 
         Args:
             lam_rest (np.ndarray): Rest-frame wavelengths (Angstrom), which
-                match a tabulated array if within a relative 1e-8 of it
-                (lam * (1 + z) / (1 + z) isn't exactly lam).
+                match a tabulated array if within a relative 1e-8 of it, or
+                a few floating point steps at their own precision
+                (lam * (1 + z) / (1 + z) isn't exactly lam, especially in
+                single precision).
             params (dict): The resolved model parameters.
 
         Returns:
@@ -179,9 +187,18 @@ class _IGMTables:
         """
         if not dicts_equal(params, self.params):
             return None
+
+        # The round off in recovering the rest frame wavelengths depends on
+        # their precision
+        rtol = 1e-8
+        if np.issubdtype(lam_rest.dtype, np.floating):
+            rtol = max(rtol, 8 * np.finfo(lam_rest.dtype).eps)
+
+        # Compare with each table's wavelengths (one fused pass rather than
+        # np.allclose, which is slower and runs on every lookup)
         for table in self.tables:
-            if table[0].shape == lam_rest.shape and np.allclose(
-                lam_rest, table[0], rtol=1e-8, atol=0.0
+            if table[0].shape == lam_rest.shape and (
+                np.max(np.abs(lam_rest - table[0]) / table[0]) <= rtol
             ):
                 return table
         return None
@@ -212,7 +229,7 @@ class _IGMTables:
         Returns:
             np.ndarray: The transmission, with shape (n_z, n_lam).
         """
-        _, absorbed, logtau = table
+        table_lam, absorbed, logtau = table
         out = np.ones((redshift.size, lam_rest.size))
         if logtau.shape[1] and redshift.size:
             # At fixed rest wavelength the optical depths are power laws in
@@ -229,7 +246,10 @@ class _IGMTables:
                 np.dtype(np.float64),
             )
             out[:, absorbed] = np.exp(-np.exp(logtau_z))
-        return igm._finish_tabulated(out, redshift, lam_rest, params)
+
+        # Finish with the table's own wavelengths (which match lam_rest), a
+        # stable array anything depending only on them can be cached for
+        return igm._finish_tabulated(out, redshift, table_lam, params)
 
 
 class IGMBase(Transformer):
@@ -312,7 +332,8 @@ class IGMBase(Transformer):
         (band magnitudes by < 1e-4).
 
         Anything the tables can't answer is computed exactly: redshifts
-        outside [z_min, z_max], observed wavelengths that aren't a tabulated
+        outside the tables (z_min to z_max, rounded up to a whole number of
+        steps of dz), observed wavelengths that aren't a tabulated
         array times 1 + z (e.g. spectra with a peculiar velocity or on
         another wavelength array), and parameters other than the model's own
         (e.g. a scale_tau set on the emitter).
@@ -325,7 +346,8 @@ class IGMBase(Transformer):
                 tabulate (Angstrom if unitless). Each table holds n_z values
                 of dtype for every wavelength the model absorbs, e.g. 14 MB
                 for a BPASS grid with the defaults.
-            z_max (float): The highest redshift of the tables.
+            z_max (float): The highest redshift the tables must reach (the
+                last is the first step of dz at or above it).
             dz (float): The redshift spacing of the tables.
             z_min (float): The lowest redshift of the tables.
             dtype (np.dtype): The storage type of the tables.
@@ -446,7 +468,11 @@ class IGMBase(Transformer):
         for row in np.flatnonzero(exact):
             out[row] = self._cached_transmission(
                 _TransmissionKey(
-                    z[row], lam * (1.0 + z[row]) * angstrom, params
+                    z[row],
+                    unyt_array(
+                        lam * (1.0 + z[row]), angstrom, bypass_validation=True
+                    ),
+                    params,
                 )
             )
         return out
@@ -1078,6 +1104,12 @@ class Madau96(IGMBase):
             self.lams[-1] - 1500.0 / (1.0 + z_grid[:, None])
         )
         first = np.where(cut.any(axis=0), cut.argmax(axis=0), z_grid.size)
+
+        # With a single sample before the cut there's no slope to follow,
+        # so log(tau) is held at that sample's value instead
+        for j in np.flatnonzero(first == 1):
+            logtau[1:, j] = logtau[0, j]
+
         for j in np.flatnonzero((first >= 2) & (first < z_grid.size)):
             k = first[j]
             slope = (logtau[k - 1, j] - logtau[k - 2, j]) / (
@@ -1575,10 +1607,25 @@ class Asada25(IGMBase):
         high = redshift >= 6
         if params["add_cgm"] and high.any():
             # The CGM optical depth per unit column density only depends on
-            # the rest-frame wavelength
-            tau_per_column = np.asarray(
-                self.tau_cgm(1.0, 0.0, lam_rest * angstrom)
-            )
+            # the rest-frame wavelengths, which are a table's own array, so
+            # we only compute it again for a different table (the cache is
+            # replaced in one assignment, so it is safe across threads)
+            cache = getattr(self, "_cgm_tau_cache", None)
+            if cache is None or cache[0] is not lam_rest:
+                cache = (
+                    lam_rest,
+                    np.asarray(
+                        self.tau_cgm(
+                            1.0,
+                            0.0,
+                            unyt_array(
+                                lam_rest, angstrom, bypass_validation=True
+                            ),
+                        )
+                    ),
+                )
+                self._cgm_tau_cache = cache
+            tau_per_column = cache[1]
             n_hi = 10 ** self.lgNHI_z(
                 redshift[high], sigmoid_params=params["sigmoid_params"]
             )

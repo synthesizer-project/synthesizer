@@ -1025,8 +1025,9 @@ PyObject *make_parametric_images(PyObject *self, PyObject *args) {
   int npix_x, npix_y, npop, nthreads, nimgs;
   PyArrayObject *np_signals, *np_profiles;
 
-  if (!PyArg_ParseTuple(args, "OOdiiidii", &np_signals, &np_profiles, &res,
-                        &npix_x, &npix_y, &npop, &tol, &nimgs, &nthreads))
+  if (!PyArg_ParseTuple(args, "O!O!diiidii", &PyArray_Type, &np_signals,
+                        &PyArray_Type, &np_profiles, &res, &npix_x, &npix_y,
+                        &npop, &tol, &nimgs, &nthreads))
     return NULL;
 
   /* We need a row of parameters for each population... */

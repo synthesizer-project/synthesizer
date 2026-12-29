@@ -100,8 +100,10 @@ static inline Real cubic(const Real r) {
 /**
  * @brief Evaluate the quartic spline (M5) kernel at a dimensionless radius.
  *
- * This is the SPHENIX quartic spline from Borrow et al. (2022), rescaled from
- * support radius 5h/2 to the public convention where the support radius is 1.
+ * This is the SPHENIX quartic spline from Borrow et al. (2022). There it is
+ * written in terms of its own width parameter h with support at 5h/2 (this h
+ * is not a smoothing length). Here it is rescaled so r is the radius over the
+ * support radius, like every other kernel, i.e. W(r >= 1) = 0.
  *
  * @tparam Real The floating-point type.
  * @param r The dimensionless radius.

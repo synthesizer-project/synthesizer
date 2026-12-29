@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from unyt import angstrom
 
 from synthesizer import exceptions
 from synthesizer.emission_models.attenuation import Asada25, Inoue14, Madau96
@@ -57,9 +58,11 @@ def test_matches_exact(cls, lam):
 
         # Where the exact model transmits nothing (e.g. Madau96's cut), so
         # does the table, and redward of Lyman-alpha nothing is interpolated
+        # (Asada25's CGM is computed at the table's own wavelengths, which
+        # differ from lam_obs / (1 + z) by round off)
         np.testing.assert_array_equal(tabulated[exact == 0], 0)
         red = lam.value > 1216
-        np.testing.assert_array_equal(tabulated[red], exact[red])
+        np.testing.assert_allclose(tabulated[red], exact[red], rtol=1e-12)
 
 
 def test_cgm_is_exact(lam):
@@ -130,6 +133,45 @@ def test_falls_back_to_exact(lam):
         )
 
 
+def test_single_precision_uses_tables(lam, monkeypatch):
+    """Single precision wavelengths still find their tables.
+
+    Recovering float32 rest frame wavelengths from the observed ones is
+    only exact to float32 round off, which must not miss the table.
+
+    Args:
+        lam (unyt_array): The wavelength fixture.
+        monkeypatch (pytest.MonkeyPatch): The monkeypatch fixture.
+    """
+    # Tabulate on single precision wavelengths
+    lam32 = lam.astype(np.float32)
+    igm = Inoue14().tabulate(lam32, **SETTINGS)
+
+    # Count the lookups the tables answer
+    calls = []
+    interpolate = type(igm._tables).interpolate
+
+    def spy(*args, **kwargs):
+        """Count a call to the table interpolation.
+
+        Args:
+            *args (tuple): The interpolation's arguments.
+            **kwargs (dict): The interpolation's keyword arguments.
+
+        Returns:
+            np.ndarray: The interpolated transmission.
+        """
+        calls.append(1)
+        return interpolate(*args, **kwargs)
+
+    monkeypatch.setattr(type(igm._tables), "interpolate", spy)
+
+    # Every redshift must come from the tables
+    for z in (2.31, 5.77, 8.9):
+        igm.get_transmission(z, lam32 * np.float32(1 + z))
+    assert len(calls) == 3
+
+
 def test_sed_fluxes(test_grid):
     """Sed.get_fnu with a tabulated model is close to the exact one.
 
@@ -185,3 +227,20 @@ def test_tabulate_checks(lam):
     _, absorbed, logtau = igm._tables.tables[0]
     np.testing.assert_array_equal(absorbed, lam.value < 1216)
     assert logtau.shape == (igm._tables.z_grid.size, absorbed.sum())
+
+
+def test_madau96_cut_one_sample_into_the_table():
+    """Madau96's cut one sample into the table doesn't zero the first step.
+
+    With z_min = 0.75, 101 A is cut from the second redshift of the table,
+    leaving a single sample before the cut.
+    """
+    lam = np.array([101.0, 500.0]) * angstrom
+    igm = Madau96().tabulate(lam, z_min=0.75, z_max=1.0)
+    z = 0.76
+    np.testing.assert_allclose(
+        igm.get_transmission(z, lam * (1 + z)),
+        _exact(igm, z, lam * (1 + z)),
+        rtol=0,
+        atol=2e-3,
+    )

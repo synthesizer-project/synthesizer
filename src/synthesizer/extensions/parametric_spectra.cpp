@@ -687,15 +687,21 @@ PyObject *compute_integrated_parametric_sed(PyObject *self, PyObject *args) {
     });
   });
 
-  /* Make sure a failure inside the dispatch always surfaces as an error. */
-  if (np_spectra == NULL) {
+  /* Make sure a failure inside the dispatch always surfaces as an error,
+   * releasing anything we allocated (getting the weights increfs any we were
+   * given, so dropping that reference is right whoever owns them). */
+  if (np_spectra == NULL || PyErr_Occurred()) {
     if (!PyErr_Occurred()) {
       PyErr_SetString(PyExc_RuntimeError,
                       "Could not compute integrated parametric SED.");
     }
+    Py_XDECREF(np_spectra);
+    if (grid_props->has_grid_weights()) {
+      Py_DECREF(
+          reinterpret_cast<PyObject *>(grid_props->get_np_grid_weights()));
+    }
     return NULL;
   }
-  RETURN_IF_PYERR();
 
   /* Extract the output grid weights before we free the grid object. */
   PyArrayObject *np_out_weights = grid_props->get_np_grid_weights();

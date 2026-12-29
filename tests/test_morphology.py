@@ -102,8 +102,9 @@ class TestPointSource:
             np.argwhere(ps.get_density_grid(RESOLUTION, NPIX)),
         )
         i, j = np.argwhere(grid)[0]
-        assert pytest.approx(1.03, abs=RESOLUTION.value) == xx[i, j].value
-        assert pytest.approx(-2.02, abs=RESOLUTION.value) == yy[i, j].value
+        res = float(RESOLUTION.ndview)
+        assert pytest.approx(1.03, abs=res) == float(xx[i, j].ndview)
+        assert pytest.approx(-2.02, abs=res) == float(yy[i, j].ndview)
 
     def test_offset_without_units_raises(self):
         """Initializing PointSource without units raises TypeError."""
@@ -1538,6 +1539,30 @@ class TestImagingExtension:
         mass = unyt_array([1.0, 10.0], "Msun")
         img = Image(resolution=0.1 * kpc, fov=(10, 4) * kpc)
         img.generate_img_smoothed(signal, morphology=morph, normalisation=mass)
+
+        # Each population's own signal comes back at its centre
+        nx, ny = img.arr.shape
+        np.testing.assert_allclose(img.arr[20, ny // 2], 2.0, rtol=1e-6)
+        np.testing.assert_allclose(img.arr[nx - 20, ny // 2], 5.0, rtol=1e-6)
+
+    def test_image_normalised_by_a_single_value(self):
+        """A single normalisation applies to every population.
+
+        Normalising by the same value everywhere leaves the image of the
+        signal itself.
+        """
+        # Two populations with a signal each
+        morph = PerPopulation(
+            [
+                Gaussian2D(-3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+                Gaussian2D(3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+            ]
+        )
+        signal = unyt_array([2.0, 5.0], yr)
+        img = Image(resolution=0.1 * kpc, fov=(10, 4) * kpc)
+        img.generate_img_smoothed(
+            signal, morphology=morph, normalisation=unyt_quantity(3.0, "Msun")
+        )
 
         # Each population's own signal comes back at its centre
         nx, ny = img.arr.shape

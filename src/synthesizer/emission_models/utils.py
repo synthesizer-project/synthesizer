@@ -264,6 +264,79 @@ def _finalize_param_value(
     return value
 
 
+def get_per_particle_params(params):
+    """Find the parameters holding one value per particle.
+
+    Transformer and generator parameters are single values, so an array of
+    several values holds one value per particle (or per population of a
+    parametric emitter).
+
+    Args:
+        params (dict):
+            The parameters.
+
+    Returns:
+        dict:
+            The parameters holding one value per particle (empty if none).
+
+    Raises:
+        InconsistentArguments:
+            If the parameters hold different numbers of values.
+    """
+    per_particle = {
+        key: value
+        for key, value in params.items()
+        if not isinstance(value, str) and np.size(value) > 1
+    }
+    sizes = {key: np.size(value) for key, value in per_particle.items()}
+    if len(set(sizes.values())) > 1:
+        raise exceptions.InconsistentArguments(
+            "Parameters with one value per particle must all hold the same "
+            f"number of values, got {sizes}."
+        )
+    return per_particle
+
+
+def check_per_particle_params(params, nparticles, target):
+    """Check parameters with one value per particle fit what they apply to.
+
+    Args:
+        params (dict):
+            The parameters.
+        nparticles (int):
+            The number of particles of the emission (or emitter) the
+            parameters are applied to, or None if it isn't per particle.
+        target (str):
+            What the parameters are applied to, for the error message (e.g.
+            "the Sed").
+
+    Returns:
+        dict:
+            The parameters holding one value per particle (empty if none).
+
+    Raises:
+        InconsistentArguments:
+            If any parameter holds one value per particle and the target
+            isn't per particle or has another number of particles.
+    """
+    per_particle = get_per_particle_params(params)
+    if len(per_particle) == 0:
+        return per_particle
+    names = ", ".join(f"'{name}'" for name in per_particle)
+    nvalues = np.size(next(iter(per_particle.values())))
+    if nparticles is None:
+        raise exceptions.InconsistentArguments(
+            f"Parameters {names} hold {nvalues} values (one per particle), "
+            f"but {target} isn't per particle."
+        )
+    if nvalues != nparticles:
+        raise exceptions.InconsistentArguments(
+            f"Parameters {names} hold {nvalues} values (one per particle), "
+            f"but {target} has {nparticles} particles."
+        )
+    return per_particle
+
+
 def get_emission_label(emission):
     """Return the emission dictionary key for an emission.
 
@@ -371,7 +444,7 @@ def get_linear_axis_value(axis_name, units, model, emitter):
     fixed_name = get_fixed_param_name(axis_name, model)
     if log and fixed_name is not None and "log10" in fixed_name:
         value = get_param(fixed_name, model, None, emitter)
-        return 10 ** np.atleast_1d(value)
+        return 10.0 ** np.atleast_1d(value)
 
     # Otherwise prefer the linear value (fixed on the model or the
     # emitter's), only falling back to a log10 attribute on the emitter
@@ -383,7 +456,7 @@ def get_linear_axis_value(axis_name, units, model, emitter):
         if not log:
             raise
         value = get_param(axis_name, model, None, emitter)
-        return 10 ** np.atleast_1d(value)
+        return 10.0 ** np.atleast_1d(value)
 
     # Convert the linear value into the axis' units. This scales a new array
     # rather than converting in place, there's at most a value per population

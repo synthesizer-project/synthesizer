@@ -265,7 +265,7 @@ def _generate_ifu_particle_smoothed(
         smoothing_lengths (unyt_array of float):
             The smoothing lengths of the particles. These will be
             converted to the image resolution units.
-        kernel (np.ndarray or Kernel):
+        kernel (np.ndarray or kernel_functions.Kernel):
             The kernel lookup table, or a ``Kernel`` instance to extract it
             from.
         kernel_threshold (float):
@@ -277,6 +277,14 @@ def _generate_ifu_particle_smoothed(
     Returns:
         SpectralCube: The smoothed IFU.
     """
+    # The kernels always end at the support radius (see kernel_gamma)
+    if kernel_threshold != 1:
+        raise exceptions.InconsistentArguments(
+            "Kernel truncation isn't supported, kernel_threshold must be 1 "
+            f"(got {kernel_threshold}). The kernel size comes from the "
+            "particles' kernel_gamma."
+        )
+
     with timer("_generate_ifu_particle_smoothed.setup"):
         # Sample the spectra onto the wavelength grid
         sed = _resample_sed_onto_ifu(sed, ifu, quantity)

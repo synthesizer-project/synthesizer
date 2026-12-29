@@ -1,6 +1,6 @@
 """
 Compare smoothed and point-particle LOS column densities
-=======================================================
+========================================================
 
 This example compares line-of-sight dust column densities computed by treating
 the input particles as point sources and by averaging over their smoothing

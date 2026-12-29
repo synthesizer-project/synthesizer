@@ -838,13 +838,21 @@ def get_values_in_unit(value, unit):
             The values in the unit (a view of value's buffer if no
             conversion was needed, so treat it as read-only).
     """
+    # Imported here to avoid a circular import (util_funcs imports units)
+    from synthesizer.utils.util_funcs import get_attr_unit_conversion
+
+    # Values without units are already in the unit
     if not has_units(value):
         return numpy.asarray(value)
+
+    # Values already in the unit come back as a view
     if isinstance(unit, str):
         unit = _parse_unit(unit)
     if value.units == unit:
         return value.ndview
-    return value.to(unit).ndview
+
+    # Otherwise scale them into a new array, leaving value untouched
+    return value.ndview * get_attr_unit_conversion(value.units, unit)
 
 
 def unyt_to_ndview(arr, unit=None):
@@ -991,6 +999,12 @@ def _check_arg(units, name, value):
     # which is sufficiently weird to cause an obvious error elsewhere
     if value is None:
         return None
+
+    # A string names the attribute to look the value up on instead (an
+    # alias, e.g. for a generator or transformer parameter), so there are no
+    # units to check yet
+    if isinstance(value, str):
+        return value
 
     # A parameter declaration (a ParameterList, or a distribution to sample
     # one from) holds the values rather than being one, so the check is

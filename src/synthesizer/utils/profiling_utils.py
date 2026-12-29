@@ -226,10 +226,13 @@ def parse_and_collect_runtimes(
         low_thresh (float): Fraction of total time threshold for inclusion.
 
     Returns:
-        atomic_runtimes (dict):
-            A dictionary containing the runtimes for each key.
-        linestyles (dict):
-            A dictionary mapping keys to their respective linestyles.
+        tuple:
+            atomic_runtimes (dict):
+                A dictionary containing the runtimes for each key.
+            linestyles (dict):
+                A dictionary mapping keys to their respective linestyles.
+            call_counts (dict):
+                A dictionary mapping keys to their respective call counts.
     """
     # Collect all operation names across all runs
     all_operations = set()

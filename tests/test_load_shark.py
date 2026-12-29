@@ -159,7 +159,7 @@ def test_parametric_populations_are_exact(shark_file, test_grid):
         test_grid (Grid):
             The test grid fixture.
     """
-    from unyt import Msun, yr
+    from unyt import unyt_array
 
     from synthesizer.emission_models import IncidentEmission
     from synthesizer.particle import Stars as ParticleStars
@@ -179,8 +179,8 @@ def test_parametric_populations_are_exact(shark_file, test_grid):
                 masses.append(np.full(n, sfr * (hi - lo) * 1e9 / H / n))
                 metals.append(np.full(n, _zmet(icomp)[0, ibin]))
     dense = ParticleStars(
-        initial_masses=np.concatenate(masses) * Msun,
-        ages=np.concatenate(ages) * 1e9 * yr,
+        initial_masses=unyt_array(np.concatenate(masses), units="Msun"),
+        ages=unyt_array(np.concatenate(ages) * 1e9, units="yr"),
         metallicities=np.concatenate(metals),
     )
 

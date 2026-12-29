@@ -35,7 +35,6 @@ from synthesizer import (
     TEST_DATA_DIR,
     exceptions,
 )
-from synthesizer.instruments import AVAILABLE_INSTRUMENTS
 from synthesizer.synth_warnings import warn
 
 DATABASE_FILE = os.path.join(os.path.dirname(__file__), "_data_ids.yml")
@@ -816,7 +815,7 @@ def download():
             "Download the specified instruments (these are stored in the "
             f"cache directory {INSTRUMENT_CACHE_DIR}). "
         ),
-        choices=AVAILABLE_INSTRUMENTS,
+        choices=list(INSTRUMENT_TRANSLATION),
         default=[],
     )
 
@@ -921,7 +920,7 @@ def download():
         download_dust_grid(dest if dest is not None else GRID_DIR)
         download_camels_data(dest if dest is not None else TEST_DATA_DIR)
         download_sc_sam_test_data(dest if dest is not None else TEST_DATA_DIR)
-        download_instruments(INSTRUMENT_CACHE_DIR, AVAILABLE_INSTRUMENTS)
+        download_instruments(INSTRUMENT_CACHE_DIR, INSTRUMENT_TRANSLATION)
         return
 
     for dataset in datasets:
@@ -948,7 +947,7 @@ def download():
 
     # All instruments?
     if all_instruments:
-        download_instruments(INSTRUMENT_CACHE_DIR, AVAILABLE_INSTRUMENTS)
+        download_instruments(INSTRUMENT_CACHE_DIR, INSTRUMENT_TRANSLATION)
 
     # Dust grids?
     if dust_grid:

@@ -37,7 +37,7 @@ Note: if you are planning to build the docs locally you'll also need to include 
 Test data
 ---------
 
-To run existing examples or docs and add new ones, you'll need test data, provided `here <https://synthesizer-project.github.io/synthesizer/getting_started/downloading_grids.html#downloading-the-test-grid>`_. This can be downloaded through the command line interface. Run the following at the root of the Synthesizer repo.
+To run existing examples or docs and add new ones, you'll need test data, provided `here <https://synthesizer-project.github.io/synthesizer/getting_started/downloading_grids.html#downloading-the-test-grid>`__. This can be downloaded through the command line interface. Run the following at the root of the Synthesizer repo.
 
 .. code-block:: bash
    
@@ -185,7 +185,7 @@ The ``examples/`` top level directory contains a number of self-contained exampl
 
 **Important**: If an example is named ``plot_*.py``, then ``sphinx-gallery`` will attempt to run the script and use any images generated in the gallery thumbnail. Images should be generated using ``plt.show()`` and not saved to disk. If examples are not preceded with ``plot_``, then they will **not** be run when compiling the documentation, and no errors will be caught.
 
-Each script (``.py``) should have a top-level docstring written in reST, with a header. Examples that do not will fail the automated build process. Further details are provided `here <https://sphinx-gallery.github.io/stable/syntax.html>`_. For example:
+Each script (``.py``) should have a top-level docstring written in reST, with a header. Examples that do not will fail the automated build process. Further details are provided `here <https://sphinx-gallery.github.io/stable/syntax.html>`__. For example:
 
 .. code-block:: python 
 

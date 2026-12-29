@@ -6,7 +6,7 @@ flattening lists of lines. It also includes functions for working with
 spectral energy distributions (SEDs) and calculating attenuation at
 specific wavelengths.
 
-Example usage:
+Example usage::
 
     # Example usage of the functions
     line_id = ["H 1 4861.32A", "H 1 6562.80A"]

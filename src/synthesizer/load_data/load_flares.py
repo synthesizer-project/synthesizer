@@ -1,6 +1,6 @@
 """A submodule for loading FLARES data into Synthesizer.
 
-Example usage:
+Example usage::
 
     from synthesizer.load_data import load_FLARES
 

@@ -74,7 +74,12 @@ class Common:
         self.parameters = kwargs
 
     def __str__(self):
-        """Print basic summary of the distribution."""
+        """Print basic summary of the distribution.
+
+        Returns:
+            str:
+                The summary.
+        """
         pstr = ""
         pstr += "-" * 10 + "\n"
         pstr += "SUMMARY OF PARAMETERISED DISTRIBUTION" + "\n"
