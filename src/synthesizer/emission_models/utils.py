@@ -444,7 +444,7 @@ def get_linear_axis_value(axis_name, units, model, emitter):
     fixed_name = get_fixed_param_name(axis_name, model)
     if log and fixed_name is not None and "log10" in fixed_name:
         value = get_param(fixed_name, model, None, emitter)
-        return 10 ** np.atleast_1d(value)
+        return 10.0 ** np.atleast_1d(value)
 
     # Otherwise prefer the linear value (fixed on the model or the
     # emitter's), only falling back to a log10 attribute on the emitter
@@ -456,7 +456,7 @@ def get_linear_axis_value(axis_name, units, model, emitter):
         if not log:
             raise
         value = get_param(axis_name, model, None, emitter)
-        return 10 ** np.atleast_1d(value)
+        return 10.0 ** np.atleast_1d(value)
 
     # Convert the linear value into the axis' units. This scales a new array
     # rather than converting in place, there's at most a value per population

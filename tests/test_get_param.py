@@ -1173,3 +1173,21 @@ class TestGetLinearAxisValue:
             "log10ionisation_parameter", "dimensionless", model, MockEmitter()
         )
         np.testing.assert_allclose(value, [1e-3])
+
+    def test_integer_log10_values(self):
+        """Integer log10 values (fixed or on the emitter) are made linear."""
+        # A negative integer fixed on the model
+        model = MockModel()
+        model.fixed_parameters["log10ionisation_parameter"] = -3
+        value = get_linear_axis_value(
+            "log10ionisation_parameter", "dimensionless", model, MockEmitter()
+        )
+        np.testing.assert_allclose(value, [1e-3])
+
+        # And integers held by the emitter
+        emitter = MockEmitter()
+        emitter.log10ionisation_parameter = np.array([-3, -2])
+        value = get_linear_axis_value(
+            "log10ionisation_parameter", "dimensionless", MockModel(), emitter
+        )
+        np.testing.assert_allclose(value, [1e-3, 1e-2])
