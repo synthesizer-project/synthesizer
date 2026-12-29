@@ -2454,6 +2454,43 @@ class TestPopulationAccessAndImaging:
                 )
                 assert together[label][code].units == alone[code].units
 
+    def test_indexed_population_images(self, test_grid):
+        """A population looked up by name is imaged like it is on its own.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        filters = self._filters(test_grid)
+        imager = Instrument("img", filters=filters, resolution=0.2 * kpc)
+        model = PacmanEmission(test_grid, dust_curve=Calzetti2000())
+
+        # Image the disk on its own
+        _, disk = self._bulge_and_disk(test_grid)
+        disk.get_spectra(model)
+        disk.get_photo_lnu(filters)
+        expected = disk.get_images_luminosity(
+            "emergent", fov=20 * kpc, instrument=imager
+        )["f1"].arr
+
+        # Image the disk taken from the combined populations
+        per_pop = PacmanEmission(
+            test_grid, dust_curve=Calzetti2000(), per_population=True
+        )
+        stars = Stars.from_populations(*self._bulge_and_disk(test_grid))
+        stars.get_spectra(per_pop)
+        disk = stars[1]
+        disk.get_photo_lnu(filters)
+        image = disk.get_images_luminosity(
+            "emergent", fov=20 * kpc, instrument=imager
+        )["f1"].arr
+
+        # It must have its own parameters and the disk's image
+        assert disk.model_param_cache["attenuated"]["tau_v"] == 0.8
+        np.testing.assert_allclose(
+            image, expected, rtol=0, atol=1e-12 * expected.max()
+        )
+
     def test_bulge_and_disk_images(self, test_grid):
         """Images, cubes and line maps are the sum over the populations.
 

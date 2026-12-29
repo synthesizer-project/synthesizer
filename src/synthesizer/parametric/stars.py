@@ -3008,6 +3008,18 @@ class Stars(StarsComponent):
             **params,
         )
 
+        # Give the population the parameters its emission was made with (so
+        # it can be imaged), with its own value of any per population ones
+        for label, cached in self.model_param_cache.items():
+            population.model_param_cache[label] = {
+                name: value[index]
+                if isinstance(value, np.ndarray)
+                and value.size == self.npop
+                and self.npop > 1
+                else value
+                for name, value in cached.items()
+            }
+
         # Imported here to avoid a circular import at module load
         from synthesizer.emissions import LineCollection, Sed
 
