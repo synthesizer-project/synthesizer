@@ -16,6 +16,7 @@ user.
 from copy import deepcopy
 
 import numpy as np
+from scipy import sparse
 from unyt import kpc, unyt_array, unyt_quantity
 from unyt.exceptions import UnitConversionError
 
@@ -316,11 +317,19 @@ def _make_parametric_images(rows, signals, resolution, npix, nthreads=1):
     rows = np.ascontiguousarray(rows, dtype=np.float64)
     unique, inverse = np.unique(rows, axis=0, return_inverse=True)
     if len(unique) < len(rows):
-        summed = np.zeros(
-            (len(unique),) + signals.shape[1:], dtype=signals.dtype
+        # Sum each profile's signals with a sparse (profile, population)
+        # matrix, much faster than np.add.at and without a dense matrix
+        npop = len(rows)
+        members = sparse.csr_matrix(
+            (
+                np.ones(npop, dtype=signals.dtype),
+                (inverse.ravel(), np.arange(npop)),
+            ),
+            shape=(len(unique), npop),
         )
-        np.add.at(summed, inverse.ravel(), signals)
-        rows, signals = unique, summed
+        summed = members @ signals.reshape(npop, -1)
+        rows = unique
+        signals = summed.reshape((len(unique),) + signals.shape[1:])
 
     # The signal axes follow the image's
     shape = (int(npix[0]), int(npix[1])) + signals.shape[1:]
