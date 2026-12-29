@@ -75,10 +75,11 @@ def load_SHARK(
             'particle' (default) returns particle galaxies with one
             particle per non-zero bin per component, split at every grid
             age the bin contains so young star formation is resolved.
-            'parametric' returns parametric galaxies holding the bins
+            'parametric' returns parametric galaxies holding the age bins
             exactly (via ``parametric.Stars.from_binned``), with each
             component a named population (e.g. ``stars["disks"]``) and
-            each bin's metallicity a single value.
+            each bin's metallicity spread onto the grid's metallicities
+            (exactly as the extraction would spread it).
         components (tuple):
             SHARK components to include, a subset of
             ('disks', 'bulges_mergers', 'bulges_diskins').
