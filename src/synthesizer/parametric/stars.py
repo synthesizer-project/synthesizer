@@ -1221,6 +1221,15 @@ class Stars(StarsComponent):
                 axis_edges = cls._get_fine_edges(points)
                 weights = dist.get_bin_weights(axis_edges)
 
+                # Array parameters give a distribution per value, which only
+                # a function of age can map onto the bins
+                if weights.ndim != 1:
+                    raise exceptions.InconsistentArguments(
+                        f"The {axis} distribution has array parameters, "
+                        "giving several distributions. To vary it with age "
+                        f"pass a function of age as {axis}_dist."
+                    )
+
                 # Are we losing much of the distribution beyond the edges?
                 # (whatever is left gets renormalised below)
                 lost = 1 - np.sum(weights)

@@ -4365,6 +4365,25 @@ class TestGridAxesEdgeCases:
             **kwargs,
         )
 
+    def test_dist_with_array_parameters_raises(self, test_grid):
+        """A distribution with array parameters needs a function of age.
+
+        Without one there is nothing saying which distribution each bin
+        takes, so the mass would be spread wrongly.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        with pytest.raises(exceptions.InconsistentArguments, match="array"):
+            self._stars(
+                test_grid,
+                ionisation_parameter=np.logspace(-4, -1, 10),
+                ionisation_parameter_dist=Dist.LogNormal(
+                    log10mean=np.array([-2.0, -3.0]), sigma=0.3
+                ),
+            )
+
     def test_surviving_mass_with_further_axes(self, test_grid, u_grid):
         """Surviving masses on a grid with further axes sum over them.
 
