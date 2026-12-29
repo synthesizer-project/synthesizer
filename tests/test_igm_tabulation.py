@@ -57,9 +57,11 @@ def test_matches_exact(cls, lam):
 
         # Where the exact model transmits nothing (e.g. Madau96's cut), so
         # does the table, and redward of Lyman-alpha nothing is interpolated
+        # (Asada25's CGM is computed at the table's own wavelengths, which
+        # differ from lam_obs / (1 + z) by round off)
         np.testing.assert_array_equal(tabulated[exact == 0], 0)
         red = lam.value > 1216
-        np.testing.assert_array_equal(tabulated[red], exact[red])
+        np.testing.assert_allclose(tabulated[red], exact[red], rtol=1e-12)
 
 
 def test_cgm_is_exact(lam):

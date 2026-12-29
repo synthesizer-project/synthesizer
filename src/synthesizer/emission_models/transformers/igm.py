@@ -229,7 +229,7 @@ class _IGMTables:
         Returns:
             np.ndarray: The transmission, with shape (n_z, n_lam).
         """
-        _, absorbed, logtau = table
+        table_lam, absorbed, logtau = table
         out = np.ones((redshift.size, lam_rest.size))
         if logtau.shape[1] and redshift.size:
             # At fixed rest wavelength the optical depths are power laws in
@@ -246,7 +246,10 @@ class _IGMTables:
                 np.dtype(np.float64),
             )
             out[:, absorbed] = np.exp(-np.exp(logtau_z))
-        return igm._finish_tabulated(out, redshift, lam_rest, params)
+
+        # Finish with the table's own wavelengths (which match lam_rest), a
+        # stable array anything depending only on them can be cached for
+        return igm._finish_tabulated(out, redshift, table_lam, params)
 
 
 class IGMBase(Transformer):
@@ -1596,14 +1599,25 @@ class Asada25(IGMBase):
         high = redshift >= 6
         if params["add_cgm"] and high.any():
             # The CGM optical depth per unit column density only depends on
-            # the rest-frame wavelength
-            tau_per_column = np.asarray(
-                self.tau_cgm(
-                    1.0,
-                    0.0,
-                    unyt_array(lam_rest, angstrom, bypass_validation=True),
+            # the rest-frame wavelengths, which are a table's own array, so
+            # we only compute it again for a different table (the cache is
+            # replaced in one assignment, so it is safe across threads)
+            cache = getattr(self, "_cgm_tau_cache", None)
+            if cache is None or cache[0] is not lam_rest:
+                cache = (
+                    lam_rest,
+                    np.asarray(
+                        self.tau_cgm(
+                            1.0,
+                            0.0,
+                            unyt_array(
+                                lam_rest, angstrom, bypass_validation=True
+                            ),
+                        )
+                    ),
                 )
-            )
+                self._cgm_tau_cache = cache
+            tau_per_column = cache[1]
             n_hi = 10 ** self.lgNHI_z(
                 redshift[high], sigmoid_params=params["sigmoid_params"]
             )
