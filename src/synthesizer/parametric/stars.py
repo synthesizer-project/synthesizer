@@ -2423,12 +2423,17 @@ class Stars(StarsComponent):
         for edges, axis_name, iaxis, scale in zip(
             extracted, grid._extract_axes, bin_axes, unit_scales
         ):
-            # Get the grid axis' range in the edges' (linear) units
+            # Get the grid axis' range in the edges' units. A logged axis
+            # is compared in log space, since 10**log10(x) needn't round
+            # trip to x and would put mass on the grid's edge outside it
             values = grid._extract_axes_values[axis_name]
             lo, hi = values.min(), values.max()
             if axis_name.startswith("log10"):
-                lo, hi = 10**lo, 10**hi
-            lo, hi = lo / scale, hi / scale
+                with np.errstate(divide="ignore"):
+                    edges = np.log10(edges)
+                lo, hi = lo - np.log10(scale), hi - np.log10(scale)
+            else:
+                lo, hi = lo / scale, hi / scale
 
             # Flag the bins along this axis reaching outside the range
             # (edges with a row per population flag each population's own)

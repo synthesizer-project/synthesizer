@@ -853,6 +853,26 @@ class TestGridCheck:
         stars = ParametricStars(log10ages, test_grid.metallicities, sfzh=sfzh)
         assert np.isclose(stars.get_fraction_outside_grid(test_grid), 0.25)
 
+    def test_parametric_on_grid_metallicities(self, test_grid):
+        """Parametric mass at any of the grid's metallicities is inside it.
+
+        The grid's logged metallicities needn't round trip to the linear
+        ones (e.g. 10**log10(0.04) != 0.04), which must not put mass at the
+        grid's edge metallicities outside it.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        for metallicity in test_grid.metallicities:
+            stars = ParametricStars(
+                test_grid.log10ages,
+                test_grid.metallicities,
+                sf_hist=1e7 * yr,
+                metal_dist=float(metallicity),
+            )
+            assert stars.get_fraction_outside_grid(test_grid) == 0.0
+
     def test_parametric_needs_stellar_axes(self):
         """Parametric stars can't be compared to a grid without their axes.
 
