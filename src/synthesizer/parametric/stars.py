@@ -3554,7 +3554,8 @@ class Stars(StarsComponent):
         This is the mass formed between the two lookback ages divided by the
         time between them. The mass in each age bin is spread uniformly over
         it, so a bin straddling either limit contributes the fraction of its
-        mass inside the range.
+        mass inside the range. Mass given at points (an SFZH array) is spread
+        over the bin between the midpoints to the neighbouring points.
 
         Args:
             t_range (tuple[float, float]):
@@ -3579,6 +3580,44 @@ class Stars(StarsComponent):
         )
         if t_start >= t_end:
             raise ValueError("Start of t_range must be less than its end.")
+
+        # Get the mass formed in each age bin (summed over every other axis
+        # and the populations)
+        edges = self._bin_edges["ages"]
+        widths = np.diff(edges)
+        age_masses = self._bin_masses.sum(
+            axis=tuple(i for i in range(self._bin_masses.ndim) if i != 1)
+        )
+
+        # If all the mass is at points (i.e. the SFZH was given as an array)
+        # a point has no width to overlap the range, so spread each point's
+        # mass over the bin between the midpoints to its neighbours (running
+        # from 0 for a single point and ending at the oldest point, as when
+        # integrating the SFZH)
+        if np.any(widths == 0) and not np.any(age_masses[widths > 0]):
+            points = edges[:-1][widths == 0]
+            if points.size == 1:
+                lows, highs = np.zeros(1), points
+            else:
+                mids = (points[:-1] + points[1:]) / 2
+                first = max(0.0, points[0] - (points[1] - points[0]) / 2)
+                lows = np.concatenate(([first], mids))
+                highs = np.concatenate((mids, points[-1:]))
+
+            # Take the fraction of each point's bin inside the range
+            spans = highs - lows
+            overlaps = np.clip(
+                np.minimum(highs, t_end) - np.maximum(lows, t_start), 0, None
+            )
+            mass = np.sum(
+                np.divide(
+                    age_masses[widths == 0] * overlaps,
+                    spans,
+                    out=np.zeros_like(spans),
+                    where=spans > 0,
+                )
+            )
+            return unyt_quantity(mass / (t_end - t_start), units="Msun/yr")
 
         # Get the mass formed in the range
         mask = self.get_mask("ages", unyt_quantity(t_start, units="yr"), ">=")

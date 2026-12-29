@@ -717,6 +717,27 @@ class TestCalculateAverageSFR:
         sfr = stars.calculate_average_sfr(t_range=(0, ages[-1]))
         assert np.isclose(sfr.to("Msun/yr").value, 1.0, rtol=1e-6)
 
+    def test_sfzh_array_point_on_range_edge(self):
+        """Mass at a point of an SFZH array is spread between midpoints.
+
+        A point lying on the end of the range must contribute the part of
+        its midpoint bin inside the range rather than all or nothing.
+        """
+        # Put all the mass at the 1e8 yr point of an SFZH array
+        log10ages = np.array([7.0, 7.5, 8.0, 8.5])
+        sfzh = np.zeros((4, 1))
+        sfzh[2, 0] = 1e9
+        stars = Stars(log10ages, np.array([0.01]), sfzh=sfzh)
+
+        # The point's bin runs between the midpoints to its neighbours
+        ages = 10**log10ages
+        low, high = (ages[1] + ages[2]) / 2, (ages[2] + ages[3]) / 2
+        expected = 1e9 * (ages[2] - low) / (high - low) / ages[2]
+
+        # Only the part of that bin below 1e8 yr is in the range
+        sfr = stars.calculate_average_sfr(t_range=(0, ages[2]))
+        assert np.isclose(float(sfr.ndview), expected, rtol=1e-10)
+
 
 class TestGetSFZHRemap:
     """Tests for remapping a parametric SFZH onto new axes."""
