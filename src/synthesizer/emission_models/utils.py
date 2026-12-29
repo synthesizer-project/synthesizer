@@ -551,14 +551,27 @@ def get_param(
         # A log10 parameter fixed under its linear name needs logging, which
         # we can only do for plain numbers
         if logged and "log10" not in fixed_name:
+            # An alias points at the attribute holding the linear value, so
+            # follow it to that value first
+            if isinstance(value, str):
+                value = get_param(
+                    value,
+                    None,
+                    None,
+                    emitter,
+                    default=default,
+                    preserve_units=preserve_units,
+                    _visited=_visited | {param},
+                )
             if isinstance(
-                value, (unyt_array, unyt_quantity, str, ParameterFunction)
+                value, (unyt_array, unyt_quantity, ParameterFunction)
             ):
                 raise exceptions.InconsistentArguments(
                     f"Model '{model.label}' fixes '{fixed_name}' but "
                     f"'{param}' is needed. Fix '{param}' itself instead."
                 )
-            value = np.log10(value)
+            if value is not None:
+                value = np.log10(value)
 
     # Check the emission next
     elif emission is not None and hasattr(emission, param):

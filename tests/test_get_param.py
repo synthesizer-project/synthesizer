@@ -161,6 +161,17 @@ class TestGetParamFixedAliases:
         with pytest.raises(exceptions.InconsistentArguments):
             get_param("log10ages", model, None, MockEmitter())
 
+    def test_log_of_string_alias(self):
+        """A linear fixed alias is followed and logged for a log10 one."""
+        # Fix the linear name to an alias of an attribute on the emitter
+        model = MockModel()
+        model.fixed_parameters["hydrogen_density"] = "hydrogen_density_blr"
+        emitter = MockEmitter()
+        emitter.hydrogen_density_blr = 1e4
+
+        # The aliased value must be found and logged
+        assert get_param("log10hydrogen_density", model, None, emitter) == 4.0
+
 
 class TestGetParamDefaults:
     """Test default value handling in get_param."""
