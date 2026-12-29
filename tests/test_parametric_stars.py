@@ -1910,6 +1910,44 @@ class TestPopulationDescription:
         ):
             combined.get_spectra(model)
 
+    def test_integrated_generator_with_its_own_value(
+        self, combined, test_grid
+    ):
+        """An integrated generator can use its own value for a parameter.
+
+        A value set on the generator overrides the emitter's, so the
+        emitter's one per population is never used.
+
+        Args:
+            combined (Stars):
+                The combined populations fixture.
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # A greybody with its own temperature on an integrated model
+        incident = IncidentEmission(test_grid)
+        attenuated = StellarEmissionModel(
+            "attenuated", apply_to=incident, transformer=Calzetti2000()
+        )
+        model = StellarEmissionModel(
+            "dust",
+            generator=Greybody(
+                temperature=40 * K,
+                emissivity=1.5,
+                intrinsic=incident,
+                attenuated=attenuated,
+            ),
+        )
+
+        # This must give the summed emission of the populations
+        combined.get_spectra(model)
+        expected = sum(
+            combined[name].get_spectra(model).lnu for name in ("young", "old")
+        )
+        np.testing.assert_allclose(
+            combined.spectra["dust"].lnu, expected, rtol=1e-10
+        )
+
     def test_per_population_generator(self, combined, test_grid):
         """A per population generator gives each population its own row.
 
