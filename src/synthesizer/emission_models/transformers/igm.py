@@ -175,8 +175,10 @@ class _IGMTables:
 
         Args:
             lam_rest (np.ndarray): Rest-frame wavelengths (Angstrom), which
-                match a tabulated array if within a relative 1e-8 of it
-                (lam * (1 + z) / (1 + z) isn't exactly lam).
+                match a tabulated array if within a relative 1e-8 of it, or
+                a few floating point steps at their own precision
+                (lam * (1 + z) / (1 + z) isn't exactly lam, especially in
+                single precision).
             params (dict): The resolved model parameters.
 
         Returns:
@@ -185,9 +187,18 @@ class _IGMTables:
         """
         if not dicts_equal(params, self.params):
             return None
+
+        # The round off in recovering the rest frame wavelengths depends on
+        # their precision
+        rtol = 1e-8
+        if np.issubdtype(lam_rest.dtype, np.floating):
+            rtol = max(rtol, 8 * np.finfo(lam_rest.dtype).eps)
+
+        # Compare with each table's wavelengths (one fused pass rather than
+        # np.allclose, which is slower and runs on every lookup)
         for table in self.tables:
-            if table[0].shape == lam_rest.shape and np.allclose(
-                lam_rest, table[0], rtol=1e-8, atol=0.0
+            if table[0].shape == lam_rest.shape and (
+                np.max(np.abs(lam_rest - table[0]) / table[0]) <= rtol
             ):
                 return table
         return None

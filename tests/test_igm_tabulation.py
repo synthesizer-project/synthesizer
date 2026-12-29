@@ -130,6 +130,45 @@ def test_falls_back_to_exact(lam):
         )
 
 
+def test_single_precision_uses_tables(lam, monkeypatch):
+    """Single precision wavelengths still find their tables.
+
+    Recovering float32 rest frame wavelengths from the observed ones is
+    only exact to float32 round off, which must not miss the table.
+
+    Args:
+        lam (unyt_array): The wavelength fixture.
+        monkeypatch (pytest.MonkeyPatch): The monkeypatch fixture.
+    """
+    # Tabulate on single precision wavelengths
+    lam32 = lam.astype(np.float32)
+    igm = Inoue14().tabulate(lam32, **SETTINGS)
+
+    # Count the lookups the tables answer
+    calls = []
+    interpolate = type(igm._tables).interpolate
+
+    def spy(*args, **kwargs):
+        """Count a call to the table interpolation.
+
+        Args:
+            *args (tuple): The interpolation's arguments.
+            **kwargs (dict): The interpolation's keyword arguments.
+
+        Returns:
+            np.ndarray: The interpolated transmission.
+        """
+        calls.append(1)
+        return interpolate(*args, **kwargs)
+
+    monkeypatch.setattr(type(igm._tables), "interpolate", spy)
+
+    # Every redshift must come from the tables
+    for z in (2.31, 5.77, 8.9):
+        igm.get_transmission(z, lam32 * np.float32(1 + z))
+    assert len(calls) == 3
+
+
 def test_sed_fluxes(test_grid):
     """Sed.get_fnu with a tabulated model is close to the exact one.
 
