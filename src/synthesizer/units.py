@@ -964,6 +964,12 @@ def _check_arg(units, name, value):
     if value is None:
         return None
 
+    # A string names the attribute to look the value up on instead (an
+    # alias, e.g. for a generator or transformer parameter), so there are no
+    # units to check yet
+    if isinstance(value, str):
+        return value
+
     # A parameter declaration (a ParameterList, or a distribution to sample
     # one from) holds the values rather than being one, so the check is
     # applied to what it holds and the declaration is rebuilt around the
