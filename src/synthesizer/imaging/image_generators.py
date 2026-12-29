@@ -1218,9 +1218,11 @@ def _generate_image_parametric_smoothed(
         )
         values = np.asarray(getattr(signal, "ndview", signal))
         if normalisation is not None:
-            norm = np.asarray(
-                getattr(normalisation, "ndview", normalisation)
-            ).reshape(-1)
+            # (a single normalisation applies to every population)
+            norm = np.broadcast_to(
+                np.asarray(getattr(normalisation, "ndview", normalisation)),
+                values.shape,
+            )
             # (at the signal's floating point precision, as a copy so the
             # original is untouched)
             weighted = values.astype(np.result_type(values.dtype, np.float32))
@@ -1389,20 +1391,26 @@ def _generate_parametric_image_collections(
     # Avoid cyclic imports
     from synthesizer.imaging import ImageCollection
 
-    # Stack every model's filters into one set of signals (the photometry
-    # of every model is stored in the same units)
+    # Stack every model's filters into one set of signals, in the first
+    # model's units (photometry can be converted in place, so the models
+    # needn't share units)
     keys = [
         (label, code)
         for label, phot in photometries.items()
         for code in phot.filter_codes
     ]
+    units = next(iter(photometries.values())).photometry.units
     signals = np.concatenate(
         [
-            phot.photometry.ndview.reshape(len(phot.filter_codes), -1)
+            (
+                phot.photometry.ndview
+                if phot.photometry.units == units
+                else phot.photometry.ndview
+                * get_attr_unit_conversion(phot.photometry.units, units)
+            ).reshape(len(phot.filter_codes), -1)
             for phot in photometries.values()
         ]
     )
-    units = next(iter(photometries.values())).photometry.units
 
     # Make every image at once
     imgs = ImageCollection(resolution=resolution, fov=fov)

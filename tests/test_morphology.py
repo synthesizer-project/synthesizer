@@ -1545,6 +1545,30 @@ class TestImagingExtension:
         np.testing.assert_allclose(img.arr[20, ny // 2], 2.0, rtol=1e-6)
         np.testing.assert_allclose(img.arr[nx - 20, ny // 2], 5.0, rtol=1e-6)
 
+    def test_image_normalised_by_a_single_value(self):
+        """A single normalisation applies to every population.
+
+        Normalising by the same value everywhere leaves the image of the
+        signal itself.
+        """
+        # Two populations with a signal each
+        morph = PerPopulation(
+            [
+                Gaussian2D(-3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+                Gaussian2D(3 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc),
+            ]
+        )
+        signal = unyt_array([2.0, 5.0], yr)
+        img = Image(resolution=0.1 * kpc, fov=(10, 4) * kpc)
+        img.generate_img_smoothed(
+            signal, morphology=morph, normalisation=unyt_quantity(3.0, "Msun")
+        )
+
+        # Each population's own signal comes back at its centre
+        nx, ny = img.arr.shape
+        np.testing.assert_allclose(img.arr[20, ny // 2], 2.0, rtol=1e-6)
+        np.testing.assert_allclose(img.arr[nx - 20, ny // 2], 5.0, rtol=1e-6)
+
     def test_images_normalised_by_population_property(self):
         """An ImageCollection can be normalised by a property per filter.
 

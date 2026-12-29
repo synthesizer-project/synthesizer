@@ -51,7 +51,8 @@ from synthesizer.parametric import (
 from synthesizer.parametric.stars import Stars, rebin_axis, union_edges
 from synthesizer.particle import Stars as ParticleStars
 from synthesizer.pipeline import Pipeline
-from synthesizer.units import Units
+from synthesizer.units import Units, convert_in_place
+from synthesizer.utils.util_funcs import get_attr_unit_conversion
 
 
 @pytest.fixture
@@ -2569,6 +2570,42 @@ class TestPopulationAccessAndImaging:
                     together[label][code].arr, alone[code].arr, rtol=1e-12
                 )
                 assert together[label][code].units == alone[code].units
+
+    def test_images_of_models_in_different_units(self, test_grid):
+        """Models whose photometry is in different units image correctly.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        filters = self._filters(test_grid)
+        imager = Instrument("img", filters=filters, resolution=0.2 * kpc)
+        per_pop = PacmanEmission(
+            test_grid, dust_curve=Calzetti2000(), per_population=True
+        )
+        stars = Stars.from_populations(self._bulge_and_disk(test_grid))
+        stars.get_spectra(per_pop)
+        stars.get_population_photo_lnu(filters)
+
+        # Image one model on its own, then give its photometry other units
+        alone = stars.get_images_luminosity(
+            "incident", fov=20 * kpc, instrument=imager
+        )
+        incident = stars.population_photo_lnu["incident"]
+        convert_in_place(incident.photometry, "W/Hz")
+
+        # Imaging it alongside another model must give the same images
+        together = stars.get_images_luminosity(
+            "emergent", "incident", fov=20 * kpc, instrument=imager
+        )
+        for code in filters.filter_codes:
+            image = together["incident"][code]
+            np.testing.assert_allclose(
+                image.arr
+                * get_attr_unit_conversion(image.units, alone[code].units),
+                alone[code].arr,
+                rtol=1e-10,
+            )
 
     def test_indexed_population_images(self, test_grid):
         """A population looked up by name is imaged like it is on its own.
