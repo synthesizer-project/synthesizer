@@ -1832,6 +1832,54 @@ class TestPopulationDescription:
         ):
             combined.get_spectra(model)
 
+    def test_per_population_generator(self, combined, test_grid):
+        """A per population generator gives each population its own row.
+
+        Args:
+            combined (Stars):
+                The combined populations fixture.
+            test_grid (Grid):
+                The test grid fixture.
+        """
+
+        def make_model(per_population):
+            """Make a greybody model taking the emitter's temperature.
+
+            Args:
+                per_population (bool):
+                    Whether the model is per population.
+
+            Returns:
+                StellarEmissionModel:
+                    The dust emission model.
+            """
+            incident = IncidentEmission(
+                test_grid, per_population=per_population
+            )
+            attenuated = StellarEmissionModel(
+                "attenuated",
+                apply_to=incident,
+                transformer=Calzetti2000(),
+                per_population=per_population,
+            )
+            return StellarEmissionModel(
+                "dust",
+                generator=Greybody(
+                    emissivity=1.5, intrinsic=incident, attenuated=attenuated
+                ),
+                per_population=per_population,
+            )
+
+        # Each row must match its population extracted on its own
+        combined.get_spectra(make_model(True))
+        for i, name in enumerate(("young", "old")):
+            alone = combined[name].get_spectra(make_model(False))
+            np.testing.assert_allclose(
+                combined.population_spectra["dust"].lnu[i],
+                alone.lnu,
+                rtol=1e-10,
+            )
+
     def test_units_survive_combining(self, combined):
         """Parameters with units keep them, per population or shared.
 

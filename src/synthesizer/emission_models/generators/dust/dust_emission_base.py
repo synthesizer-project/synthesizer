@@ -439,8 +439,12 @@ class DustEmission(Generator):
         if model is None:
             per_particle = get_per_particle_params(params)
         elif model.per_particle:
+            # A parametric emitter has a row per population rather than
+            # per particle
             per_particle = check_per_particle_params(
-                params, emitter.nparticles, "the emitter"
+                params,
+                getattr(emitter, "npop", None) or emitter.nparticles,
+                "the emitter",
             )
         else:
             per_particle = check_per_particle_params(
@@ -496,7 +500,10 @@ class DustEmission(Generator):
         scaling = np.asarray(getattr(scaling, "ndview", scaling))
         if model is not None and model.per_particle:
             if scaling.ndim == 0:
-                scaling = np.full(emitter.nparticles, scaling)
+                scaling = np.full(
+                    getattr(emitter, "npop", None) or emitter.nparticles,
+                    scaling,
+                )
             scaling = scaling[:, np.newaxis]
         normalised = np.asarray(normalised)
         out = np.empty(
