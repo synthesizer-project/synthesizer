@@ -102,8 +102,9 @@ class TestPointSource:
             np.argwhere(ps.get_density_grid(RESOLUTION, NPIX)),
         )
         i, j = np.argwhere(grid)[0]
-        assert pytest.approx(1.03, abs=RESOLUTION.value) == xx[i, j].value
-        assert pytest.approx(-2.02, abs=RESOLUTION.value) == yy[i, j].value
+        res = float(RESOLUTION.ndview)
+        assert pytest.approx(1.03, abs=res) == float(xx[i, j].ndview)
+        assert pytest.approx(-2.02, abs=res) == float(yy[i, j].ndview)
 
     def test_offset_without_units_raises(self):
         """Initializing PointSource without units raises TypeError."""
