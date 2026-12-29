@@ -1187,9 +1187,6 @@ def _generate_image_parametric_smoothed(
         Image: The smoothed image.
     """
     with timer("_generate_image_parametric_smoothed.setup"):
-        # Avoid cyclic imports
-        from synthesizer.imaging import Image
-
         # Get the profile of each population in the image's units
         profiles = _get_image_profiles(morphology, img.resolution)
         npop = profiles.shape[0]
@@ -1203,40 +1200,39 @@ def _generate_image_parametric_smoothed(
                 f"and {npop})."
             )
 
-        # Apply normalisation to original signal if needed
+        # Get the signals to image, with the normalisation (and the signal
+        # weighted by it) imaged in the same call if we have one
+        units = (
+            signal.units
+            if isinstance(signal, (unyt_quantity, unyt_array))
+            else None
+        )
+        values = np.asarray(getattr(signal, "ndview", signal))
         if normalisation is not None:
-            # Make sure we are working on a (floating point) copy of the
-            # signal so as not to modify the original
-            signal = signal.astype(np.result_type(signal.dtype, np.float32))
-            signal *= normalisation.ndview
+            norm = np.asarray(
+                getattr(normalisation, "ndview", normalisation)
+            ).reshape(-1)
+            # (at the signal's floating point precision, as a copy so the
+            # original is untouched)
+            weighted = values.astype(np.result_type(values.dtype, np.float32))
+            weighted *= norm
+            values = np.stack((weighted, norm.astype(weighted.dtype)), axis=1)
 
-    # Get the (npix_x, npix_y) image (the helper handles the signal dtype)
-    img.arr = _make_parametric_images(
+    # Get the (npix_x, npix_y) image(s) (the helper handles the dtype)
+    arr = _make_parametric_images(
         profiles,
-        signal,
+        values,
         img.resolution,
         img.npix,
         nthreads,
     )
-    img.units = (
-        signal.units
-        if isinstance(signal, (unyt_quantity, unyt_array))
-        else None
-    )
 
-    # Apply the normalisation if needed
+    # Normalise the image by the normalisation property if needed
     if normalisation is not None:
         with timer("_generate_image_parametric_smoothed.normalise"):
-            norm_img = Image(resolution=img.resolution, fov=img.fov)
-            norm_img = _generate_image_parametric_smoothed(
-                norm_img,
-                signal=normalisation,
-                morphology=morphology,
-                nthreads=nthreads,
-            )
-
-            # Normalise the image by the normalisation property
-            img.arr /= norm_img.arr
+            arr = arr[..., 0] / arr[..., 1]
+    img.arr = arr
+    img.units = units
 
     return img
 
