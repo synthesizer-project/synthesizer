@@ -1,10 +1,12 @@
 """Run all parametric profiling scripts and collect their plots.
 
 This script executes the following profiling scripts:
-1. profile_npops_scaling.py (Time vs N_populations)
-2. profile_npops_memory.py (Memory vs N_populations)
-3. profile_wavelength_scaling.py (Time vs Wavelengths)
-4. profile_wavelength_memory.py (Memory vs Wavelengths)
+1. profile_ngals_scaling.py (Time vs N_galaxies)
+2. profile_ngals_memory.py (Memory vs N_galaxies)
+3. profile_npops_scaling.py (Time vs N_populations)
+4. profile_npops_memory.py (Memory vs N_populations)
+5. profile_wavelength_scaling.py (Time vs Wavelengths)
+6. profile_wavelength_memory.py (Memory vs Wavelengths)
 
 Generated plots are saved to the requested output directory.
 """
@@ -105,6 +107,8 @@ def make_all_plots(
 
     # List of scripts to run (relative to profiling dir)
     scripts = [
+        "profile_ngals_scaling.py",
+        "profile_ngals_memory.py",
         "profile_npops_scaling.py",
         "profile_npops_memory.py",
         "profile_wavelength_scaling.py",

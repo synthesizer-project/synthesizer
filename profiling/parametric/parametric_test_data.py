@@ -5,6 +5,7 @@ and morphology, e.g. a bulge, a disk or one annulus of a resolved galaxy.
 The scripts compare two ways of handling them: a separate Stars object per
 population (every operation loops over them) and a single Stars holding
 every population (Stars.from_populations), where each operation is one call.
+A "galaxy" is a bulge+disk, i.e. a single Stars combining two populations.
 """
 
 import sys
@@ -12,11 +13,14 @@ import sys
 import numpy as np
 from unyt import Gyr, Msun, kpc, unyt_array
 
-from synthesizer.parametric import SFH, Sersic2D, Stars, ZDist
+from synthesizer.parametric import SFH, Galaxy, Sersic2D, Stars, ZDist
 
 # The population counts profiled, spanning a single component, bulge+disk
 # and finely resolved annuli
 NPOPS = np.array([1, 2, 5, 10, 20, 50, 100])
+
+# The galaxy counts profiled, from a single galaxy to a large catalogue
+NGALS = np.array([1, 10, 100, 1000, 10000])
 
 
 def make_populations(grid, npops, seed=42):
@@ -77,6 +81,36 @@ def combine_populations(pops):
             morphology).
     """
     return Stars.from_populations(pops)
+
+
+def make_galaxies(grid, ngals, seed=42):
+    """Build ngals bulge+disk parametric galaxies on the grid axes.
+
+    Each galaxy holds a single Stars combining two populations (see
+    make_populations), each with its own Sersic morphology.
+
+    Args:
+        grid (Grid):
+            The grid whose axes define the SFZHs.
+        ngals (int):
+            The number of galaxies to make.
+        seed (int):
+            The random seed.
+
+    Returns:
+        list of Galaxy:
+            The galaxies.
+    """
+    # Draw a different seed for each galaxy so their populations differ
+    rng = np.random.default_rng(seed)
+    return [
+        Galaxy(
+            stars=combine_populations(
+                make_populations(grid, 2, seed=rng.integers(2**32))
+            )
+        )
+        for _ in range(ngals)
+    ]
 
 
 def get_obj_size_manual(obj, seen=None):

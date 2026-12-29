@@ -323,10 +323,11 @@ Results and plots go to `profiling/outputs/mpi_weak/` and `profiling/outputs/mpi
 ## Parametric Profiling (`parametric/`)
 
 The parametric counterpart of `general/`, scaling with the number of
-parametric populations (e.g. bulge+disk components or annuli) rather than the
-number of particles. Each operation is profiled both with a separate `Stars`
-per population and with a single `Stars` holding every population
-(`Stars.from_populations`).
+parametric galaxies (each a bulge+disk) and the number of parametric
+populations (e.g. bulge+disk components or annuli) rather than the number of
+particles. For the population scaling, each operation is profiled both with a
+separate `Stars` per population and with a single `Stars` holding every
+population (`Stars.from_populations`).
 
 ```bash
 # Run all parametric profiling scripts
@@ -334,10 +335,13 @@ python profiling/parametric/make_all_plots.py --nthreads 8 --n_averages 3 \
   --output_dir profiling/outputs/parametric
 
 # Or individual scripts
+python profiling/parametric/profile_ngals_scaling.py --nthreads 8
 python profiling/parametric/profile_npops_scaling.py --nthreads 8
 python profiling/parametric/profile_wavelength_scaling.py --nthreads 8
 ```
 
+- `profile_ngals_scaling.py`: construction, spectra, photometry and imaging time vs number of bulge+disk galaxies.
+- `profile_ngals_memory.py`: spectra and photometry result size vs number of bulge+disk galaxies.
 - `profile_npops_scaling.py`: construction, spectra, photometry and imaging time vs number of populations.
 - `profile_npops_memory.py`: spectra and photometry result size vs number of populations.
 - `profile_wavelength_scaling.py` / `profile_wavelength_memory.py`: spectra time and size vs wavelength elements.

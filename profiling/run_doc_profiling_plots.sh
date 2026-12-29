@@ -288,11 +288,11 @@ python profiling/general/make_all_plots.py --nthreads $SCALING_THREADS --n_avera
 
 echo ""
 echo "========================================"
-echo "Parametric Population and Wavelength Scaling"
+echo "Parametric Galaxy, Population and Wavelength Scaling"
 echo "========================================"
 
 # Run the parametric profiling scripts using make_all_plots.py
-echo "Running parametric population and wavelength scaling profiling..."
+echo "Running parametric galaxy, population and wavelength scaling profiling..."
 python profiling/parametric/make_all_plots.py --nthreads $SCALING_THREADS --n_averages 3 --output_dir "$PARAMETRIC_DIR" \
 	--grid-precision $GRID_PRECISION \
 	--out-dtype $GRID_PRECISION
@@ -378,6 +378,7 @@ echo "  Particle/Wavelength Scaling ($SCALING_THREADS threads):"
 echo "    - nparticles_performance_*.png (5 plots)"
 echo "    - wavelength_performance_*.png (2 plots)"
 echo "  Parametric Scaling ($SCALING_THREADS threads):"
+echo "    - parametric_ngals_performance_*.png (6 plots)"
 echo "    - parametric_npops_performance_*.png (6 plots)"
 echo "    - parametric_wavelength_performance_*.png (2 plots)"
 echo "  Thread Scaling (up to $STRONG_THREADS threads, $STRONG_AVERAGES averages):"
