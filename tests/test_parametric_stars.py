@@ -24,6 +24,7 @@ from unyt import (
     kpc,
     m,
     unyt_array,
+    unyt_quantity,
     yr,
 )
 
@@ -3468,6 +3469,52 @@ class TestPopulationInterface:
 
 class TestPopulationEdgeCases:
     """Tests for combining and binning populations in awkward cases."""
+
+    @staticmethod
+    def _make(**kwargs):
+        """Make a constant SFH population with the given parameters.
+
+        Args:
+            **kwargs (dict):
+                Any other arguments for the Stars.
+
+        Returns:
+            Stars:
+                The population.
+        """
+        return Stars(
+            np.linspace(6, 9, 31),
+            np.array([1e-3, 1e-2]),
+            sf_hist=SFH.Constant(max_age=100 * Myr),
+            metal_dist=0.005,
+            initial_mass=1e9 * Msun,
+            **kwargs,
+        )
+
+    def test_row_of_population_values(self):
+        """A value per population given as a row can be indexed."""
+        stars = Stars.from_populations(
+            self._make(tau_v=0.1), self._make(tau_v=0.2)
+        )
+        stars.tau_v = stars.tau_v.reshape(1, -1)
+        assert stars[1].tau_v == 0.2
+
+    def test_column_of_population_values(self):
+        """A value per population given as a column can be combined."""
+        stars = Stars.from_populations(
+            self._make(tau_v=0.1), self._make(tau_v=0.2)
+        )
+        stars.tau_v = stars.tau_v.reshape(-1, 1)
+        combined = Stars.from_populations(stars, self._make(tau_v=0.3))
+        np.testing.assert_allclose(combined.tau_v, [0.1, 0.2, 0.3])
+
+    def test_mask_threshold_in_other_dimensionless_units(self):
+        """A dimensionless threshold in other units is converted."""
+        # Metallicity points at 0.1% and 1%, masking above 0.5%
+        mask = self._make().get_mask(
+            "metallicities", unyt_quantity(0.5, "percent"), ">"
+        )
+        assert mask[1, 0] == pytest.approx(0.005)
 
     @staticmethod
     def _stars(test_grid, **kwargs):

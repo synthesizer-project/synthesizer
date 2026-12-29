@@ -2356,12 +2356,9 @@ class Stars(StarsComponent):
 
         # Otherwise convert any units to the edge units
         elif isinstance(thresh, unyt_quantity):
-            if self._bin_units[axis] is not None:
-                value = float(thresh.ndview) * get_attr_unit_conversion(
-                    thresh.units, self._bin_units[axis]
-                )
-            else:
-                value = float(thresh.ndview)
+            value = float(thresh.ndview) * get_attr_unit_conversion(
+                thresh.units, self._bin_units[axis] or "dimensionless"
+            )
 
         # A unitless threshold can't be compared with an axis that has units
         elif self._bin_units[axis] is not None:
@@ -2862,7 +2859,7 @@ class Stars(StarsComponent):
                                 if units is None
                                 else value.ndview
                                 * get_attr_unit_conversion(value.units, units)
-                            ),
+                            ).reshape(-1),  # (values may be a column)
                             (stars.npop,),
                         )
                         for stars, value in zip(populations, given)
@@ -3033,10 +3030,11 @@ class Stars(StarsComponent):
         for name in self._parameter_names:
             value = params[name]
             if np.size(value) == self.npop and self.npop > 1:
-                # Indexing an array directly keeps any units it has
+                # Indexing a flat view of an array keeps any units it has
+                # (and handles values given as a column or a row)
                 if not isinstance(value, np.ndarray):
                     value = np.asarray(value)
-                params[name] = value[index]
+                params[name] = value.reshape(-1)[index]
 
         # And its morphology
         self._check_morphology()
@@ -3058,7 +3056,7 @@ class Stars(StarsComponent):
         # it can be imaged), with its own value of any per population ones
         for label, cached in self.model_param_cache.items():
             population.model_param_cache[label] = {
-                name: value[index]
+                name: value.reshape(-1)[index]
                 if isinstance(value, np.ndarray)
                 and value.size == self.npop
                 and self.npop > 1
