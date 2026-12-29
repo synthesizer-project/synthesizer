@@ -697,6 +697,43 @@ def test_integrated_parametric_unbinned_axis(test_grid):
     assert np.shares_memory(weight, stars.bin_masses)
 
 
+def test_parametric_weights_not_reused_on_reduced_grid(test_grid):
+    """Test weights stored for a grid aren't reused for a reduced copy.
+
+    A reduced grid keeps its grid's name, so the weights must also be keyed
+    by its axes.
+
+    Args:
+        test_grid (Grid):
+            The test grid fixture.
+    """
+
+    def make_stars():
+        """Make a fresh parametric population.
+
+        Returns:
+            ParametricStars:
+                A burst at a single metallicity.
+        """
+        return ParametricStars(
+            test_grid.log10ages,
+            test_grid.metallicities,
+            sf_hist=1e7 * yr,
+            metal_dist=0.01,
+        )
+
+    # Extract on the full grid (storing the weights) and then on a grid
+    # reduced along the metallicity axis
+    reduced = test_grid.reduce_axis(0.004, 0.03, "metallicities")
+    stars = make_stars()
+    stars.get_spectra(IncidentEmission(test_grid))
+    reused = stars.get_spectra(IncidentEmission(reduced))
+
+    # This must match fresh stars without any stored weights
+    expected = make_stars().get_spectra(IncidentEmission(reduced))
+    np.testing.assert_allclose(reused.lnu, expected.lnu)
+
+
 def test_parametric_weights_key_follows_unbinned_attribute(test_grid):
     """Test changing an attribute a grid axis takes changes the weights key.
 

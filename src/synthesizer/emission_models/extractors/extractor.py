@@ -15,6 +15,7 @@ to extract the emissions.
 
 import hashlib
 import os
+import threading
 from abc import ABC, abstractmethod
 
 import numpy as np
@@ -48,6 +49,9 @@ from synthesizer.utils.precision import (
 
 # The most parametric grid weights an emitter stores of each kind
 _MAX_STORED_WEIGHTS = 16
+
+# Guards storing parametric grid weights on an emitter
+_STORE_LOCK = threading.Lock()
 
 
 class Extractor(ABC):
@@ -1486,8 +1490,9 @@ class ParametricExtractorBase(Extractor):
     def _get_weights_key(self, extracted, bin_axes, unit_scales, mask):
         """Get the key an extraction's grid weights are stored under.
 
-        The weights depend on the grid and on everything the emitter's bin
-        masses are spread onto it with: the edges along each grid axis
+        The weights depend on the grid (its axes, not just its name, which
+        a reduced grid keeps) and on everything the emitter's bin masses are
+        spread onto it with: the edges along each grid axis
         (including any value fixed by the model or taken from an attribute
         the emitter isn't binned along) and any mask. Hashing these means
         stored weights are only ever reused for an identical extraction.
@@ -1509,7 +1514,7 @@ class ParametricExtractorBase(Extractor):
         """
         # Hash each array with its shape (their buffers are read in place)
         digest = hashlib.blake2b(digest_size=8)
-        for arr in (*extracted, mask):
+        for arr in (*self._grid_axes, *extracted, mask):
             if arr is None:
                 continue
             digest.update(repr(arr.shape).encode())
@@ -1533,15 +1538,17 @@ class ParametricExtractorBase(Extractor):
             weights (np.ndarray):
                 The grid weights.
         """
-        # Store the weights
-        cache = emitter._grid_weights.setdefault(kind, {})
-        cache[key] = weights
+        # Store the weights, under a lock since models running in parallel
+        # threads can store weights on the same emitter at once
+        with _STORE_LOCK:
+            cache = emitter._grid_weights.setdefault(kind, {})
+            cache[key] = weights
 
-        # ponytail: drops the oldest entry once full (every distinct mask
-        # stores its own weights), make this least recently used if a
-        # workload cycling through more masks than this ever matters
-        if len(cache) > _MAX_STORED_WEIGHTS:
-            del cache[next(iter(cache))]
+            # ponytail: drops the oldest entry once full (every distinct
+            # mask stores its own weights), make this least recently used if
+            # a workload cycling through more masks than this ever matters
+            if len(cache) > _MAX_STORED_WEIGHTS:
+                del cache[next(iter(cache))]
 
     def _select_populations(self, emitter, extracted, weight, mask):
         """Apply the population level part of a mask to the weights.
