@@ -1569,6 +1569,42 @@ class TestImagingExtension:
         np.testing.assert_allclose(img.arr[20, ny // 2], 2.0, rtol=1e-6)
         np.testing.assert_allclose(img.arr[nx - 20, ny // 2], 5.0, rtol=1e-6)
 
+    def test_large_single_precision_normalised_image(self):
+        """A normalised single precision image doesn't overflow.
+
+        The signal weighted by the normalisation is far beyond single
+        precision, but the normalised image itself is not.
+        """
+        # A large single precision signal and a large normalisation
+        morph = Gaussian2D(0 * kpc, 0 * kpc, 0.3 * kpc, 0.3 * kpc)
+        signal = unyt_array(np.array([1e30], dtype=np.float32), "erg/s/Hz")
+        img = Image(resolution=0.1 * kpc, fov=4 * kpc)
+        img.generate_img_smoothed(
+            signal, morphology=morph, normalisation=unyt_quantity(1e10, "Msun")
+        )
+
+        # The signal comes back at the centre
+        nx, ny = img.arr.shape
+        assert np.all(np.isfinite(img.arr))
+        np.testing.assert_allclose(img.arr[nx // 2, ny // 2], 1e30, rtol=1e-5)
+
+    def test_tiny_gaussian_annulus_keeps_its_light(self):
+        """A Gaussian annulus far smaller than its scale isn't dropped.
+
+        The fraction of the light within a tiny radius rounds to zero if
+        taken as one minus the light beyond it.
+        """
+        # A tiny inner annulus holding all the signal
+        morph = Annuli(
+            Gaussian2D(0 * kpc, 0 * kpc, 1 * kpc, 1 * kpc),
+            unyt_array([0, 1e-9, np.inf], "kpc"),
+        )
+        img = Image(resolution=0.1 * kpc, fov=4 * kpc)
+        img.generate_img_smoothed(unyt_array([1.0, 0.0], yr), morphology=morph)
+
+        # All of its light lands in the image
+        np.testing.assert_allclose(np.sum(img.arr), 1.0, rtol=1e-6)
+
     def test_images_normalised_by_population_property(self):
         """An ImageCollection can be normalised by a property per filter.
 

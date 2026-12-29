@@ -1223,6 +1223,11 @@ def _generate_image_parametric_smoothed(
                 np.asarray(getattr(normalisation, "ndview", normalisation)),
                 values.shape,
             )
+            # (scaled by its largest value, which cancels in the ratio, so
+            # the product can't overflow single precision)
+            scale = np.max(np.abs(norm))
+            if scale > 0:
+                norm = norm / scale
             # (at the signal's floating point precision, as a copy so the
             # original is untouched)
             weighted = values.astype(np.result_type(values.dtype, np.float32))

@@ -228,8 +228,9 @@ struct Profile {
                               bn * std::pow(r / scale, 1.0 / index), beyond);
     }
     const double u = r / scale;
-    const double tail = std::exp(-0.5 * u * u);
-    return beyond ? tail : 1.0 - tail;
+    /* (expm1 keeps the light within a tiny radius, which 1 - exp rounds
+     * to zero) */
+    return beyond ? std::exp(-0.5 * u * u) : -std::expm1(-0.5 * u * u);
   }
 
   /* The fraction of the light between two radii. Far out the fractions
