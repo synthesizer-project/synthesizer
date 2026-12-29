@@ -1792,6 +1792,23 @@ class Stars(StarsComponent):
         return matched, masses, tuple(bin_axes), tuple(unit_scales)
 
     @timed("ParametricStars._bins_to_grid")
+    def _get_extraction_bins(self, grid):
+        """Get the bins to extract emission from a grid with.
+
+        These are always this object's own bins, whatever the grid. It is a
+        method so that a child can hold different bins for each grid (see
+        GalaxyPopulation).
+
+        Args:
+            grid (Grid):
+                The grid the emission is extracted from.
+
+        Returns:
+            tuple:
+                The bin edges keyed by axis name and the bin masses.
+        """
+        return self._bin_edges, self.bin_masses
+
     def _bins_to_grid(self, grid, edges, masses, naxes=None):
         """Map bins onto a grid's axes.
 

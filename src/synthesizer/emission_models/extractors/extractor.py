@@ -1457,11 +1457,12 @@ class ParametricExtractorBase(Extractor):
                 axis the emitter isn't binned along.
         """
         # Match the emitter's bins to the grid's axes
+        edges, masses = emitter._get_extraction_bins(self._grid)
         extracted, weight, bin_axes, unit_scales = emitter._match_bins_to_axes(
             self._emitter_attributes,
             self._axes_units,
-            emitter._bin_edges,
-            self._get_emitter_weights(emitter, model),
+            edges,
+            masses,
             model,
             mask,
         )
