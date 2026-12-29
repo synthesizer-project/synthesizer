@@ -2805,8 +2805,12 @@ class Stars(StarsComponent):
             union = axis_edges[0]
             for other_edges in axis_edges[1:]:
                 union = union_edges(union, other_edges)
+            # (populations already on the union need no rebinning, the
+            # masses are copied when they are combined below)
             all_masses = [
-                rebin_axis(masses, iaxis + 1, old, union)
+                masses
+                if old.size == union.size and np.array_equal(old, union)
+                else rebin_axis(masses, iaxis + 1, old, union)
                 for masses, old in zip(all_masses, axis_edges)
             ]
             edges[axis] = union
