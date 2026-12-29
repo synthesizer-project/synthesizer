@@ -3595,7 +3595,13 @@ class Stars(StarsComponent):
         # from 0 for a single point and ending at the oldest point, as when
         # integrating the SFZH)
         if np.any(widths == 0) and not np.any(age_masses[widths > 0]):
-            points = edges[:-1][widths == 0]
+            # (summing the masses of any points at the same age)
+            points, inverse = np.unique(
+                edges[:-1][widths == 0], return_inverse=True
+            )
+            point_masses = np.bincount(
+                inverse, weights=age_masses[widths == 0]
+            )
             if points.size == 1:
                 lows, highs = np.zeros(1), points
             else:
@@ -3604,19 +3610,19 @@ class Stars(StarsComponent):
                 lows = np.concatenate(([first], mids))
                 highs = np.concatenate((mids, points[-1:]))
 
-            # Take the fraction of each point's bin inside the range
+            # Take the fraction of each point's bin inside the range, with a
+            # bin of no width (a single point at age 0) entirely in or out
             spans = highs - lows
             overlaps = np.clip(
                 np.minimum(highs, t_end) - np.maximum(lows, t_start), 0, None
             )
-            mass = np.sum(
-                np.divide(
-                    age_masses[widths == 0] * overlaps,
-                    spans,
-                    out=np.zeros_like(spans),
-                    where=spans > 0,
-                )
+            fractions = np.divide(
+                overlaps,
+                spans,
+                out=((lows >= t_start) & (lows < t_end)).astype(float),
+                where=spans > 0,
             )
+            mass = np.sum(point_masses * fractions)
             return unyt_quantity(mass / (t_end - t_start), units="Msun/yr")
 
         # Get the mass formed in the range
@@ -3735,8 +3741,12 @@ class Stars(StarsComponent):
                 f"The provided grid does not contain {ion} "
                 "ionising luminosities"
             )
-        weights = self._bins_to_grid(grid, self._bin_edges, self._bin_masses)
-        return np.sum(10 ** grid.log10_specific_ionising_lum[ion] * weights)
+        # Map onto only the grid axes the luminosities are tabulated on
+        log10_lum = grid.log10_specific_ionising_lum[ion]
+        weights = self._bins_to_grid(
+            grid, self._bin_edges, self._bin_masses, log10_lum.ndim
+        )
+        return np.sum(10**log10_lum * weights)
 
     @accepts(age=yr)
     def calculate_initial_mass_at_age(self, age):

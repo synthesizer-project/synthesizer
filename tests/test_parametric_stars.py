@@ -738,6 +738,21 @@ class TestCalculateAverageSFR:
         sfr = stars.calculate_average_sfr(t_range=(0, ages[2]))
         assert np.isclose(float(sfr.ndview), expected, rtol=1e-10)
 
+    def test_coincident_points_keep_their_mass(self):
+        """Points at the same age are one point holding both masses."""
+        # Two zero width age bins at the same age
+        stars = Stars.from_binned(
+            np.array([1e8, 1e8, 1e8]),
+            np.array([0.01, 0.02]),
+            np.array([[1e9], [1e9]]),
+            log10ages=np.array([7.0, 8.0, 9.0]),
+            metallicities=np.array([0.01, 0.02]),
+        )
+
+        # A single point's bin runs from 0 to 1e8 yr, all inside the range
+        sfr = stars.calculate_average_sfr(t_range=(0, 2e8))
+        assert np.isclose(float(sfr.ndview), 2e9 / 2e8, rtol=1e-10)
+
 
 class TestGetSFZHRemap:
     """Tests for remapping a parametric SFZH onto new axes."""
