@@ -11,6 +11,8 @@ Example usage::
     stars.plot_spectra()
 """
 
+from copy import deepcopy
+
 import cmasher as cmr
 import matplotlib.pyplot as plt
 import numpy as np
@@ -3324,7 +3326,7 @@ class Stars(StarsComponent):
         Returns:
             Stars: New Stars object on the requested axes.
         """
-        return self._from_bins(
+        stars = self._from_bins(
             {axis: edges.copy() for axis, edges in self._bin_edges.items()},
             self.bin_masses.copy(),
             log10ages=log10ages,
@@ -3332,6 +3334,14 @@ class Stars(StarsComponent):
             names=self.population_names,
             **self._get_population_params(),
         )
+
+        # Carry over any attributes set after construction (e.g. a tau_v
+        # attached later), which the constructor knows nothing about
+        for name, value in vars(self).items():
+            if name not in vars(stars):
+                setattr(stars, name, deepcopy(value))
+
+        return stars
 
     def plot_sfzh(
         self,

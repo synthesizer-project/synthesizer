@@ -1635,6 +1635,28 @@ class TestBinConsumers:
             rtol=1e-10,
         )
 
+    def test_get_sfzh_keeps_attributes(self, test_grid):
+        """Attributes set after construction survive remapping.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Make some stars and attach a parameter after construction
+        stars = Stars(
+            test_grid.log10ages,
+            test_grid.metallicities,
+            sf_hist=SFH.Constant(max_age=1e8 * yr),
+            metal_dist=ZDist.DeltaConstant(metallicity=0.01),
+            initial_mass=1e9 * Msun,
+        )
+        stars.tau_v = 0.3
+
+        # The parameter must be on the remapped stars, on new and same axes
+        for log10ages in (np.linspace(6, 11, 6), test_grid.log10ages):
+            remapped = stars.get_sfzh(log10ages, test_grid.metallicities)
+            assert remapped.tau_v == 0.3
+
     def test_addition_with_different_edges(self, test_grid):
         """Adding populations binned differently sums their emission.
 
