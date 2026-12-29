@@ -10,6 +10,8 @@ The policy applies to everything submitted to the project: code, tests, document
 
 Whatever tools you use, you are the author of your contribution and you are accountable for it. Before asking anyone else to review it, you must have read, understood and tested every line yourself. If you cannot explain why a change was made, or answer questions about it during review, it is not ready to submit.
 
+Commits must be made by a human, with a meaningful message written by that human describing what the commit changes. Commits made automatically by an AI agent, or with generic or generated messages, will not be accepted.
+
 ## Encouraged
 
 - **Using AI to review your own code and text.** Running your changes past an AI reviewer before opening a pull request catches bugs, typos and unclear wording early, and saves everyone time. We highly encourage it.
