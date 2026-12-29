@@ -733,6 +733,56 @@ class TestGetSFZHRemap:
         assert remapped.sfzh.shape == (20, len(test_grid.metallicities))
         assert np.isclose(remapped.sfzh.sum(), stars.sfzh.sum())
 
+    def test_decreasing_axes(self, test_grid):
+        """Test decreasing axes give the increasing SFZH reversed.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+
+        def make_stars(log10ages, metallicities):
+            """Make a constant SFH population on the given axes.
+
+            Args:
+                log10ages (np.ndarray of float):
+                    The log10 ages of the axis.
+                metallicities (np.ndarray of float):
+                    The metallicities of the axis.
+
+            Returns:
+                Stars:
+                    The population.
+            """
+            return Stars(
+                log10ages,
+                metallicities,
+                sf_hist=SFH.Constant(max_age=100 * Myr),
+                metal_dist=0.01,
+                initial_mass=1e9 * Msun,
+            )
+
+        # Make the same population on increasing and decreasing axes
+        log10ages = np.linspace(6, 9, 31)
+        increasing = make_stars(log10ages, test_grid.metallicities)
+        decreasing = make_stars(log10ages[::-1], test_grid.metallicities[::-1])
+
+        # The SFZH must be the same, just in the axes' order
+        np.testing.assert_allclose(
+            decreasing.sfzh,
+            increasing.sfzh[::-1, ::-1],
+            rtol=0,
+            atol=1e-14 * increasing.sfzh.max(),
+        )
+
+        # And so must remapping onto decreasing axes
+        np.testing.assert_allclose(
+            increasing.get_sfzh(log10ages[::-1], test_grid.metallicities).sfzh,
+            increasing.sfzh[::-1],
+            rtol=0,
+            atol=1e-14 * increasing.sfzh.max(),
+        )
+
 
 def _set_age_bin(stars, lo, hi, mass, metallicity_index=0):
     """Give a Stars a single finite age bin at one metallicity point.

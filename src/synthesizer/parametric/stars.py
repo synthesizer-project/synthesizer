@@ -625,7 +625,8 @@ class Stars(StarsComponent):
                 The bin edges.
         """
         # The fractional position of each subdivision within an interval
-        nodes = np.asarray(nodes, dtype=np.float64)
+        # (the nodes may be given in either order)
+        nodes = np.sort(np.asarray(nodes, dtype=np.float64))
         steps = np.arange(SFZH_SUBDIVISIONS) / SFZH_SUBDIVISIONS
 
         # Subdivide each interval, in log space when every node is positive
@@ -1575,12 +1576,21 @@ class Stars(StarsComponent):
             self.log10metallicities if log_metals else self.metallicities
         )
 
+        # The extension needs increasing axes, so reverse any decreasing
+        # axis here and the view along it below
+        flips = tuple(
+            slice(None, None, -1) if axis[0] > axis[-1] else slice(None)
+            for axis in (self.log10ages, metal_axis)
+        )
+
         # Spread the bins onto the axis points (ages are always log10), the
         # extension sums over any axes after the ages and metallicities
-        return compute_parametric_weights(
+        view = compute_parametric_weights(
             (
-                np.ascontiguousarray(self.log10ages, dtype=np.float64),
-                np.ascontiguousarray(metal_axis, dtype=np.float64),
+                np.ascontiguousarray(
+                    self.log10ages[flips[0]], dtype=np.float64
+                ),
+                np.ascontiguousarray(metal_axis[flips[1]], dtype=np.float64),
             ),
             tuple(
                 np.ascontiguousarray(edges[axis], dtype=np.float64)
@@ -1597,6 +1607,7 @@ class Stars(StarsComponent):
                 "log10metallicities" if log_metals else "metallicities",
             ),
         )
+        return np.ascontiguousarray(view[flips])
 
     def _match_bins_to_axes(
         self, axis_names, axis_units, edges, masses, model=None, mask=None
