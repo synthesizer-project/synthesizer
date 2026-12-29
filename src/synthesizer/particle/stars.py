@@ -1491,8 +1491,12 @@ class Stars(Particles, StarsComponent):
         # Get a random sample
         rand = np.random.random(size=size)
 
+        # For a density proportional to 1/x the CDF is logarithmic.
+        if g == 0:
+            return low_lim * (upp_lim / low_lim) ** rand
+
         # Compute the value of the power law at the lower and upper bounds
-        low_lim_g, upp_lim_g = low_lim**g, low_lim**g
+        low_lim_g, upp_lim_g = low_lim**g, upp_lim**g
 
         return (low_lim_g + (upp_lim_g - low_lim_g) * rand) ** (1 / g)
 
@@ -1503,11 +1507,11 @@ class Stars(Particles, StarsComponent):
     )
     def resample_young_stars(
         self,
-        min_age=1e8,
-        min_mass=700,
-        max_mass=1e6,
+        min_age=1e8 * yr,
+        min_mass=700 * Msun,
+        max_mass=1e6 * Msun,
         power_law_index=-1.3,
-        n_samples=1e3,
+        n_samples=1000,
         force_resample=False,
         verbose=False,
     ):
@@ -1515,7 +1519,9 @@ class Stars(Particles, StarsComponent):
 
         Resample young stellar particles into individual HII regions, with a
         power law distribution of masses. A young stellar particle is a
-        stellar particle with an age < min_age (defined in Myr?).
+        stellar particle with an age < min_age. Sample using current masses
+        when available, otherwise use initial masses. Split both masses
+        proportionally to conserve each parent's totals.
 
         This function overwrites the properties stored in attributes with the
         resampled properties.
@@ -1524,16 +1530,16 @@ class Stars(Particles, StarsComponent):
               is thrown.
 
         Args:
-            min_age (float):
+            min_age (unyt_quantity):
                 The age below which stars will be resampled, in yrs.
-            min_mass (float):
+            min_mass (unyt_quantity):
                 The lower bound of the mass interval used in the power law
                 sampling, in Msun.
-            max_mass (float):
+            max_mass (unyt_quantity):
                 The upper bound of the mass interval used in the power law
                 sampling, in Msun.
             power_law_index (float):
-                The index of the power law from which to sample stellar
+                The parameter g for a mass density proportional to m**(g-1).
             n_samples (int):
                 The number of samples to generate for each stellar particles
                 younger than min_age.
@@ -1554,99 +1560,78 @@ class Stars(Particles, StarsComponent):
         if verbose:
             print("Masking resample stars")
 
-        # Get the indices of young stars for resampling
-        resample_idxs = np.where(self.ages < min_age)[0]
-
-        # No work to do here, stars are too old
-        if len(resample_idxs) == 0:
+        young = self.ages < min_age
+        if not np.any(young):
             return None
 
-        # Set up container for the resample stellar particles
-        new_ages = {}
-        new_masses = {}
-
-        if verbose:
-            print("Loop through resample stars")
-
-        # Loop over the young stars we need to resample
-        for _idx in resample_idxs:
-            # Sample the power law
-            rvs = self._power_law_sample(
-                min_mass, max_mass, power_law_index, int(n_samples)
+        # Work in one mass unit for the inverse CDF and the mass budget.
+        masses = (
+            self.masses if self.masses is not None else self.initial_masses
+        )
+        budgets = masses.to_value(Msun)
+        lower = min_mass.to_value(Msun)
+        upper = max_mass.to_value(Msun)
+        if lower <= 0 or upper < lower or int(n_samples) < 1:
+            raise exceptions.InconsistentArguments(
+                "Expected 0 < min_mass <= max_mass and n_samples >= 1."
             )
 
-            # If not enough mass has been sampled, repeat
-            while np.sum(rvs) < self.masses[_idx]:
-                n_samples *= 2
-                rvs = self._power_law_sample(
-                    min_mass, max_mass, power_law_index, int(n_samples)
+        # Keep at least one child even if the first draw exceeds the budget.
+        indices = np.flatnonzero(young)
+        fractions = []
+        for idx in indices:
+            size = int(n_samples)
+            draws = self._power_law_sample(lower, upper, power_law_index, size)
+            while draws.sum() < budgets[idx]:
+                size *= 2
+                draws = self._power_law_sample(
+                    lower, upper, power_law_index, size
                 )
+            count = np.searchsorted(draws.cumsum(), budgets[idx], side="right")
+            draws = draws[: max(1, count)]
+            fractions.append(draws / draws.sum())
 
-            # Sum masses up to the total mass limit
-            _mask = np.cumsum(rvs) < self.masses[_idx]
-            _masses = rvs[_mask]
+        # Use a single parent index for all fields, keeping old stars first.
+        old = np.flatnonzero(~young)
+        children = np.repeat(indices, [len(f) for f in fractions])
+        parents = np.concatenate((old, children))
+        weights = np.concatenate((np.ones(old.size), *fractions))
+        self.initial_masses = self.initial_masses[parents] * weights
+        if self.masses is not None:
+            self.masses = self.masses[parents] * weights
+            self.current_masses = self.masses
 
-            # Scale up to the original mass
-            _masses *= self.masses[_idx] / np.sum(_masses)
+        # Reindex only particle arrays. Scalars and the centre stay untouched.
+        for attr in (
+            "metallicities",
+            "coordinates",
+            "velocities",
+            "smoothing_lengths",
+            "softening_lengths",
+            "radii",
+            "tau_v",
+            "alpha_enhancement",
+            "imf_hmass_slope",
+            "s_oxygen",
+            "s_hydrogen",
+            "redshift",
+            "fesc",
+            "fesc_ly_alpha",
+            *self._custom_attr_names,
+        ):
+            value = getattr(self, attr)
+            if isinstance(value, np.ndarray) and value.shape[:1] == (
+                self.nparticles,
+            ):
+                setattr(self, attr, value[parents])
 
-            # Sample uniform distribution of ages
-            _ages = np.random.rand(len(_masses)) * min_age
-
-            # Store our resampled properties
-            new_ages[_idx] = _ages
-            new_masses[_idx] = _masses
-
-        # Unpack the resample properties and make note of how many particles
-        # were produced
-        new_lens = [len(new_ages[_idx]) for _idx in resample_idxs]
-        new_ages = np.hstack([new_ages[_idx] for _idx in resample_idxs])
-        new_masses = np.hstack([new_masses[_idx] for _idx in resample_idxs])
-
-        if verbose:
-            print("Concatenate new arrays to existing")
-
-        # Include the resampled particles in the attributes
-        for attr, new_arr in zip(["masses", "ages"], [new_masses, new_ages]):
-            attr_array = getattr(self, attr)
-            setattr(self, attr, np.append(attr_array, new_arr))
-
-        if verbose:
-            print("Duplicate existing attributes")
-
-        # Handle the other propertys that need duplicating
-        for attr in Stars.attrs:
-            # Skip unset attributes
-            if getattr(self, attr) is None:
-                continue
-
-            # Include resampled stellar particles in this attribute
-            attr_array = getattr(self, attr)[resample_idxs]
-            setattr(
-                self,
-                attr,
-                np.append(
-                    getattr(self, attr),
-                    np.repeat(attr_array, new_lens, axis=0),
-                ),
-            )
-
-        if verbose:
-            print("Delete old particles")
-
-        # Loop over attributes
-        for attr in Stars.attrs:
-            # Skip unset attributes
-            if getattr(self, attr) is None:
-                continue
-
-            # Delete the original stellar particles that have been resampled
-            attr_array = getattr(self, attr)
-            attr_array = np.delete(attr_array, resample_idxs)
-            setattr(self, attr, attr_array)
-
-        # Recalculate log attributes
-        self.log10ages = np.log10(self.ages)
+        # Sample and take logarithms in years regardless of the storage unit.
+        sampled = np.random.rand(children.size) * min_age.to_value(yr)
+        ages = np.concatenate((self.ages[old].to_value(yr), sampled))
+        self.log10ages = np.log10(ages)
+        self.ages = ages * yr
         self.log10metallicities = np.log10(self.metallicities)
+        self.nparticles = self.nstars = parents.size
 
         # Set resampled flag
         self.resampled = True

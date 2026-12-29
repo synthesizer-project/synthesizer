@@ -4,9 +4,10 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-from unyt import Myr, kpc
+from unyt import Msun, Myr, kpc, yr
 
 from synthesizer import exceptions
+from synthesizer.components.stellar import StarsComponent
 from synthesizer.exceptions import InconsistentAddition
 from synthesizer.parametric.stars import Stars as ParaStars
 from synthesizer.particle.stars import Stars
@@ -285,3 +286,81 @@ class TestWeightedAttributes:
                 "FAKE",
                 "not_a_key",
             )
+
+
+def test_power_law_sample(monkeypatch):
+    """The inverse CDF must use both mass limits."""
+    monkeypatch.setattr(np.random, "random", lambda size: np.array([0, 0.5]))
+    stars = Stars(
+        np.array([5.0]) * Msun, np.array([1.0]) * Myr, np.array([0.01])
+    )
+    np.testing.assert_allclose(stars._power_law_sample(2, 6, -1, 2), [2, 3])
+    np.testing.assert_allclose(stars._power_law_sample(2, 8, 0, 2), [2, 4])
+
+
+def test_resample_young_stars(monkeypatch):
+    """Resampling preserves mass and keeps per-particle properties aligned."""
+    monkeypatch.setattr(np.random, "random", lambda size: np.zeros(size))
+    monkeypatch.setattr(np.random, "rand", lambda size: np.full(size, 0.5))
+    monkeypatch.setattr(StarsComponent.__dict__["ages"], "unit", Myr)
+    stars = Stars(
+        initial_masses=np.array([3000.0, 5000.0, 600.0]) * Msun,
+        current_masses=np.array([1500.0, 2500.0, 300.0]) * Msun,
+        ages=np.array([1.0, 200.0, 5.0]) * Myr,
+        metallicities=np.array([0.01, 0.02, 0.03]),
+        coordinates=np.arange(9.0).reshape(3, 3) * kpc,
+        centre=np.array([1.0, 2.0, 3.0]) * kpc,
+        tau_v=0.4,
+        particle_ids=np.array([10, 20, 30]),
+    )
+
+    stars.resample_young_stars()
+
+    assert stars.resampled
+    assert stars.nstars == stars.nparticles == 4
+    assert stars.ages.units == Myr
+    np.testing.assert_allclose(stars.ages.to_value(Myr), [200, 50, 50, 50])
+    np.testing.assert_allclose(
+        stars.log10ages, np.log10(stars.ages.to_value(yr))
+    )
+    np.testing.assert_allclose(
+        stars.initial_masses.to_value(Msun), [5000, 1500, 1500, 600]
+    )
+    np.testing.assert_allclose(
+        stars.current_masses.to_value(Msun), [2500, 750, 750, 300]
+    )
+    np.testing.assert_array_equal(stars.masses, stars.current_masses)
+    np.testing.assert_allclose(stars.metallicities, [0.02, 0.01, 0.01, 0.03])
+    np.testing.assert_allclose(
+        stars.log10metallicities, np.log10(stars.metallicities)
+    )
+    np.testing.assert_array_equal(stars.particle_ids, [20, 10, 10, 30])
+    np.testing.assert_allclose(
+        stars.coordinates.to_value(kpc),
+        np.arange(9).reshape(3, 3)[[1, 0, 0, 2]],
+    )
+    np.testing.assert_allclose(stars.centre.to_value(kpc), [1, 2, 3])
+    assert stars.tau_v == 0.4
+
+
+def test_resample_young_stars_without_current_masses(monkeypatch):
+    """Initial masses alone are enough to sample a population."""
+    monkeypatch.setattr(np.random, "random", lambda size: np.zeros(size))
+    stars = Stars(
+        initial_masses=np.array([2048.0]) * Msun,
+        ages=np.array([1.0]) * Myr,
+        metallicities=np.array([0.01]),
+    )
+    stars.resample_young_stars(
+        min_age=10 * Myr,
+        min_mass=1024 * Msun,
+        max_mass=2048 * Msun,
+        power_law_index=-1,
+        n_samples=1,
+    )
+    assert stars.current_masses is None
+    assert stars.masses is None
+    np.testing.assert_allclose(
+        stars.initial_masses.to_value(Msun), [1024, 1024]
+    )
+    assert np.all(stars.ages < 10 * Myr)
