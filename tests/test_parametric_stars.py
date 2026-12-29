@@ -4289,6 +4289,35 @@ class TestGridAxes:
 class TestAgeDependence:
     """Tests for distributions that depend on the stars' age."""
 
+    def test_zero_metallicity_keeps_log_split(self):
+        """A metallicity of zero at some ages doesn't change the others.
+
+        Zero can't be placed on a log spaced axis, so it is clamped onto the
+        lowest metallicity, while every other value is still split between
+        its neighbouring metallicities in log space.
+        """
+        # Zero metallicity at young ages, 0.002 at old ones
+        stars = Stars(
+            np.linspace(6, 9, 31),
+            np.array([1e-3, 1e-2]),
+            sf_hist=SFH.Constant(max_age=1 * Gyr),
+            metal_dist=lambda age: np.where(age < 1e8, 0.0, 0.002),
+            initial_mass=1e9 * Msun,
+        )
+
+        # The old mass is split in log space between the points either side
+        # of 0.002 (and the young mass is all at the lowest metallicity)
+        masses = stars.bin_masses[0]
+        edges = stars.get_bin_edges("metallicities", values_only=True)
+        old = masses[-masses.shape[0] // 4 :].sum(axis=0)
+        lo, hi = edges[:-1][old > 0]
+        frac = np.log10(0.002 / lo) / np.log10(hi / lo)
+        np.testing.assert_allclose(
+            old[old > 0] / old.sum(), [1 - frac, frac], rtol=1e-6
+        )
+        young = masses[: masses.shape[0] // 4].sum(axis=0)
+        assert young[0] == young.sum()
+
     MAX_AGE = 5e8
 
     @staticmethod

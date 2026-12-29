@@ -990,6 +990,13 @@ class Stars(StarsComponent):
                 points = cls._get_fine_edges(points)[1:]
             beyond = values[sample_weights * formed[:, None] > 0]
             beyond = beyond[(beyond < points[0]) | (beyond > points[-1])]
+
+            # On a positive (log spaced) axis, values at or below zero have
+            # no place in log space, so rather than becoming a point (which
+            # would make every value's split linear) they are clamped onto
+            # the lowest point, just as the extraction would
+            if points[0] > 0:
+                beyond = beyond[beyond > 0]
             if beyond.size > 0:
                 points = np.unique(
                     np.concatenate([points, [beyond.min(), beyond.max()]])
