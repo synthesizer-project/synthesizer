@@ -11,15 +11,23 @@ Example usage:
 
     metal_dist = ZDist.DeltaConstant(...)
     metal_dist = ZDist.Normal(...)
+    metal_dist = ZDist.LogNormal(...)
 
     metal_dist.get_dist_weight(metals)
+
+For a metallicity distribution that changes with the stars' age (e.g. an
+enrichment history) give Stars a function of age instead, returning either
+the metallicity at each age or a ZDist:
+
+    metal_dist = lambda age: ...
+    metal_dist = lambda age: ZDist.LogNormal(log10metallicity=..., sigma=0.2)
 
 """
 
 import numpy as np
-from scipy.special import erf
 
 from synthesizer import exceptions
+from synthesizer.parametric import dist as _dist
 
 # The number of log spaced panels the numerical CDF integrates the
 # distribution over (spanning 8 decades below the highest metallicity needed)
@@ -31,10 +39,11 @@ NUMERICAL_CDF_ORDER = 8
 parametrisations = (
     "DeltaConstant",
     "Normal",
+    "LogNormal",
 )
 
 
-class Common:
+class Common(_dist.Common):
     """The parent class for all ZDist parametrisations.
 
     Attributes:
@@ -57,11 +66,9 @@ class Common:
             **kwargs (dict):
                 A dictionary containing the parameters of the model.
         """
-        # Set the name string
-        self.name = name
-
-        # Store the model parameters (defined as kwargs)
-        self.parameters = kwargs
+        # Set the name string and store the model parameters (defined as
+        # kwargs)
+        _dist.Common.__init__(self, name, **kwargs)
 
     def __str__(self):
         """Print basic summary of the metallicity distribution."""
@@ -140,19 +147,6 @@ class Common:
         ).reshape(half.size, NUMERICAL_CDF_ORDER)
         cdf = np.concatenate(([0.0], np.cumsum(half * (dist @ weights))))
         return np.interp(metals, edges, cdf)
-
-    def get_bin_weights(self, edges):
-        """Get the weight of each metallicity bin.
-
-        Args:
-            edges (np.ndarray of float):
-                The (linear) metallicity bin edges.
-
-        Returns:
-            np.ndarray of float:
-                The integrated weight in each bin.
-        """
-        return np.diff(self.get_cdf(edges))
 
 
 class DeltaConstant(Common):
@@ -244,8 +238,10 @@ class DeltaConstant(Common):
         return self.log10metallicity_
 
 
-class Normal(Common):
+class Normal(_dist.Normal, Common):
     """A normally distributed metallicity distribution.
+
+    This is the generic Dist.Normal truncated at a metallicity of zero.
 
     Attributes:
         mean (float):
@@ -303,7 +299,63 @@ class Normal(Common):
             np.ndarray of float:
                 The integrated weight up to each metallicity.
         """
+        # The generic normal's CDF, without the weight below zero metallicity
         metals = np.maximum(np.asarray(metals, dtype=np.float64), 0.0)
-        mean = float(self.mean)
-        scale = float(self.sigma) * np.sqrt(2.0)
-        return 0.5 * (erf((metals - mean) / scale) - erf(-mean / scale))
+        return _dist.Normal.get_cdf(self, metals) - _dist.Normal.get_cdf(
+            self, 0.0
+        )
+
+
+class LogNormal(_dist.LogNormal, Common):
+    """A log-normal metallicity distribution.
+
+    This is the generic Dist.LogNormal with metallicity named parameters.
+
+    Attributes:
+        log10metallicity (float):
+            The mean of log10(metallicity), i.e. the log10 of the median
+            metallicity.
+        sigma (float):
+            The standard deviation of log10(metallicity) in dex.
+    """
+
+    def __init__(self, log10metallicity, sigma):
+        """Initialise the metallicity distribution and parent.
+
+        Args:
+            log10metallicity (float):
+                The mean of log10(metallicity), i.e. the log10 of the median
+                metallicity.
+            sigma (float):
+                The standard deviation of log10(metallicity) in dex.
+        """
+        # Instantiate the parent and store the parameters
+        Common.__init__(
+            self,
+            name="LogNormal",
+            log10metallicity=log10metallicity,
+            sigma=sigma,
+        )
+        self.log10metallicity = self.log10mean = log10metallicity
+        self.sigma = sigma
+
+    def _weight(self, metal):
+        """Return the distribution (per unit linear metallicity).
+
+        Args:
+            metal (float):
+                The (linear) metallicity at which to evaluate the distribution.
+
+        Returns:
+            float
+                The weight of the metallicity distribution at metal.
+        """
+        # There are no stars at or below zero metallicity
+        if metal <= 0:
+            return 0.0
+
+        # A normal in log10 Z, per unit linear Z (hence the 1 / Z ln 10)
+        x = (np.log10(metal) - self.log10metallicity) / self.sigma
+        return np.exp(-0.5 * x**2) / (
+            metal * np.log(10) * self.sigma * np.sqrt(2 * np.pi)
+        )

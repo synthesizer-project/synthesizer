@@ -28,7 +28,7 @@ Example usage::
     # Generate smoothed images of a parametric distribution
     img_coll.generate_imgs_smoothed(
         photometry,
-        density_grid=density_grid,
+        morphology=morphology,
     )
 
     # Apply PSFs to the images
@@ -498,7 +498,7 @@ class ImageCollection(ImagingBase):
         smoothing_lengths=None,
         kernel=None,
         kernel_threshold=1,
-        density_grid=None,
+        morphology=None,
         nthreads=1,
         normalisations=None,
     ):
@@ -508,8 +508,9 @@ class ImageCollection(ImagingBase):
         kernel defined by their smoothing length. This uses C extensions to
         calculate the image for each particle efficiently.
 
-        In the parametric case the signal is smoothed over a density grid. This
-        density grid is an array defining the weight in each pixel.
+        In the parametric case the signal of each population is spread over
+        its morphology. This uses C extensions to integrate each population's
+        profile over each pixel efficiently.
 
         Args:
             photometry (unyt_array, float):
@@ -527,28 +528,29 @@ class ImageCollection(ImagingBase):
                 The threshold for the kernel. Particles with a kernel value
                 below this threshold are included in the image. (Only
                 applicable to particle imaging)
-            density_grid (np.ndarray of float):
-                The density grid to be smoothed over. (Only applicable to
+            morphology (MorphologyBase):
+                The morphology of the populations. (Only applicable to
                 parametric imaging).
             nthreads (int):
-                The number of threads to use when smoothing the image. This
-                only applies to particle imaging.
+                The number of threads to use when smoothing the image.
             normalisations (array_like, float):
                 The normalisation property. This is multiplied by the signal
-                before sorting, then normalised out. (Only applicable to
-                particle imaging)
+                before sorting, then normalised out.
 
         Returns:
             ImageCollection: The image collection containing the generated
                 images.
         """
         # Call the correct image generation function (particle or parametric)
-        if density_grid is not None and photometry is not None:
+        if morphology is not None and photometry is not None:
             # Generate the images for the parametric case
             return _generate_images_parametric_smoothed(
                 self,
-                density_grid=density_grid,
-                signals=photometry,
+                photometry.photometry,
+                morphology=morphology,
+                labels=photometry.filter_codes,
+                nthreads=nthreads,
+                normalisations=normalisations,
             )
         elif (
             coordinates is not None
@@ -572,8 +574,8 @@ class ImageCollection(ImagingBase):
         else:
             raise exceptions.InconsistentArguments(
                 "Didn't find a valid set of arguments to generate images. "
-                "Please provide either a density grid and photometry for "
-                f"parametric imaging (found density_grid={type(density_grid)} "
+                "Please provide either a morphology and photometry for "
+                f"parametric imaging (found morphology={type(morphology)} "
                 f"photometry={type(photometry)}) or coordinates, smoothing "
                 f"lengths, kernel, and kernel_threshold for particle imaging "
                 f"(found coordinates={type(coordinates)}, "
@@ -594,7 +596,7 @@ class ImageCollection(ImagingBase):
         smoothing_lengths=None,
         kernel=None,
         kernel_threshold=1,
-        density_grid=None,
+        morphology=None,
         nthreads=1,
         normalisations=None,
     ):
@@ -606,7 +608,7 @@ class ImageCollection(ImagingBase):
             smoothing_lengths=smoothing_lengths,
             kernel=kernel,
             kernel_threshold=kernel_threshold,
-            density_grid=density_grid,
+            morphology=morphology,
             nthreads=nthreads,
             normalisations=normalisations,
         )

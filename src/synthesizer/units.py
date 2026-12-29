@@ -819,6 +819,42 @@ def convert_in_place(arr, unit):
     return arr
 
 
+def get_values_in_unit(value, unit):
+    """Get the values of a quantity in a unit as a plain array.
+
+    Unlike unyt_to_ndview this never converts the quantity in place, so it
+    is safe on arrays owned by something else (e.g. a grid's wavelengths).
+    Values already in the unit come back as a view, without a copy.
+
+    Args:
+        value (unyt_array/unyt_quantity/array-like):
+            The quantity. Values without units are taken to already be in
+            the unit.
+        unit (unyt.unit_object.Unit/str):
+            The unit.
+
+    Returns:
+        numpy.ndarray:
+            The values in the unit (a view of value's buffer if no
+            conversion was needed, so treat it as read-only).
+    """
+    # Imported here to avoid a circular import (util_funcs imports units)
+    from synthesizer.utils.util_funcs import get_attr_unit_conversion
+
+    # Values without units are already in the unit
+    if not has_units(value):
+        return numpy.asarray(value)
+
+    # Values already in the unit come back as a view
+    if isinstance(unit, str):
+        unit = _parse_unit(unit)
+    if value.units == unit:
+        return value.ndview
+
+    # Otherwise scale them into a new array, leaving value untouched
+    return value.ndview * get_attr_unit_conversion(value.units, unit)
+
+
 def unyt_to_ndview(arr, unit=None):
     """Return the raw buffer of a `unyt_array` or `unyt_quantity`.
 

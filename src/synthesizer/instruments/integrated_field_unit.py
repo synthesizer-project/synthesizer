@@ -439,6 +439,7 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
                 fov=fov,
                 lam=self.lam,
                 quantity=quantity,
+                nthreads=nthreads,
             )
 
         return self._generate_particle_component_cube(
@@ -534,28 +535,28 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
         fov,
         lam,
         quantity="lnu",
+        nthreads=1,
     ):
         """Generate a data cube for one parametric component.
 
         Args:
             component (Component): The parametric component providing the
-                morphology density grid.
+                morphology.
             sed (Sed): The saved spectra to turn into a data cube.
             fov (unyt_quantity): Width of the requested data cube.
             lam (unyt_array): Wavelength array defining the cube sampling.
             quantity (str): Spectral quantity to store in the cube.
+            nthreads (int): Number of threads to use.
 
         Returns:
             SpectralCube: Generated spectral data cube for the component.
         """
         cube = SpectralCube(resolution=self.resolution, fov=fov, lam=lam)
-        density_grid = component.morphology.get_density_grid(
-            self.resolution, cube.npix
-        )
         cube.generate_data_cube_smoothed(
             sed=sed,
-            density_grid=density_grid,
+            morphology=component.morphology,
             quantity=quantity,
+            nthreads=nthreads,
         )
         return cube
 
