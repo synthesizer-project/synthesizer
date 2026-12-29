@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from unyt import angstrom
 
 from synthesizer import exceptions
 from synthesizer.emission_models.attenuation import Asada25, Inoue14, Madau96
@@ -226,3 +227,20 @@ def test_tabulate_checks(lam):
     _, absorbed, logtau = igm._tables.tables[0]
     np.testing.assert_array_equal(absorbed, lam.value < 1216)
     assert logtau.shape == (igm._tables.z_grid.size, absorbed.sum())
+
+
+def test_madau96_cut_one_sample_into_the_table():
+    """Madau96's cut one sample into the table doesn't zero the first step.
+
+    With z_min = 0.75, 101 A is cut from the second redshift of the table,
+    leaving a single sample before the cut.
+    """
+    lam = np.array([101.0, 500.0]) * angstrom
+    igm = Madau96().tabulate(lam, z_min=0.75, z_max=1.0)
+    z = 0.76
+    np.testing.assert_allclose(
+        igm.get_transmission(z, lam * (1 + z)),
+        _exact(igm, z, lam * (1 + z)),
+        rtol=0,
+        atol=2e-3,
+    )

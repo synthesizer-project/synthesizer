@@ -332,7 +332,8 @@ class IGMBase(Transformer):
         (band magnitudes by < 1e-4).
 
         Anything the tables can't answer is computed exactly: redshifts
-        outside [z_min, z_max], observed wavelengths that aren't a tabulated
+        outside the tables (z_min to z_max, rounded up to a whole number of
+        steps of dz), observed wavelengths that aren't a tabulated
         array times 1 + z (e.g. spectra with a peculiar velocity or on
         another wavelength array), and parameters other than the model's own
         (e.g. a scale_tau set on the emitter).
@@ -345,7 +346,8 @@ class IGMBase(Transformer):
                 tabulate (Angstrom if unitless). Each table holds n_z values
                 of dtype for every wavelength the model absorbs, e.g. 14 MB
                 for a BPASS grid with the defaults.
-            z_max (float): The highest redshift of the tables.
+            z_max (float): The highest redshift the tables must reach (the
+                last is the first step of dz at or above it).
             dz (float): The redshift spacing of the tables.
             z_min (float): The lowest redshift of the tables.
             dtype (np.dtype): The storage type of the tables.
@@ -1102,6 +1104,12 @@ class Madau96(IGMBase):
             self.lams[-1] - 1500.0 / (1.0 + z_grid[:, None])
         )
         first = np.where(cut.any(axis=0), cut.argmax(axis=0), z_grid.size)
+
+        # With a single sample before the cut there's no slope to follow,
+        # so log(tau) is held at that sample's value instead
+        for j in np.flatnonzero(first == 1):
+            logtau[1:, j] = logtau[0, j]
+
         for j in np.flatnonzero((first >= 2) & (first < z_grid.size)):
             k = first[j]
             slope = (logtau[k - 1, j] - logtau[k - 2, j]) / (
