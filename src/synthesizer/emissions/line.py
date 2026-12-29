@@ -1404,6 +1404,9 @@ class LineCollection:
         from synthesizer.emission_models.transformers.dust_attenuation import (
             AttenuationLaw,
         )
+        from synthesizer.emission_models.utils import (
+            check_per_particle_params,
+        )
 
         # Ensure we have a dust curve to apply
         if dust_curve is None:
@@ -1448,6 +1451,14 @@ class LineCollection:
                     f"({tau_v.shape}, {self.lum.shape})"
                 )
 
+        # Likewise dust curve parameters holding one value per particle need
+        # one row per particle
+        per_particle = check_per_particle_params(
+            dust_curve_kwargs,
+            self._luminosity.shape[0] if self._luminosity.ndim > 1 else None,
+            "the LineCollection",
+        )
+
         # Get the units without making a copy
         lum_units = get_quantity_unit(self, "luminosity")
         cont_units = get_quantity_unit(self, "continuum")
@@ -1464,6 +1475,11 @@ class LineCollection:
             and tau_v.shape[0] == self._luminosity.shape[0]
             and type(dust_curve).get_transmission
             is AttenuationLaw.get_transmission
+            # NOTE: a dust curve parameter with one value per particle gives
+            # every particle its own curve, which the separable kernel can't
+            # take, so these fall back to the full (nparticles, nlam)
+            # transmission below (slower, and with more memory)
+            and len(per_particle) == 0
         ):
             # Pull out just the wavelength-dependent extinction curve once and
             # reuse it for both luminosity and continuum. The curve is

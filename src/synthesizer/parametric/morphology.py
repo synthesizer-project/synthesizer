@@ -450,10 +450,11 @@ class PointSource(MorphologyBase):
                 y values on a 2D grid.
 
         Returns:
-            np.ndarray:
-                The density grid produced
-            float:
-                The normalisation factor for the density grid.
+            tuple:
+                np.ndarray:
+                    The density grid produced
+                float:
+                    The normalisation factor for the density grid.
         """
         # Create empty density grid
         image = np.zeros(xx.shape)

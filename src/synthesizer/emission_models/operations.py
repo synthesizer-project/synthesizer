@@ -228,7 +228,6 @@ class Extraction:
             lam_mask=this_model._lam_mask,
             grid_assignment_method=grid_assignment_method,
             nthreads=nthreads,
-            do_grid_check=False,
             out_dtype=out_dtype,
         )
 
@@ -400,7 +399,6 @@ class Extraction:
             lam_mask=lam_mask,
             grid_assignment_method=grid_assignment_method,
             nthreads=nthreads,
-            do_grid_check=False,
             out_dtype=out_dtype,
         )
 

@@ -1,11 +1,14 @@
 """Regression tests for loading cached instruments and filters."""
 
+import os
+
 import h5py
 import numpy as np
 import pytest
 from unyt import arcsecond
 
-from synthesizer.instruments import FilterCollection
+from synthesizer.downloader.downloader import INSTRUMENT_TRANSLATION
+from synthesizer.instruments import FilterCollection, premade
 from synthesizer.instruments.premade import GALEXFUV, GALEXNUV, JWSTNIRCam
 
 
@@ -146,3 +149,46 @@ def test_cached_premade_load_preserves_filter_subset(tmp_path):
     assert set(loaded.psfs) == {"JWST/NIRCam.F090W"}
     assert loaded.resolution.value == pytest.approx(0.031)
     assert loaded.resolution.units == arcsecond.units
+
+
+def test_downloadable_instruments_match_their_cache_files():
+    """Every downloadable instrument should load the file that is served."""
+    for name, filename in INSTRUMENT_TRANSLATION.items():
+        # The name must be a premade instrument we can import
+        inst_cls = getattr(premade, name)
+
+        # The file the class loads must be the one the downloader saves
+        assert os.path.basename(inst_cls._instrument_cache_file) == filename
+
+
+def test_every_cached_instrument_is_downloadable():
+    """Every premade instrument with a cache file should be downloadable."""
+    for name in premade.__all__:
+        # Skip collections and instruments with nothing to download
+        inst_cls = getattr(premade, name)
+        if getattr(inst_cls, "_instrument_cache_file", None) is None:
+            continue
+
+        assert name in INSTRUMENT_TRANSLATION
+
+
+@pytest.mark.parametrize(
+    "inst_cls",
+    [
+        premade.RubinLSSTCam,
+        premade.SubaruHSC,
+        premade.BlancoDECam,
+        premade.SDSS,
+        premade.PanSTARRS1,
+        premade.TwoMASS,
+        premade.VISTAVIRCAM,
+    ],
+)
+def test_import_only_premade_instruments_cannot_be_loaded(inst_cls):
+    """Premade instruments without a cache file should refuse to load.
+
+    Args:
+        inst_cls (type): The premade instrument class to test.
+    """
+    with pytest.raises(NotImplementedError):
+        inst_cls.load()

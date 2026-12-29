@@ -2379,6 +2379,70 @@ class Stars(StarsComponent):
                 return float(edge)
         return linear
 
+    def get_fraction_outside_grid(self, grid, model=None):
+        """Get the fraction of the mass outside a grid's axes.
+
+        This is the fraction of the mass in bins reaching outside the
+        grid's range along any of its axes. When the emission is extracted
+        this mass is clamped onto the grid's edges, so its emission is only
+        approximate.
+
+        Args:
+            grid (Grid):
+                The grid to compare to.
+            model (EmissionModel):
+                The emission model, for attributes given as its fixed
+                parameters, or None.
+
+        Returns:
+            float:
+                The fraction of the mass outside the grid's axes.
+
+        Raises:
+            MissingAttribute:
+                If neither the model nor this object has a value for a grid
+                axis without bins.
+        """
+        # Nothing is outside the grid if there is no mass
+        total = np.sum(self._bin_masses)
+        if total == 0.0:
+            return 0.0
+
+        # Match the bins to the grid's axes, exactly as the extraction does
+        extracted, weight, bin_axes, unit_scales = self._match_bins_to_axes(
+            grid._extract_axes,
+            tuple(grid._axes_units[axis] for axis in grid.axes),
+            self._bin_edges,
+            self._bin_masses,
+            model,
+        )
+
+        # Loop over the grid axes and flag the bins reaching outside them,
+        # we'll do this by updating a mask over the bins
+        outside = np.zeros((1,) + weight.shape[1:], dtype=bool)
+        for edges, axis_name, iaxis, scale in zip(
+            extracted, grid._extract_axes, bin_axes, unit_scales
+        ):
+            # Get the grid axis' range in the edges' (linear) units
+            values = grid._extract_axes_values[axis_name]
+            lo, hi = values.min(), values.max()
+            if axis_name.startswith("log10"):
+                lo, hi = 10**lo, 10**hi
+            lo, hi = lo / scale, hi / scale
+
+            # Flag the bins along this axis reaching outside the range
+            # (edges with a row per population flag each population's own)
+            shape = [1] * outside.ndim
+            shape[0] = edges.shape[0] if edges.ndim == 2 else 1
+            shape[iaxis + 1] = edges.shape[-1] - 1
+            outside = outside | (
+                (edges[..., :-1] < lo) | (edges[..., 1:] > hi)
+            ).reshape(shape)
+
+        # Sum the mass in the flagged bins
+        outside = np.broadcast_to(outside, weight.shape)
+        return float(np.sum(weight[outside]) / total)
+
     def calculate_median_age(self):
         """Calculate the median age of the stellar population."""
         return weighted_median(self.ages, self.sf_hist) * self.ages.units
