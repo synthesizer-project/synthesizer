@@ -14,6 +14,11 @@ Contributing
 Please feel free to submit issues and pull requests to this repository.
 The GitHub workflow will automatically run `Ruff <https://github.com/astral-sh/ruff>`_ on any contributions; builds that fail these tests will not be accepted. Further notes on code style are detailed below.
 
+AI usage
+--------
+
+We encourage the use of AI tools when they help with development and productivity. However, this needs a clear definition of what we will and will not accept in Synthesizer. Our policy can be best summarised as: "by all means use AI tools to improve your contributions to Synthesizer, but do not expect slop for the sake of contributions to be accepted". For a more detailed outline see our `AI policy <https://github.com/synthesizer-project/synthesizer/blob/main/AI_POLICY.md>`_.
+
 Settting up your development environment
 ----------------------------------------
 

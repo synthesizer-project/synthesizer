@@ -5,6 +5,7 @@ The GitHub workflow will automatically run [Ruff](https://github.com/astral-sh/r
 
 **Contents:**
 
+- [AI usage](#ai-usage)
 - [Setting up your development environment](#setting-up-your-development-environment)
 - [Using Ruff](#using-ruff)
 - [Style guide](#style-guide)
@@ -15,6 +16,10 @@ The GitHub workflow will automatically run [Ruff](https://github.com/astral-sh/r
   - [Adding notebooks](#adding-notebooks)
   - [Adding example scripts](#adding-example-scripts)
 - [Becoming a core member](#becoming-a-core-member)
+
+## AI usage
+
+We encourage the use of AI tools when they help with development and productivity. However, this needs a clear definition of what we will and will not accept in Synthesizer. Our policy can be best summarised as: "by all means use AI tools to improve your contributions to Synthesizer, but do not expect slop for the sake of contributions to be accepted". For a more detailed outline see our [AI policy](../AI_POLICY.md).
 
 ## Settting up your development environment
 
