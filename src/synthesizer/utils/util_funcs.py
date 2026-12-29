@@ -571,6 +571,22 @@ def sigmoid(x, A, a, c, center):
     return A / (1 + np.exp(-a * (x - center))) + c
 
 
+def dicts_equal(a, b):
+    """Check two dicts hold the same keys and values.
+
+    The values are compared with np.array_equal, so (unlike a == b) they
+    can be arrays.
+
+    Args:
+        a (dict): A dict.
+        b (dict): Another dict.
+
+    Returns:
+        bool: Whether they hold the same keys and values.
+    """
+    return a.keys() == b.keys() and all(np.array_equal(a[k], b[k]) for k in a)
+
+
 def obj_to_hashable(obj):
     """Convert an object to a hashable data type.
 
