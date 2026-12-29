@@ -844,6 +844,34 @@ class TestBinStorage:
         with pytest.raises(ValueError):
             instantaneous_stars.sfzh[0, 0] = 1.0
 
+    def test_bins_are_read_only(self, test_grid):
+        """The bins can't be modified in place, but the inputs still can.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        # Create a Stars from binned masses
+        edges = np.array([0.0, 1e7, 1e8])
+        masses = np.ones((2, 1))
+        stars = Stars.from_binned(
+            edges,
+            np.array([0.01, 0.01]),
+            masses,
+            log10ages=test_grid.log10ages,
+            metallicities=test_grid.metallicities,
+        )
+
+        # Writing into the masses or edges must raise
+        with pytest.raises(ValueError):
+            stars.bin_masses[...] *= 2
+        with pytest.raises(ValueError):
+            stars.get_bin_edges("ages", values_only=True)[0] = 1.0
+
+        # The arrays we passed in must still be ours to change
+        edges[0] = 1.0
+        masses[0] = 2.0
+
     def test_input_sfzh_is_not_modified(self, test_grid):
         """Normalising to an initial mass must not touch the input array.
 

@@ -1486,9 +1486,15 @@ class Stars(StarsComponent):
             for axis in edges
         }
 
-        # Store the bins
-        self._bin_edges = edges
-        self._bin_masses = masses
+        # Store the bins as read-only views (so changing them can't leave
+        # anything derived from them stale, while the arrays we were given
+        # stay writable for their owners)
+        self._bin_edges = {}
+        for axis, axis_edges in edges.items():
+            self._bin_edges[axis] = axis_edges.view()
+            self._bin_edges[axis].flags.writeable = False
+        self._bin_masses = masses.view()
+        self._bin_masses.flags.writeable = False
 
         # Any further axis is an attribute, as the ages and metallicities
         # are, defaulting to the distinct bin edges if the points defining
@@ -3195,8 +3201,9 @@ class Stars(StarsComponent):
         self.particle_photo_fnu = {}
 
         # Apply correction to the SFZH
-        self._bin_masses *= np.asarray(conversion)
-        self._set_bins(self._bin_edges, self._bin_masses)
+        self._set_bins(
+            self._bin_edges, self._bin_masses * np.asarray(conversion)
+        )
 
     @accepts(flux=nJy)
     def scale_mass_by_flux(self, flux, scale_filter, spectra_type):
@@ -3274,8 +3281,9 @@ class Stars(StarsComponent):
         self.particle_photo_fnu = {}
 
         # Apply correction to the SFZH
-        self._bin_masses *= np.asarray(conversion)
-        self._set_bins(self._bin_edges, self._bin_masses)
+        self._set_bins(
+            self._bin_edges, self._bin_masses * np.asarray(conversion)
+        )
 
     @timed("ParametricStars.get_sfzh")
     def get_sfzh(
