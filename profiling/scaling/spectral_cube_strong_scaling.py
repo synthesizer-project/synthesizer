@@ -6,7 +6,6 @@ Usage:
 """
 
 import argparse
-from functools import partial
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -23,6 +22,7 @@ from synthesizer.parametric import Stars as ParametricStars
 from synthesizer.particle.particles import CoordinateGenerator
 from synthesizer.particle.stars import sample_sfzh
 from synthesizer.particle.utils import calculate_smoothing_lengths
+from synthesizer.utils.operation_timers import timer
 from synthesizer.utils.profiling_utils import run_scaling_test
 
 plt.rcParams["font.family"] = "DeJavu Serif"
@@ -155,17 +155,34 @@ def cube_strong_scaling(
         f"totThreads{max_threads}_nstars{nstars}.png"
     )
 
+    def get_data_cube(**kwargs):
+        """Make the data cube, then free it.
+
+        Giving the cube's memory back is not free (for a big cube it rivals
+        making a histogram cube), so we time it here rather than leave it
+        to go untimed when the cube is dropped.
+
+        Args:
+            **kwargs (dict):
+                Keyword arguments passed to get_data_cube by the scaling
+                test (the number of threads).
+        """
+        # Make the data cube
+        cube = stars.get_data_cube(
+            "incident",
+            fov=fov,
+            instrument=ifu,
+            cube_type=cube_type,
+            kernel=kernel,
+            cosmo=Planck18,
+            **kwargs,
+        )
+
+        # Free it where the timers can see it
+        with timer("Freeing the data cube"):
+            del cube
+
     # Run the scaling test
-    # Use partial to bind the label argument
-    get_data_cube = partial(
-        stars.get_data_cube,
-        "incident",
-        fov=fov,
-        instrument=ifu,
-        cube_type=cube_type,
-        kernel=kernel,
-        cosmo=Planck18,
-    )
     run_scaling_test(
         max_threads,
         average_over,

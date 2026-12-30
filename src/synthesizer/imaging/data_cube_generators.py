@@ -31,7 +31,6 @@ from synthesizer.imaging.image_generators import (
     _standardize_sph_kernel,
     _validate_centered_coordinates,
 )
-from synthesizer.kernel_functions import Kernel
 from synthesizer.units import (
     convert_in_place,
     get_quantity_unit,
@@ -374,9 +373,11 @@ def _generate_ifu_particle_hist(
         _coords[:, 1] += fov[1] / 2
         smls = np.zeros(cent_coords.shape[0], dtype=_coords.dtype)
 
-        # Get the kernel
+        # A particle with no smoothing length lands wholly in one pixel, so
+        # the kernel is never looked at and a flat stand in will do (no need
+        # to compute a real one every time)
         # TODO: We should do away with this and write a histogram backend
-        kernel = _standardize_sph_kernel(Kernel())
+        kernel = np.ones(2)
 
     # Generate the histogram IFU from the prepared particle inputs
     ifu.arr = make_spectral_cube(
