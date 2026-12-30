@@ -134,8 +134,10 @@ class Gas(Particles, Component):
                 The metallicity of each gas particle.
             star_forming (array-like, bool):
                 Flag for whether each gas particle is star forming or not.
-            redshift (float):
-                The redshift/s of the stellar particles.
+            redshift (float/np.ndarray of float):
+                The redshift/s of the stellar particles. Either a single
+                redshift or one redshift per particle, each of which must be
+                finite and above 0.
             coordinates (np.ndarray of float):
                 The 3D positions of the particles.
             velocities (np.ndarray of float):
@@ -595,6 +597,27 @@ class Gas(Particles, Component):
                         new_custom[name], no_resample[10 + i]
                     )
 
+        # With one redshift per particle each new particle takes its
+        # parent's redshift by default (a single redshift needs nothing)
+        if np.ndim(redshift) != 0:
+            if mask is None:
+                redshift = resample_by_mode(
+                    redshift,
+                    attr_modes.get("redshift", "duplicated"),
+                    resample_factor,
+                    rng,
+                )
+            else:
+                redshift = combine_arrays(
+                    resample_by_mode(
+                        redshift[mask],
+                        attr_modes.get("redshift", "duplicated"),
+                        resample_factor,
+                        rng,
+                    ),
+                    redshift[~mask],
+                )
+
         # Create the new Gas object with all the resampled attributes
         return type(self)(
             masses=new_masses,
@@ -710,8 +733,11 @@ class Gas(Particles, Component):
                 [self_softening_lengths, other_softening_lengths]
             )
 
-        # Handle the redshifts which must be the same
-        if self.redshift != other.redshift:
+        # Handle the redshifts which must be the same, unless either has one
+        # redshift per particle in which case the combination does too
+        if np.ndim(self.redshift) != 0 or np.ndim(other.redshift) != 0:
+            redshift = self._combine_redshifts(other)
+        elif self.redshift != other.redshift:
             raise exceptions.InconsistentAddition(
                 "Cannot add Stars objects with different redshifts"
             )

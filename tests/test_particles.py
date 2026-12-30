@@ -2,9 +2,17 @@
 
 import numpy as np
 import pytest
-from unyt import Mpc, Msun, km, rad, s, unyt_array
+from astropy.cosmology import Planck18
+from unyt import Hz, Mpc, Msun, angstrom, erg, km, kpc, rad, s, unyt_array
 
 from synthesizer import exceptions
+from synthesizer.conversions import spatial_to_angular_at_z
+from synthesizer.cosmology import (
+    get_angular_diameter_distance,
+    get_luminosity_distance,
+)
+from synthesizer.emissions import LineCollection, Sed
+from synthesizer.particle.gas import Gas
 from synthesizer.particle.particles import CoordinateGenerator, Particles
 from synthesizer.units import Quantity
 
@@ -469,3 +477,247 @@ class TestCoordinateGenerator:
         """generate_3D_spline should raise UnimplementedFunctionality."""
         with pytest.raises(exceptions.UnimplementedFunctionality):
             CoordinateGenerator.generate_3D_spline(5, kernel_func=lambda x: x)
+
+
+class TestParticlesRedshift:
+    """Tests for a single redshift and one redshift per particle."""
+
+    @staticmethod
+    def make_parts(redshift, nparticles=4):
+        """Create a particle component (Gas) with the given redshift/s.
+
+        Args:
+            redshift (float/array-like, float): The redshift/s to attach.
+            nparticles (int): The number of particles to make.
+
+        Returns:
+            Gas: The particles.
+        """
+        rng = np.random.default_rng(12)
+        return Gas(
+            masses=unyt_array(np.ones(nparticles), "Msun"),
+            metallicities=np.full(nparticles, 0.01),
+            redshift=redshift,
+            coordinates=unyt_array(rng.uniform(-1, 1, (nparticles, 3)), "Mpc"),
+            smoothing_lengths=unyt_array(
+                np.linspace(0.1, 0.4, nparticles), "Mpc"
+            ),
+            centre=unyt_array(np.zeros(3), "Mpc"),
+        )
+
+    def test_scalar_redshift_stored_as_given(self):
+        """Test a single redshift (or None) is stored untouched."""
+        for redshift in (0.0, 1.5, np.float32(2.0), None):
+            sp = self.make_parts(redshift)
+            assert sp.redshift is redshift, (
+                f"A single redshift was changed: {redshift} -> {sp.redshift}"
+            )
+
+    def test_array_redshift_stored(self):
+        """Test arrays (and lists) of redshifts are stored as arrays."""
+        # An array is stored as it is, not copied
+        redshifts = np.array([0.5, 3.0, 1.0, 2.0])
+        sp = self.make_parts(redshifts)
+        assert sp.redshift is redshifts, "The redshift array was copied"
+
+        # A list is converted
+        sp = self.make_parts([0.5, 3.0, 1.0, 2.0])
+        assert isinstance(sp.redshift, np.ndarray), (
+            f"Expected an array but got {type(sp.redshift)}"
+        )
+        assert np.array_equal(sp.redshift, redshifts), (
+            "The redshifts from a list are wrong"
+        )
+
+        # A component with no particles can have an empty array
+        sp = self.make_parts(np.array([]), nparticles=0)
+        assert sp.redshift.shape == (0,), "Expected an empty redshift array"
+
+    def test_bad_array_redshifts_raise(self):
+        """Test wrong shapes and non-positive or non-finite values raise."""
+        bad_redshifts = (
+            np.array([1.0, 2.0, 3.0]),  # too few
+            np.array([1.0, 2.0, 3.0, 4.0, 5.0]),  # too many
+            np.ones((4, 1)),  # wrong shape
+            np.array([1.0, 0.0, 3.0, 4.0]),  # contains zero
+            np.array([1.0, -0.1, 3.0, 4.0]),  # contains a negative
+            np.array([1.0, np.nan, 3.0, 4.0]),  # contains a NaN
+            np.array([np.nan, 2.0, 3.0, 4.0]),  # starts with a NaN
+            np.array([1.0, 2.0, np.inf, 4.0]),  # contains an infinity
+        )
+        for redshifts in bad_redshifts:
+            with pytest.raises(exceptions.InconsistentArguments):
+                self.make_parts(redshifts)
+
+    def test_redshift_assignment_is_validated(self):
+        """Test assigning a redshift is checked like one given at creation."""
+        sp = self.make_parts(1.0)
+
+        # Bad arrays must raise and leave the redshift as it was
+        bad_redshifts = (
+            np.array([1.0, 2.0, 3.0]),  # wrong length
+            np.array([1.0, 0.0, 3.0, 4.0]),  # contains zero
+            np.array([1.0, -0.1, 3.0, 4.0]),  # contains a negative
+            np.array([1.0, np.nan, 3.0, 4.0]),  # contains a NaN
+        )
+        for redshifts in bad_redshifts:
+            with pytest.raises(exceptions.InconsistentArguments):
+                sp.redshift = redshifts
+            assert sp.redshift == 1.0, "A rejected redshift was stored"
+
+        # A valid array is stored as it is: not copied, same dtype
+        redshifts = np.array([0.5, 3.0, 1.0, 2.0], dtype=np.float32)
+        sp.redshift = redshifts
+        assert sp.redshift is redshifts, "The redshift array was copied"
+
+        # A single redshift (including 0) and None are stored untouched
+        for redshift in (2.5, 0.0, None):
+            sp.redshift = redshift
+            assert sp.redshift is redshift, (
+                f"A single redshift was changed: {redshift} -> {sp.redshift}"
+            )
+
+        # The redshift must still be found by anything walking the
+        # component's attributes
+        assert "redshift" in vars(sp), (
+            "The redshift is no longer an instance attribute"
+        )
+
+    def test_distances_per_particle(self):
+        """Test the distances of each particle match the scalar results."""
+        redshifts = np.array([0.5, 3.0, 1.0, 2.0])
+        sp = self.make_parts(redshifts)
+
+        for method, func in (
+            ("get_luminosity_distance", get_luminosity_distance),
+            ("get_angular_diameter_distance", get_angular_diameter_distance),
+        ):
+            # One redshift per particle gives one distance per particle
+            dists = getattr(sp, method)(Planck18)
+            assert dists.shape == (4,), (
+                f"Expected 4 distances but got shape {dists.shape}"
+            )
+            assert dists.units == kpc, f"Expected kpc but got {dists.units}"
+            for i, z in enumerate(redshifts):
+                # A single redshift must give exactly what it did before
+                scalar = getattr(self.make_parts(float(z)), method)(Planck18)
+                expected = func(Planck18, float(z)).to("kpc")
+                assert scalar == expected and scalar.units == kpc, (
+                    f"{method} changed for a single redshift"
+                )
+
+                # And the array must agree with it
+                assert np.isclose(dists[i].value, scalar.value, rtol=1e-6), (
+                    f"{method} of particle {i} differs from the scalar result"
+                )
+
+    def test_projected_angular_props_per_particle(self):
+        """Test angular coordinates use each particle's own distance."""
+        redshifts = np.array([0.5, 3.0, 1.0, 2.0])
+        sp = self.make_parts(redshifts)
+        coords, smls = sp.get_projected_angular_imaging_props(Planck18)
+
+        for i, z in enumerate(redshifts):
+            # The same particles all at this particle's redshift
+            single = self.make_parts(float(z))
+            exp_coords, exp_smls = single.get_projected_angular_imaging_props(
+                Planck18
+            )
+            assert np.allclose(
+                coords[i].value, exp_coords[i].value, rtol=1e-6, atol=0
+            ), f"Angular coordinates of particle {i} are wrong"
+            assert np.isclose(smls[i].value, exp_smls[i].value, rtol=1e-6), (
+                f"Angular smoothing length of particle {i} is wrong"
+            )
+
+    def test_split_carries_redshifts(self):
+        """Test splitting a component slices its redshifts with it."""
+        redshifts = np.array([0.5, 3.0, 1.0, 2.0, 4.0])
+        children = self.make_parts(redshifts, nparticles=5).split(2)
+
+        assert [child.nparticles for child in children] == [2, 2, 1], (
+            "The component was not split as expected"
+        )
+        assert np.array_equal(
+            np.concatenate([child.redshift for child in children]), redshifts
+        ), "The children's redshifts are not the parent's"
+
+        # A single redshift is passed to every child untouched
+        for child in self.make_parts(1.5, nparticles=5).split(2):
+            assert child.redshift == 1.5 and np.ndim(child.redshift) == 0, (
+                "A single redshift was changed by splitting"
+            )
+
+    def test_add_gas_with_array_redshifts(self):
+        """Test adding Gas objects when either has per particle redshifts."""
+
+        def make_gas(redshift, n):
+            """Create a Gas object with n particles.
+
+            Args:
+                redshift (float/np.ndarray of float): The redshift/s.
+                n (int): The number of particles.
+
+            Returns:
+                Gas: The gas.
+            """
+            return Gas(
+                masses=unyt_array(np.ones(n), "Msun"),
+                metallicities=np.full(n, 0.01),
+                redshift=redshift,
+                coordinates=unyt_array(np.zeros((n, 3)), "Mpc"),
+            )
+
+        # Two arrays are concatenated in order
+        gas = make_gas(np.array([1.0, 2.0]), 2) + make_gas(np.array([3.0]), 1)
+        assert np.array_equal(gas.redshift, [1.0, 2.0, 3.0]), (
+            f"Unexpected combined redshifts: {gas.redshift}"
+        )
+
+        # A single redshift is repeated for its particles
+        gas = make_gas(np.array([1.0, 2.0]), 2) + make_gas(0.5, 3)
+        assert np.array_equal(gas.redshift, [1.0, 2.0, 0.5, 0.5, 0.5]), (
+            f"Unexpected combined redshifts: {gas.redshift}"
+        )
+
+        # Two equal single redshifts stay a single redshift
+        gas = make_gas(0.5, 2) + make_gas(0.5, 3)
+        assert gas.redshift == 0.5 and np.ndim(gas.redshift) == 0, (
+            "Adding two single redshifts should keep a single redshift"
+        )
+
+        # No redshift can't be combined with an array of them
+        with pytest.raises(exceptions.InconsistentAddition):
+            make_gas(np.array([1.0, 2.0]), 2) + make_gas(None, 3)
+
+    def test_observed_frame_rejects_array_redshifts(self):
+        """Test the observer frame methods refuse an array of redshifts.
+
+        These don't support one redshift per spectrum or line yet, and must
+        say so rather than fail obscurely or compute something wrong.
+        """
+        redshifts = np.array([1.0, 2.0])
+
+        # Observed spectra
+        sed = Sed(
+            lam=unyt_array(np.linspace(1000, 9000, 50), "angstrom"),
+            lnu=unyt_array(np.ones((2, 50)), "erg/s/Hz"),
+        )
+        with pytest.raises(exceptions.UnimplementedFunctionality):
+            sed.get_fnu(Planck18, redshifts)
+
+        # Observed lines
+        lines = LineCollection(
+            line_ids=["H 1 6562.80A", "N 2 6583.45A"],
+            lam=np.array([6562.8, 6583.45]) * angstrom,
+            lum=np.array([1e40, 1e39]) * erg / s,
+            cont=np.array([1e38, 1e37]) * erg / s / Hz,
+        )
+        with pytest.raises(exceptions.UnimplementedFunctionality):
+            lines.get_flux(Planck18, redshifts)
+
+        # Spatial to angular conversions
+        with pytest.raises(exceptions.UnimplementedFunctionality):
+            spatial_to_angular_at_z(
+                unyt_array([1.0, 2.0], "kpc"), Planck18, redshifts
+            )

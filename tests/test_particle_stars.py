@@ -47,6 +47,77 @@ def test_cant_add_stars_different_redshifts(
         particle_stars_A + particle_stars_B
 
 
+def test_add_stars_with_array_redshifts(particle_stars_A, particle_stars_B):
+    """Test adding Stars when either has one redshift per particle."""
+    # Two arrays are concatenated in order
+    particle_stars_A.redshift = np.array([1.0, 2.0, 3.0])
+    particle_stars_B.redshift = np.array([4.0, 5.0, 6.0, 7.0])
+    stars = particle_stars_A + particle_stars_B
+    assert np.array_equal(stars.redshift, np.arange(1.0, 8.0)), (
+        f"Unexpected combined redshifts: {stars.redshift}"
+    )
+
+    # A single redshift is repeated for its particles, on either side
+    particle_stars_B.redshift = 0.5
+    stars = particle_stars_A + particle_stars_B
+    assert np.array_equal(
+        stars.redshift, [1.0, 2.0, 3.0, 0.5, 0.5, 0.5, 0.5]
+    ), f"Unexpected combined redshifts: {stars.redshift}"
+    stars = particle_stars_B + particle_stars_A
+    assert np.array_equal(
+        stars.redshift, [0.5, 0.5, 0.5, 0.5, 1.0, 2.0, 3.0]
+    ), f"Unexpected combined redshifts: {stars.redshift}"
+
+    # No redshift, or a redshift of 0, can't be combined with an array
+    particle_stars_B.redshift = None
+    with pytest.raises(InconsistentAddition):
+        particle_stars_A + particle_stars_B
+    particle_stars_B.redshift = 0.0
+    with pytest.raises(exceptions.InconsistentArguments):
+        particle_stars_A + particle_stars_B
+
+
+def test_add_stars_keeps_single_redshift(particle_stars_A, particle_stars_B):
+    """Test adding Stars with the same single redshift keeps it single."""
+    stars = particle_stars_A + particle_stars_B
+    assert stars.redshift == 1.0 and np.ndim(stars.redshift) == 0, (
+        f"Expected a single redshift of 1.0 but got {stars.redshift}"
+    )
+
+
+def test_array_redshift_stars(particle_stars_A, test_grid):
+    """Test Stars constructed, masked and guarded with array redshifts."""
+    redshifts = np.array([1.0, 2.0, 3.0])
+    stars = Stars(
+        initial_masses=particle_stars_A.initial_masses,
+        ages=particle_stars_A.ages,
+        metallicities=particle_stars_A.metallicities,
+        redshift=redshifts,
+    )
+    assert stars.redshift is redshifts, "The redshift array was not stored"
+
+    # The wrong number of redshifts must raise
+    with pytest.raises(exceptions.InconsistentArguments):
+        Stars(
+            initial_masses=particle_stars_A.initial_masses,
+            ages=particle_stars_A.ages,
+            metallicities=particle_stars_A.metallicities,
+            redshift=np.array([1.0, 2.0]),
+        )
+
+    # Replacing young stars can't carry per particle redshifts
+    with pytest.raises(exceptions.UnimplementedFunctionality):
+        stars.parametric_young_stars(
+            age=2.5 * Myr, parametric_sfh="constant", grid=test_grid
+        )
+
+    # Removing stars removes their redshifts
+    stars._remove_stars(np.array([False, True, False]))
+    assert np.array_equal(stars.redshift, [1.0, 3.0]), (
+        f"Unexpected redshifts after removing a star: {stars.redshift}"
+    )
+
+
 def test_add_stars_with_different_attributes(
     particle_stars_A, particle_stars_B
 ):

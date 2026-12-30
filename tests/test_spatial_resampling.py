@@ -784,3 +784,62 @@ class TestErrorCases:
         stars = _make_stars(n=5)
         with pytest.raises(ValueError, match=">= 2"):
             _resample_stars(stars, 1)
+
+
+@pytest.mark.parametrize("make", [_make_gas, _make_stars])
+def test_resample_carries_array_redshifts(make):
+    """Test resampled particles inherit their parent's redshift.
+
+    Args:
+        make (callable): The function making the Gas or Stars to resample.
+    """
+    # Give each particle its own redshift
+    parts = make()
+    n = parts.nparticles
+    parts.redshift = np.linspace(0.5, 3.0, n)
+
+    # Resampling everything gives each parent's redshift to its children
+    new = parts.spatially_resample(3, kernel=Kernel("cubic"), seed=1)
+    assert new.redshift.shape == (3 * n,), (
+        f"Expected {3 * n} redshifts but got shape {new.redshift.shape}"
+    )
+    assert np.array_equal(
+        np.sort(new.redshift), np.sort(np.repeat(parts.redshift, 3))
+    ), "The resampled redshifts are not the parents' redshifts"
+
+    # Every child must have the redshift of the parent it has the
+    # metallicity of (metallicities are also duplicated and are distinct)
+    for z, metal in zip(new.redshift, new.metallicities):
+        parent = np.where(parts.metallicities == metal)[0][0]
+        assert z == parts.redshift[parent], (
+            "A resampled particle has another particle's redshift"
+        )
+
+    # With a mask the particles left alone keep theirs too
+    mask = np.arange(n) % 2 == 0
+    new = parts.spatially_resample(
+        2, kernel=Kernel("cubic"), seed=1, mask=mask
+    )
+    assert new.redshift.shape == (n + mask.sum(),), (
+        f"Unexpected redshift shape after a masked resample: "
+        f"{new.redshift.shape}"
+    )
+    for z, metal in zip(new.redshift, new.metallicities):
+        parent = np.where(parts.metallicities == metal)[0][0]
+        assert z == parts.redshift[parent], (
+            "A particle has another particle's redshift after a masked "
+            "resample"
+        )
+
+
+@pytest.mark.parametrize("make", [_make_gas, _make_stars])
+def test_resample_keeps_single_redshift(make):
+    """Test a single redshift is passed through resampling untouched.
+
+    Args:
+        make (callable): The function making the Gas or Stars to resample.
+    """
+    new = make().spatially_resample(3, kernel=Kernel("cubic"), seed=1)
+    assert new.redshift == 0.1 and np.ndim(new.redshift) == 0, (
+        f"Expected a single redshift of 0.1 but got {new.redshift}"
+    )

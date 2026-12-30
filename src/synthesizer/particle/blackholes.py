@@ -124,8 +124,10 @@ class BlackHoles(Particles, BlackholesComponent):
                 models.
             metallicities (np.ndarray of float):
                 The metallicity of the region surrounding the/each black hole.
-            redshift (float):
-                The redshift/s of the black hole particles.
+            redshift (float/np.ndarray of float):
+                The redshift/s of the black hole particles. Either a single
+                redshift or one redshift per particle, each of which must be
+                finite and above 0.
             coordinates (np.ndarray of float):
                 The 3D positions of the particles.
             velocities (np.ndarray of float):

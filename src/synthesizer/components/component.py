@@ -37,7 +37,7 @@ from synthesizer.imaging.postprocess import (
     _postprocess_existing_line_maps,
 )
 from synthesizer.synth_warnings import deprecated
-from synthesizer.units import unit_is_compatible
+from synthesizer.units import convert_in_place, unit_is_compatible
 from synthesizer.utils.ascii_table import TableFormatter
 from synthesizer.utils.util_funcs import get_attr_unit_conversion
 
@@ -240,8 +240,9 @@ class Component(ABC):
                 The cosmology to use for the calculation.
 
         Returns:
-            unyt_quantity:
-                The luminosity distance of the component in kpc.
+            unyt_quantity/unyt_array:
+                The luminosity distance of the component in kpc, or of each
+                particle if the component has one redshift per particle.
         """
         # If we don't have a redshift then we can't calculate the
         # luminosity distance
@@ -255,6 +256,13 @@ class Component(ABC):
             raise exceptions.InconsistentArguments(
                 "The component must have a redshift set to calculate the "
                 "luminosity distance."
+            )
+
+        # With one redshift per particle (all above 0) each particle has its
+        # own distance
+        if np.ndim(self.redshift) != 0:
+            return convert_in_place(
+                get_luminosity_distance(cosmo, self.redshift), kpc
             )
 
         # At redshift > 0 we can calculate the luminosity distance explicitly
@@ -279,8 +287,9 @@ class Component(ABC):
                 The cosmology to use for the calculation.
 
         Returns:
-            unyt_quantity:
-                The angular diameter distance of the component in kpc.
+            unyt_quantity/unyt_array:
+                The angular diameter distance of the component in kpc, or of
+                each particle if the component has one redshift per particle.
         """
         # If we don't have a redshift then we can't calculate the
         # angular diameter distance
@@ -294,6 +303,13 @@ class Component(ABC):
             raise exceptions.InconsistentArguments(
                 "The component must have a redshift set to calculate the "
                 "angular diameter distance."
+            )
+
+        # With one redshift per particle (all above 0) each particle has its
+        # own distance
+        if np.ndim(self.redshift) != 0:
+            return convert_in_place(
+                get_angular_diameter_distance(cosmo, self.redshift), kpc
             )
 
         # At redshift > 0 we can calculate the angular diameter distance

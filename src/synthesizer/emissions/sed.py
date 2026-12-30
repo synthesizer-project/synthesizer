@@ -1418,7 +1418,16 @@ class Sed:
             InconsistentArguments
                 If a peculiar_velocity is passed for spectra that already
                 include particle velocity shifts (vel_shift=True).
+            UnimplementedFunctionality
+                If an array of redshifts is passed.
         """
+        # TODO: One redshift per spectrum needs a shared observed grid
+        if np.ndim(z) != 0:
+            raise exceptions.UnimplementedFunctionality(
+                "Observed spectra are not yet supported for an array of "
+                "redshifts."
+            )
+
         # Store the redshift for later use
         self.redshift = z
 

@@ -55,7 +55,16 @@ def _get_arcsec_per_kpc_at_z(cosmo, redshift):
         InconsistentArguments:
             If the redshift is negative or the cosmology returns a non-finite
             conversion factor.
+        UnimplementedFunctionality:
+            If an array of redshifts is passed.
     """
+    # TODO: One redshift per particle needs one factor per particle
+    if np.ndim(redshift) != 0:
+        raise exceptions.UnimplementedFunctionality(
+            "Converting between spatial and angular distances is not yet "
+            "supported for an array of redshifts."
+        )
+
     # Check that the redshift is non-negative
     if redshift < 0:
         raise exceptions.InconsistentArguments(

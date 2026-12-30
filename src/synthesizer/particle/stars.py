@@ -245,8 +245,10 @@ class Stars(Particles, StarsComponent):
                 The age of each stellar particle in yrs.
             metallicities (np.ndarray of float):
                 The metallicity of each stellar particle.
-            redshift (float):
-                The redshift/s of the stellar particles.
+            redshift (float/np.ndarray of float):
+                The redshift/s of the stellar particles. Either a single
+                redshift or one redshift per particle, each of which must be
+                finite and above 0.
             tau_v (np.ndarray of float):
                 V-band dust optical depth of each stellar particle.
             alpha_enhancement (np.ndarray of float):
@@ -562,8 +564,11 @@ class Stars(Particles, StarsComponent):
                 [self_softening_lengths, other_softening_lengths]
             )
 
-        # Handle the redshifts which must be the same
-        if self.redshift != other.redshift:
+        # Handle the redshifts which must be the same, unless either has one
+        # redshift per particle in which case the combination does too
+        if np.ndim(self.redshift) != 0 or np.ndim(other.redshift) != 0:
+            redshift = self._combine_redshifts(other)
+        elif self.redshift != other.redshift:
             raise exceptions.InconsistentAddition(
                 "Cannot add Stars objects with different redshifts"
             )
@@ -696,7 +701,10 @@ class Stars(Particles, StarsComponent):
 
         if self.redshift is not None:
             if isinstance(self.redshift, np.ndarray):
-                self.redshift = self.redshift[~pmask]
+                # The particle count is only updated below, so store the
+                # subset directly rather than through the redshift property
+                # (which would check it against the old count)
+                self.__dict__["redshift"] = self.redshift[~pmask]
         if self.smoothing_lengths is not None:
             if isinstance(self.smoothing_lengths, np.ndarray):
                 self.smoothing_lengths = self.smoothing_lengths[~pmask]
@@ -734,7 +742,19 @@ class Stars(Particles, StarsComponent):
             **kwargs (dict):
                 Additional keyword arguments to be passed to the SFH
                 object.
+
+        Raises:
+            UnimplementedFunctionality:
+                If the stars have one redshift per particle.
         """
+        # The replacement particles are binned in age and metallicity, not
+        # by parent particle, so they can't inherit a per particle redshift
+        if np.ndim(self.redshift) != 0:
+            raise exceptions.UnimplementedFunctionality(
+                "Replacing young stars with a parametric SFH is not "
+                "supported for Stars with one redshift per particle."
+            )
+
         if self.young_stars_parametrisation is not False:
             warn(
                 (

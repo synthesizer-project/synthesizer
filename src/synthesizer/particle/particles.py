@@ -105,8 +105,10 @@ class Particles:
                 The 3D velocities of the particles.
             masses (np.ndarray of float):
                 The mass of each particle.
-            redshift (float):
-                The redshift/s of the particles.
+            redshift (float/np.ndarray of float):
+                The redshift/s of the particles. Either a single redshift
+                for all particles or an array with one redshift per
+                particle, each of which must be finite and above 0.
             softening_lengths (float):
                 The physical gravitational softening length.
             nparticles (int):
@@ -120,6 +122,11 @@ class Particles:
                 The V band optical depth.
             name (str):
                 The name of the particle type.
+
+        Raises:
+            InconsistentArguments:
+                If an array of redshifts doesn't have one finite redshift
+                above 0 for each particle.
         """
         # Set phase space coordinates
         self.coordinates = coordinates
@@ -143,8 +150,12 @@ class Particles:
         # Set the particle masses
         self.masses = masses
 
-        # Set the redshift of the particles
-        self.redshift = redshift
+        # Set the redshift of the particles (checking an array of them). The
+        # number of particles isn't attached yet so the redshift property,
+        # which checks against it, can't be used here.
+        self.__dict__["redshift"] = self._validate_redshift(
+            redshift, nparticles
+        )
 
         # How many particles are there?
         self.nparticles = nparticles
@@ -169,6 +180,145 @@ class Particles:
         # Track names of any extra attributes set via **kwargs by subclasses.
         # Populated by _register_custom_attrs; used by spatially_resample.
         self._custom_attr_names = []
+
+    @property
+    def redshift(self):
+        """Return the redshift/s of the particles.
+
+        Returns:
+            float/np.ndarray of float:
+                The single redshift of all the particles, or the redshift of
+                each particle.
+
+        Raises:
+            AttributeError:
+                If the redshift has not been set yet.
+        """
+        # The redshift is stored under its own name in the instance
+        # dictionary, so everything that walks the attributes of a component
+        # (addition, splitting, tables) sees it as it always has
+        try:
+            return self.__dict__["redshift"]
+        except KeyError:
+            raise AttributeError(
+                f"{type(self).__name__} has no redshift set"
+            ) from None
+
+    @redshift.setter
+    def redshift(self, value):
+        """Set the redshift/s of the particles, checking an array of them.
+
+        A single redshift (or None) is stored as it is given. An array must
+        have one finite redshift above 0 for each of the component's current
+        particles (see _validate_redshift).
+
+        Args:
+            value (float/array-like, float):
+                The redshift/s of the particles.
+
+        Raises:
+            InconsistentArguments:
+                If an array of redshifts doesn't have one finite redshift
+                above 0 for each particle.
+        """
+        self.__dict__["redshift"] = self._validate_redshift(
+            value, self.nparticles
+        )
+
+    def _validate_redshift(self, redshift, nparticles):
+        """Check the redshift/s given for the particles.
+
+        A single redshift (or None) is returned exactly as it was given. An
+        array must hold one redshift per particle, each of them finite and
+        strictly positive: a particle at redshift 0 has no cosmological
+        distance, and the single redshift convention of placing the whole
+        component at 10 pc can't be applied to some particles and not
+        others.
+
+        A component with no particles can carry an empty array of redshifts,
+        there is then nothing to check.
+
+        Args:
+            redshift (float/array-like, float):
+                The redshift/s of the particles.
+            nparticles (int):
+                The number of particles.
+
+        Returns:
+            float/np.ndarray of float:
+                The single redshift as given, or the redshifts as an array
+                (not a copy if an array was given).
+
+        Raises:
+            InconsistentArguments:
+                If an array of redshifts doesn't have the shape
+                (nparticles,), or holds a redshift that is zero, negative
+                or not finite.
+        """
+        # A single redshift (or None) is stored as it was given
+        if np.ndim(redshift) == 0:
+            return redshift
+
+        # Make sure we have an array (lists and tuples are converted)
+        redshift = np.asarray(redshift)
+
+        # We need exactly one redshift for each particle
+        if redshift.shape != (nparticles,):
+            raise exceptions.InconsistentArguments(
+                "An array of redshifts must have one redshift per particle "
+                f"(got shape {redshift.shape} for {nparticles} particles)."
+            )
+
+        # Every redshift must be finite and above 0 (the comparisons are
+        # False for a NaN, which the minimum propagates)
+        if redshift.size > 0 and not (
+            redshift.min() > 0 and np.isfinite(redshift.max())
+        ):
+            raise exceptions.InconsistentArguments(
+                "An array of redshifts must only contain finite redshifts "
+                "above 0. Use a single redshift for particles at redshift 0."
+            )
+
+        return redshift
+
+    def _combine_redshifts(self, other):
+        """Combine the redshifts of two components when one has an array.
+
+        The combined component needs one redshift per particle, so a
+        component with a single redshift has it repeated for each of its
+        particles.
+
+        Args:
+            other (Particles):
+                The component being added to this one.
+
+        Returns:
+            np.ndarray of float:
+                The redshift of each particle, this component's first.
+
+        Raises:
+            InconsistentAddition:
+                If either component has no redshift.
+        """
+        redshifts = []
+        for component in (self, other):
+            # We can't invent redshifts for the particles of a component
+            # without one
+            if component.redshift is None:
+                raise exceptions.InconsistentAddition(
+                    "Cannot add a component with per particle redshifts to "
+                    "one with no redshift"
+                )
+
+            # Get one redshift for each of this component's particles
+            if np.ndim(component.redshift) == 0:
+                redshifts.append(
+                    np.full(component.nparticles, component.redshift)
+                )
+            else:
+                redshifts.append(component.redshift)
+
+        return np.concatenate(redshifts)
 
     def _register_custom_attrs(self, **kwargs):
         """Record the names of extra attributes added via ``**kwargs``.
@@ -248,8 +398,9 @@ class Particles:
             los_dists = ang_diam_dist + cent_coords[:, 2]
 
             # If we are at redshift 0.0 then we need to shift things to
-            # put the closest particle at 10 pc
-            if self.redshift == 0.0:
+            # put the closest particle at 10 pc (an array of redshifts never
+            # contains 0)
+            if np.ndim(self.redshift) == 0 and self.redshift == 0.0:
                 z_min = np.min(cent_coords[:, 2])
                 los_dists += np.abs(z_min) + 10 * pc
         else:
@@ -327,8 +478,9 @@ class Particles:
             los_dists = ang_diam_dist + cent_coords[:, 2]
 
             # If we are at redshift 0.0 then we need to shift things to
-            # put the closest particle at 10 pc
-            if self.redshift == 0.0:
+            # put the closest particle at 10 pc (an array of redshifts never
+            # contains 0)
+            if np.ndim(self.redshift) == 0 and self.redshift == 0.0:
                 z_min = np.min(cent_coords[:, 2])
                 los_dists += np.abs(z_min) + 10 * pc
         else:
@@ -508,8 +660,9 @@ class Particles:
         los_dists = ang_diam_dist + cent_coords[:, 2]
 
         # If we are at redshift 0.0 then we need to shift things to
-        # put the closest particle at 10 pc
-        if self.redshift == 0.0:
+        # put the closest particle at 10 pc (an array of redshifts never
+        # contains 0)
+        if np.ndim(self.redshift) == 0 and self.redshift == 0.0:
             z_min = np.min(cent_coords[:, 2])
             los_dists += np.abs(z_min) + 10 * pc
 

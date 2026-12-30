@@ -1058,7 +1058,18 @@ class LineCollection:
         Returns:
             flux (unyt_quantity):
                 Flux of the line in units of erg/s/cm2 by default.
+
+        Raises:
+            UnimplementedFunctionality:
+                If an array of redshifts is passed.
         """
+        # TODO: One redshift per line needs per line observed wavelengths
+        if np.ndim(z) != 0:
+            raise exceptions.UnimplementedFunctionality(
+                "Observed lines are not yet supported for an array of "
+                "redshifts."
+            )
+
         # If the redshift is 0 we can assume a distance of 10pc and ignore
         # the IGM
         if z == 0:
