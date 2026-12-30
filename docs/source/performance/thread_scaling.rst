@@ -66,6 +66,20 @@ Generating smoothed images from 10,000 stellar particles with varying thread cou
    :width: 75%
    :align: center
 
+Spectral Data Cube Scaling
+--------------------------
+
+Generating a smoothed spectral data cube (100 x 100 pixels) from 10,000 stellar particles with varying thread counts. Pass ``--type hist`` for a histogram cube.
+
+.. code-block:: bash
+
+    python spectral_cube_strong_scaling.py --basename exclusive_docs --nstars 10000 \
+        --max_threads=32 --average_over 10 --low_thresh 0.01 --type smoothed
+
+.. image:: https://raw.githubusercontent.com/synthesizer-project/synventory/main/profiling/thread_scaling/exclusive_docs_smoothed_data_cube_totThreads32_nstars10000.png
+   :width: 75%
+   :align: center
+
 Considerations
 --------------
 
@@ -79,7 +93,8 @@ Considerations
   
   - Spectra generation: Excellent scaling (compute-bound, minimal communication)
   - LOS column density: Good scaling (some spatial dependency)
-  - Imaging: Moderate scaling (depends on kernel complexity)
+  - Imaging: Good scaling (the image is cut into tiles so threads never share pixels; for small images the serial setup limits the total)
+  - Spectral data cubes: Good scaling with the NUMA interleave policy enabled, moderate without it (memory-bound, the particle spectra and the cube are each far bigger than the caches)
 
 - **Memory bandwidth**: Very high thread counts may be limited by memory bandwidth rather than compute
 
