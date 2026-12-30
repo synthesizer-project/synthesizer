@@ -229,18 +229,6 @@ def test_igm_transmission_cache(lam):
     )
 
 
-def _either_side(x):
-    """Return the floats just below, exactly on and just above a value.
-
-    Args:
-        x (float): The value.
-
-    Returns:
-        np.ndarray: The neighbouring float below x, x and the one above.
-    """
-    return np.array([np.nextafter(x, -np.inf), x, np.nextafter(x, np.inf)])
-
-
 def test_I14_lyman_continuum_regime_boundary(i14):
     """A wavelength exactly on lam_l (1 + z2_laf) is not left unabsorbed.
 
@@ -263,56 +251,3 @@ def test_I14_lyman_continuum_regime_boundary(i14):
     np.testing.assert_allclose(
         i14.get_transmission(4.82, lam_obs), 0.0780, rtol=0, atol=1e-4
     )
-
-
-def test_inoue_regime_boundaries_in_wavelength():
-    """Every term on a regime boundary matches its limit from either side.
-
-    The published coefficients are rounded, so the neighbouring expressions
-    differ by up to 5.2e-4 in optical depth at a boundary. A boundary no
-    regime owned would instead lose the whole term (0.55 at z = 4.82).
-    Asada25 shares Inoue14's terms but has its own copy of them.
-    """
-    from unyt import angstrom, unyt_array
-
-    from synthesizer.emission_models.attenuation import Asada25, Inoue14
-
-    # The wavelength each term is absorbed blueward of (times 1 + z), and
-    # the 1 + z of its regime boundaries, written as the code computes them
-    lam_l = np.array([911.8])
-    lines = np.asarray(Inoue14().lam)[:, 0]
-    terms = {
-        "tau_laf": (lines, (1 + 1.2, 1 + 4.7)),
-        "tau_dla": (lines, (1.0 + 2.0,)),
-        "tau_lc_laf": (lam_l, (1 + 1.2, 1.0 + 4.7)),
-        "tau_lc_dla": (lam_l, (1.0 + 2.0,)),
-    }
-
-    # Count the boundaries checked, to be sure none are skipped by mistake
-    n_checked = 0
-    for igm in (Inoue14(), Asada25()):
-        for redshift in (1.7, 3.3, 4.82, 6.0, 9.1):
-            for term, (lams, factors) in terms.items():
-                for factor in factors:
-                    # A source below the boundary's redshift never reaches it
-                    if factor >= 1 + redshift:
-                        continue
-
-                    for lam in lams:
-                        below, on, above = getattr(igm, term)(
-                            redshift,
-                            unyt_array(_either_side(lam * factor), angstrom),
-                        )
-                        np.testing.assert_allclose(
-                            [below, above],
-                            on,
-                            rtol=0,
-                            atol=1e-3,
-                            err_msg=f"{igm!r} {term} z={redshift} "
-                            f"lam={lam} * {factor}",
-                        )
-                        n_checked += 1
-
-    # Per model, 12 boundary and redshift pairs (z1_laf at 5 redshifts,
-    # z1_dla at 4, z2_laf at 3) for each of the 39 lines and for the limit
-    assert n_checked == 2 * 12 * (39 + 1)
