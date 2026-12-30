@@ -408,8 +408,11 @@ def _validate_centered_coordinates(cent_coords, *, warn_only=False):
 
     # Determine the tolerance for centering based on the span of the
     # coordinates to allow for relative precision in the centering check.
-    coord_min = cent_coords.min(axis=0)
-    coord_max = cent_coords.max(axis=0)
+    # (the extremes are found one axis at a time on the bare array, which is
+    # far quicker than reducing along the particles for lots of particles)
+    axes = np.asarray(cent_coords).reshape(cent_coords.shape[0], -1).T
+    coord_min = np.array([axis.min() for axis in axes])
+    coord_max = np.array([axis.max() for axis in axes])
     span = np.max(np.abs(coord_max - coord_min))
     tolerance = (
         span * _CENTERING_TOLERANCE if span != 0 else _CENTERING_TOLERANCE
@@ -418,15 +421,16 @@ def _validate_centered_coordinates(cent_coords, *, warn_only=False):
     # Coordinates should straddle zero (or sit very near zero) in every axis
     spans_zero = np.all(
         (coord_min <= tolerance) & (coord_max >= -tolerance)
-    ) or np.all(np.isclose(cent_coords, 0, atol=tolerance, rtol=0.0))
+    ) or np.all(np.isclose(axes, 0, atol=tolerance, rtol=0.0))
     centred = spans_zero
     if centred:
         return
 
     # Not centred, either warn or raise
+    units = getattr(cent_coords, "units", "")
     msg = (
         "Coordinates must be centered for imaging"
-        f" (got min={coord_min} and max={coord_max})."
+        f" (got min={coord_min} {units} and max={coord_max} {units})."
     )
     if warn_only:
         warn(msg)
@@ -527,8 +531,10 @@ def _standardize_imaging_units(
     elif fov.size == 1:
         fov = unyt_array((fov.value, fov.value), fov.units)
 
-    # Validate emitter has required attributes
-    if not hasattr(emitter, "centered_coordinates"):
+    # Validate emitter has required attributes (getting the centred
+    # coordinates once, centring them makes a copy every time we ask)
+    emitter_coords = getattr(emitter, "centered_coordinates", None)
+    if emitter_coords is None:
         raise exceptions.InconsistentArguments(
             "Emitter must have 'centered_coordinates' attribute. "
             f"Got {type(emitter).__name__} which does not have this attribute."
@@ -554,9 +560,8 @@ def _standardize_imaging_units(
             f"Cartesian (e.g., kpc) units. Got {resolution.units}."
         )
 
-    # Get emitter coordinates and optionally smoothing lengths
-    # Use centered coordinates which should already exist on the emitter
-    emitter_coords = emitter.centered_coordinates
+    # Get the smoothing lengths if we need them (we already have the
+    # centred coordinates from above)
     emitter_smls = (
         emitter.smoothing_lengths if include_smoothing_lengths else None
     )

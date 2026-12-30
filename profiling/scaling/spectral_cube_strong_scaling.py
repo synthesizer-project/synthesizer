@@ -159,8 +159,9 @@ def cube_strong_scaling(
         """Make the data cube, then free it.
 
         Giving the cube's memory back is not free (for a big cube it rivals
-        making a histogram cube), so we time it here rather than leave it
-        to go untimed when the cube is dropped.
+        making a histogram cube). The stars keep hold of their latest cube,
+        so left alone it would be freed, untimed, when the next call
+        replaces it. We drop it here instead, where the timers can see it.
 
         Args:
             **kwargs (dict):
@@ -178,8 +179,10 @@ def cube_strong_scaling(
             **kwargs,
         )
 
-        # Free it where the timers can see it
+        # Free it (the stars cache it too, so let go of both)
         with timer("Freeing the data cube"):
+            stars.data_cubes_lnu.clear()
+            stars.data_cubes_fnu.clear()
             del cube
 
     # Run the scaling test
