@@ -78,8 +78,6 @@ class SpectralCube(ImagingBase):
             A 3D array containing the data cube. (npix[0], npix[1], lam.size)
         units (unyt_quantity, float):
             The units of the data cube.
-        sed (Sed):
-            The Sed used to generate the data cube.
         quantity (str):
             The Sed attribute/quantity to sort into the data cube, i.e.
             "lnu", "llam", "luminosity", "fnu", "flam" or "flux".
@@ -123,8 +121,7 @@ class SpectralCube(ImagingBase):
         # Define an attribute to hold the units
         self.units = None
 
-        # Placeholders to store a pointer to the sed and quantity
-        self.sed = None
+        # Placeholder to store the quantity the cube holds
         self.quantity = None
 
     def cast(self, dtype):
@@ -382,9 +379,6 @@ class SpectralCube(ImagingBase):
 
         # Add the data cube arrays together
         new_cube.arr = self.arr + other.arr
-
-        # Add the attached seds
-        new_cube.sed = self.sed + other.sed
 
         # Set the quantity
         new_cube.quantity = self.quantity
@@ -653,9 +647,6 @@ class SpectralCube(ImagingBase):
         Returns:
             matplotlib.animation.FuncAnimation: The animation object.
         """
-        # Integrate the input Sed
-        sed = self.sed.sum()
-
         # Create the figure and axes
         fig, (ax1, ax2) = plt.subplots(
             2,
@@ -688,12 +679,8 @@ class SpectralCube(ImagingBase):
         )
         ax1.axis("off")
 
-        # Second subplot for the spectra
-        spectra = getattr(sed, self.quantity)
-        if self.quantity in ("lnu", "llam", "luminosity"):
-            ax2.semilogy(self.lam, spectra)
-        else:
-            ax2.semilogy(sed.obslam, spectra)
+        # Second subplot for the spectrum of the whole cube
+        ax2.semilogy(self.lam, self.arr.sum(axis=(0, 1)))
         (line,) = ax2.plot(
             [self.lam[0], self.lam[0]],
             ax2.get_ylim(),
@@ -702,7 +689,7 @@ class SpectralCube(ImagingBase):
 
         # Get units for labels
         x_units = str(self.lam.units)
-        y_units = str(spectra.units)
+        y_units = str(self.units)
         x_units = x_units.replace("/", r"\ / \ ").replace("*", " ")
         y_units = y_units.replace("/", r"\ / \ ").replace("*", " ")
 

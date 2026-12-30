@@ -666,7 +666,6 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
             )
             working_cube.arr = cube.arr.copy()
             working_cube.units = cube.units
-            working_cube.sed = cube.sed
             working_cube.quantity = cube.quantity
 
         # If requested, temporarily supersample before the PSF convolution
@@ -838,7 +837,6 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
                 lam=cube.lam,
             )
             working_cube.units = cube.units
-            working_cube.sed = cube.sed
             working_cube.quantity = cube.quantity
 
         # Add the noise and store it with the weight map

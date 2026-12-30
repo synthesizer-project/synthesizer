@@ -9,6 +9,11 @@
  * cache sized however many wavelengths there are. The weights are applied
  * whenever the list of them fills up, so it stays a fixed size however many
  * kernels reach a tile.
+ *
+ * The spectra need not be on the cube's wavelengths. If they aren't, each
+ * particle's spectrum is rebinned onto the block of cube wavelengths being
+ * applied just before it is added to its pixels, so the rebinned spectra
+ * never exist in full.
  *****************************************************************************/
 
 /* C includes. */
@@ -49,6 +54,29 @@
 #define MAX_TILE_WEIGHTS 262144
 
 /**
+ * @brief The weights rebinning spectra onto the cube's wavelengths.
+ *
+ * These are stored by cube wavelength: the weights of cube wavelength k are
+ * entries start[k] to start[k + 1], each multiplying the spectrum at the
+ * wavelength in in.
+ */
+struct rebinning {
+
+  /*! The first entry of each cube wavelength (nlam_out + 1 values, NULL if
+   * the spectra are already on the cube's wavelengths). */
+  const int *start;
+
+  /*! The wavelength of the spectra each entry draws from. */
+  const int *in;
+
+  /*! The weight of each entry. */
+  const double *weight;
+
+  /*! The number of cube wavelengths. */
+  int nlam_out;
+};
+
+/**
  * @brief The weight of one particle's kernel in one pixel of a tile.
  */
 struct kernel_weight {
@@ -66,47 +94,82 @@ struct kernel_weight {
 /**
  * @brief Add a tile's recorded kernel weights to the spectral cube.
  *
- * The weights are applied to one block of wavelengths at a time in a cache
- * sized buffer, which is then added to the cube.
+ * The weights are applied to one block of the cube's wavelengths at a time
+ * in a cache sized buffer, which is then added to the cube. If the spectra
+ * aren't on the cube's wavelengths, each particle's spectrum is rebinned
+ * onto the block first.
  *
  * @param weights The weights to apply.
  * @param tile The tile.
  * @param spectra The particle spectra (npart x nlam).
- * @param cube The spectral cube to populate (npix_x x npix_y x nlam).
+ * @param cube The spectral cube to populate (npix_x x npix_y x
+ *             rebin.nlam_out).
  * @param buf The thread's accumulation buffer (tile pixels x block).
- * @param nlam The number of wavelengths.
+ * @param rebinned The thread's buffer for a rebinned spectrum (block).
+ * @param nlam The number of wavelengths the spectra are on.
  * @param block The number of wavelengths applied at once.
  * @param npix_y The number of pixels along the y axis.
+ * @param rebin The weights rebinning the spectra onto the cube's
+ *              wavelengths.
  */
 template <typename SigReal>
 static void apply_tile_weights(const std::vector<kernel_weight> &weights,
                                const image_tile &tile, const SigReal *spectra,
                                SigReal *cube, std::vector<double> &buf,
-                               const int nlam, const int block,
-                               const int npix_y) {
+                               std::vector<double> &rebinned, const int nlam,
+                               const int block, const int npix_y,
+                               const rebinning &rebin) {
 
   /* Get the tile's size. */
   const int tile_height = tile.j_max - tile.j_min;
   const int tile_pix = (tile.i_max - tile.i_min) * tile_height;
 
-  /* Apply the weights one block of wavelengths at a time. */
-  for (int lam0 = 0; lam0 < nlam; lam0 += block) {
-    const int nb = std::min(block, nlam - lam0);
+  /* Apply the weights one block of the cube's wavelengths at a time. */
+  for (int lam0 = 0; lam0 < rebin.nlam_out; lam0 += block) {
+    const int nb = std::min(block, rebin.nlam_out - lam0);
 
     /* Accumulate this block for every weight. */
     std::fill(buf.begin(), buf.begin() + (size_t)tile_pix * nb, 0.0);
+    int last = -1;
     for (const kernel_weight &w : weights) {
-      const SigReal *spec = &spectra[(size_t)w.index * nlam + lam0];
+      const SigReal *spec = &spectra[(size_t)w.index * nlam];
       double *pix = &buf[(size_t)w.pix * nb];
+
+      /* Already on the cube's wavelengths? Then add the spectrum as it
+       * is. */
+      if (rebin.start == NULL) {
+        for (int k = 0; k < nb; k++) {
+          pix[k] += w.weight * static_cast<double>(spec[lam0 + k]);
+        }
+        continue;
+      }
+
+      /* A new particle? Then rebin its spectrum onto this block (a
+       * particle's weights are contiguous so this is done once for all
+       * its pixels). */
+      if (w.index != last) {
+        for (int k = 0; k < nb; k++) {
+          double sum = 0.0;
+          for (int e = rebin.start[lam0 + k]; e < rebin.start[lam0 + k + 1];
+               e++) {
+            sum += rebin.weight[e] * static_cast<double>(spec[rebin.in[e]]);
+          }
+          rebinned[k] = sum;
+        }
+        last = w.index;
+      }
+
+      /* Add the rebinned spectrum. */
       for (int k = 0; k < nb; k++) {
-        pix[k] += w.weight * static_cast<double>(spec[k]);
+        pix[k] += w.weight * rebinned[k];
       }
     }
 
     /* Add the block to the cube (no other tile touches these pixels). */
     for (int iii = tile.i_min; iii < tile.i_max; iii++) {
       for (int jjj = tile.j_min; jjj < tile.j_max; jjj++) {
-        SigReal *out = &cube[((size_t)iii * npix_y + jjj) * nlam + lam0];
+        SigReal *out =
+            &cube[((size_t)iii * npix_y + jjj) * rebin.nlam_out + lam0];
         const double *pix = &buf[(size_t)((iii - tile.i_min) * tile_height +
                                           (jjj - tile.j_min)) *
                                  nb];
@@ -211,24 +274,25 @@ static void record_tile_weights(const cell<GeomReal> *c,
  * @param threshold The threshold of the SPH kernel.
  * @param kdim The number of elements in the kernel.
  * @param norm_factor The normalisation conserving flux when truncating.
- * @param cube The spectral cube to populate (npix_x x npix_y x nlam).
- * @param nlam The number of wavelengths.
+ * @param cube The spectral cube to populate (npix_x x npix_y x
+ *             rebin.nlam_out).
+ * @param nlam The number of wavelengths the spectra are on.
  * @param root The root of the tree.
  * @param nthreads The number of threads to use.
+ * @param rebin The weights rebinning the spectra onto the cube's
+ *              wavelengths.
  */
 template <typename GeomReal, typename SigReal>
-static void populate_spectral_cube(const SigReal *spectra,
-                                   const double *kernel, const double res,
-                                   const int npix_x, const int npix_y,
-                                   const double threshold, const int kdim,
-                                   double norm_factor, SigReal *cube,
-                                   const int nlam, cell<GeomReal> *root,
-                                   const int nthreads) {
+static void populate_spectral_cube(
+    const SigReal *spectra, const double *kernel, const double res,
+    const int npix_x, const int npix_y, const double threshold, const int kdim,
+    double norm_factor, SigReal *cube, const int nlam, cell<GeomReal> *root,
+    const int nthreads, const rebinning &rebin) {
 
   tic("populate_spectral_cube");
 
-  /* Size the tiles for one block of wavelengths. */
-  const int block = std::min(nlam, WAVELENGTH_BLOCK);
+  /* Size the tiles for one block of the cube's wavelengths. */
+  const int block = std::min(rebin.nlam_out, WAVELENGTH_BLOCK);
   std::vector<image_tile> tiles =
       build_image_tiles(root, threshold, res, npix_x, npix_y, block, nthreads);
 
@@ -243,8 +307,10 @@ static void populate_spectral_cube(const SigReal *spectra,
 #pragma omp parallel num_threads(nthreads) if (nthreads > 1)
 #endif
   {
-    /* Each thread reuses one buffer and one weight list for all its tiles. */
+    /* Each thread reuses one buffer and one weight list for all its tiles
+     * (and one more buffer to rebin spectra in). */
     std::vector<double> buf(max_tile_pix * block);
+    std::vector<double> rebinned(block);
     std::vector<kernel_weight> weights;
 
 #ifdef WITH_OPENMP
@@ -255,8 +321,8 @@ static void populate_spectral_cube(const SigReal *spectra,
 
       /* Applying the weights adds them to the cube and empties the list. */
       auto flush = [&]() {
-        apply_tile_weights(weights, tile, spectra, cube, buf, nlam, block,
-                           npix_y);
+        apply_tile_weights(weights, tile, spectra, cube, buf, rebinned, nlam,
+                           block, npix_y, rebin);
         weights.clear();
       };
 
@@ -289,8 +355,16 @@ static void populate_spectral_cube(const SigReal *spectra,
  * @param npart: The number of particles.
  * @param threshold: The threshold of the SPH kernel.
  * @param kdim: The number of elements in the kernel.
- * @param nlam: The number of wavelengths.
+ * @param nlam: The number of wavelengths the spectra are on.
  * @param nthreads: The number of threads to use.
+ * @param np_rebin_start: The first rebinning weight of each of the cube's
+ *                        wavelengths (nlam_out + 1 int32 values, or None if
+ *                        the spectra are already on the cube's wavelengths).
+ * @param np_rebin_in: The wavelength of the spectra each rebinning weight
+ *                     draws from (int32).
+ * @param np_rebin_weight: The rebinning weights (float64).
+ * @param nlam_out: The number of wavelengths in the cube (nlam if not
+ *                  given).
  */
 PyObject *make_spectral_cube(PyObject *self, PyObject *args) {
 
@@ -304,14 +378,54 @@ PyObject *make_spectral_cube(PyObject *self, PyObject *args) {
 
   double res, threshold;
   int npix_x, npix_y, npart, kdim, nthreads, nlam;
+  int nlam_out = -1;
   PyArrayObject *np_spectra, *np_kernel;
   PyArrayObject *np_smoothing_lengths, *np_pos;
+  PyObject *np_rebin_start = Py_None, *np_rebin_in = Py_None;
+  PyObject *np_rebin_weight = Py_None;
 
-  if (!PyArg_ParseTuple(args, "OOOOdiiidiii", &np_spectra,
+  if (!PyArg_ParseTuple(args, "OOOOdiiidiii|OOOi", &np_spectra,
                         &np_smoothing_lengths, &np_pos, &np_kernel, &res,
                         &npix_x, &npix_y, &npart, &threshold, &kdim, &nlam,
-                        &nthreads))
+                        &nthreads, &np_rebin_start, &np_rebin_in,
+                        &np_rebin_weight, &nlam_out))
     return NULL;
+
+  /* Without rebinning the cube is on the spectra's wavelengths. */
+  rebinning rebin = {NULL, NULL, NULL, nlam};
+
+  /* Are we rebinning the spectra onto the cube's wavelengths? */
+  if (np_rebin_start != Py_None) {
+
+    /* The weights are indexed by 32 bit integers. */
+    PyArrayObject *np_start = (PyArrayObject *)np_rebin_start;
+    PyArrayObject *np_in = (PyArrayObject *)np_rebin_in;
+    if (!PyArray_Check(np_rebin_start) || !PyArray_Check(np_rebin_in) ||
+        !PyArray_Check(np_rebin_weight) ||
+        PyArray_TYPE(np_start) != NPY_INT32 ||
+        PyArray_TYPE(np_in) != NPY_INT32 ||
+        !PyArray_IS_C_CONTIGUOUS(np_start) ||
+        !PyArray_IS_C_CONTIGUOUS(np_in) || nlam_out < 0 ||
+        PyArray_SIZE(np_start) != nlam_out + 1) {
+      PyErr_SetString(PyExc_ValueError,
+                      "The rebinning weights need C-contiguous int32 arrays "
+                      "of their starts (one per wavelength of the cube, "
+                      "plus 1) and of the wavelengths of the spectra they "
+                      "draw from, along with the number of wavelengths in "
+                      "the cube.");
+      return NULL;
+    }
+
+    /* Attach the weights. */
+    rebin.start = (const int *)PyArray_DATA(np_start);
+    rebin.in = (const int *)PyArray_DATA(np_in);
+    rebin.weight =
+        extract_data<double>((PyArrayObject *)np_rebin_weight, "rebin_weight");
+    if (rebin.weight == NULL) {
+      return NULL;
+    }
+    rebin.nlam_out = nlam_out;
+  }
 
   /* The geometry arrays (positions and smoothing lengths) must share one
    * floating-point family; the spectra have their own independent family.
@@ -338,7 +452,7 @@ PyObject *make_spectral_cube(PyObject *self, PyObject *args) {
 
   /* Build the tree at the geometry dtype, allocate the cube at the spectra
    * dtype, and populate it. Accumulation happens in double internally. */
-  npy_intp np_cube_dims[3] = {npix_x, npix_y, nlam};
+  npy_intp np_cube_dims[3] = {npix_x, npix_y, rebin.nlam_out};
   PyObject *result = dispatch_float(geom_typenum, [&](auto g) -> PyObject * {
     return dispatch_float(sig_typenum, [&](auto s) -> PyObject * {
       using GeomReal = decltype(g);
@@ -382,7 +496,7 @@ PyObject *make_spectral_cube(PyObject *self, PyObject *args) {
       /* Populate the cube. */
       populate_spectral_cube<GeomReal, SigReal>(
           spectra, kernel, res, npix_x, npix_y, threshold, kdim, norm_factor,
-          cube, nlam, root, nthreads);
+          cube, nlam, root, nthreads, rebin);
 
       /* Cleanup the cell tree. */
       cleanup_cell_tree<GeomReal>(root);

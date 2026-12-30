@@ -16,6 +16,8 @@ user.
 from copy import deepcopy
 
 import numpy as np
+from scipy import sparse
+from spectres.spectral_resampling import make_bins
 from unyt import angstrom
 
 from synthesizer import exceptions
@@ -30,7 +32,11 @@ from synthesizer.imaging.image_generators import (
     _validate_centered_coordinates,
 )
 from synthesizer.kernel_functions import Kernel
-from synthesizer.units import convert_in_place, unit_is_compatible
+from synthesizer.units import (
+    convert_in_place,
+    get_quantity_unit,
+    unit_is_compatible,
+)
 from synthesizer.utils.operation_timers import timed, timer
 
 # The Sed quantities defined in the observer frame. Data cubes of these are
@@ -74,6 +80,161 @@ def _resample_sed_onto_ifu(sed, ifu, quantity):
     if observed:
         return sed.get_resampled_observed_sed(ifu.lam)
     return sed.get_resampled_sed(new_lam=ifu.lam)
+
+
+def _get_rebinning_weights(old_lam, new_lam):
+    """Get the weights rebinning spectra from one wavelength grid to another.
+
+    Each new bin holds the average of the spectra over the old bins it covers,
+    weighted by how much of the new bin each old bin covers. This conserves
+    the integral of the spectra and is what spectres does, but as a matrix it
+    can be applied to anything linear in the spectra (e.g. the pixels of a
+    spectral cube rather than every particle). New bins which stick out of
+    the old wavelength range are left empty (as with spectres' fill=0).
+
+    Args:
+        old_lam (np.ndarray):
+            The wavelengths the spectra are on.
+        new_lam (np.ndarray):
+            The wavelengths to rebin onto, in the same units.
+
+    Returns:
+        scipy.sparse.csr_matrix:
+            The (new_lam.size, old_lam.size) weights, such that
+            new_spectra = weights @ old_spectra.
+    """
+    # Get the edges of the old and new bins (exactly as spectres defines
+    # them)
+    old_edges, _ = make_bins(old_lam)
+    new_edges, new_widths = make_bins(new_lam)
+
+    # Which new bins lie wholly within the old wavelength range?
+    rows = np.flatnonzero(
+        (new_edges[:-1] >= old_edges[0]) & (new_edges[1:] <= old_edges[-1])
+    )
+
+    # Find the first and last old bin each of those new bins covers
+    start = np.searchsorted(old_edges, new_edges[rows], side="right") - 1
+    stop = np.searchsorted(old_edges, new_edges[rows + 1], side="left") - 1
+    counts = stop - start + 1
+
+    # Pair every new bin with each of the old bins it covers
+    row = np.repeat(rows, counts)
+    col = np.arange(counts.sum()) - np.repeat(
+        np.cumsum(counts) - counts - start, counts
+    )
+
+    # The weight of each pair is the fraction of the new bin the old bin
+    # covers
+    overlap = np.minimum(old_edges[col + 1], new_edges[row + 1])
+    overlap -= np.maximum(old_edges[col], new_edges[row])
+    overlap /= new_widths[row]
+
+    return sparse.csr_matrix(
+        (overlap, (row, col)), shape=(new_lam.size, old_lam.size)
+    )
+
+
+def _get_ifu_rebinning(sed, ifu, quantity):
+    """Get the spectra to make an IFU from and their rebinning weights.
+
+    The spectra of an Sed need not be on the IFU's wavelengths, and the
+    quantity the IFU holds need not be the one the Sed stores. Both are
+    linear in the stored spectra, so rather than converting the spectra of
+    every particle (or population) we return the stored spectra as they are
+    along with the weights taking them to the quantity on the IFU's
+    wavelengths, which can be applied to far fewer pixels instead.
+
+    Observer frame quantities (fnu, flux, flam) treat the IFU wavelengths as
+    observer frame wavelengths. All other quantities treat them as rest
+    frame wavelengths.
+
+    Args:
+        sed (Sed):
+            The Sed holding the spectra.
+        ifu (SpectralCube):
+            The spectral cube whose wavelengths to rebin onto.
+        quantity (str):
+            The Sed quantity the data cube will hold.
+
+    Returns:
+        tuple:
+            The stored spectra (np.ndarray, a view), the weights
+            (scipy.sparse.csr_matrix, or None if the spectra can be used as
+            they are) and the units of the quantity.
+
+    Raises:
+        MissingSpectraType:
+            If the Sed doesn't hold the spectra the quantity derives from.
+    """
+    # Which stored spectra does the quantity derive from, and what
+    # wavelengths are they on?
+    observed = quantity in _OBSERVER_FRAME_QUANTITIES
+    spectra = sed._fnu if observed else sed._lnu
+    old_lam = sed._obslam if observed else sed._lam
+
+    # Stop early if the Sed doesn't have them
+    if spectra is None:
+        raise exceptions.MissingSpectraType(
+            f"Can't make a data cube for {quantity}, the Sed has no fluxes. "
+            "Call get_fnu first."
+        )
+
+    # Put a flat spectrum of 1 through the Sed machinery to get the factor
+    # taking the stored spectra to the quantity at each IFU wavelength (and
+    # its units)
+    ones = np.ones(old_lam.size)
+    lnu_unit = get_quantity_unit(sed, "lnu")
+    if observed:
+        unit_sed = sed.from_observed(
+            sed.obslam,
+            ones * get_quantity_unit(sed, "fnu"),
+            sed.redshift,
+            rest_frame_lnu=ones * lnu_unit,
+        )
+    else:
+        unit_sed = type(sed)(sed.lam, ones * lnu_unit)
+    factor = getattr(_resample_sed_onto_ifu(unit_sed, ifu, quantity), quantity)
+
+    # Already the right quantity on the right wavelengths? Then the spectra
+    # can be used as they are
+    if (
+        quantity in ("lnu", "fnu")
+        and old_lam.shape == ifu._lam.shape
+        and np.all(old_lam == ifu._lam)
+    ):
+        return spectra, None, factor.units
+
+    # Otherwise, rebin onto the IFU wavelengths and convert in one go
+    weights = _get_rebinning_weights(old_lam, ifu._lam)
+    weights = sparse.csr_matrix(sparse.diags(factor.ndview) @ weights)
+
+    return spectra, weights, factor.units
+
+
+def _get_rebinning_arrays(weights):
+    """Unpack rebinning weights into the arrays the extension wants.
+
+    Args:
+        weights (scipy.sparse.csr_matrix):
+            The weights (or None if there's no rebinning to do).
+
+    Returns:
+        tuple:
+            The start of each new wavelength's weights (int32), the old
+            wavelength each weight draws from (int32) and the weights
+            (float64),
+            or 3 Nones if there's no rebinning to do.
+    """
+    # Nothing to rebin? Then tell the extension so
+    if weights is None:
+        return None, None, None
+
+    return (
+        weights.indptr.astype(np.int32, copy=False),
+        weights.indices.astype(np.int32, copy=False),
+        weights.data,
+    )
 
 
 def _combine_spectral_cubes(cubes, label, model_cache):
@@ -157,26 +318,13 @@ def _generate_ifu_particle_hist(
         SpectralCube: The histogram image.
     """
     with timer("_generate_ifu_particle_hist.setup"):
-        # Sample the spectra onto the wavelength grid
-        sed = _resample_sed_onto_ifu(sed, ifu, quantity)
+        # Get the spectra we will be sorting into the spectral cube, the
+        # weights rebinning them onto the IFU wavelengths (if they aren't on
+        # them already) and the units of the cube
+        spectra, rebin, ifu.units = _get_ifu_rebinning(sed, ifu, quantity)
 
-        # Store the Sed and quantity
-        ifu.sed = sed
+        # Store the quantity
         ifu.quantity = quantity
-
-        # Get the spectra we will be sorting into the spectral cube
-        spectra = getattr(sed, quantity, None)
-
-        # Stop early if the requested spectral quantity is unavailable
-        if spectra is None:
-            raise exceptions.MissingSpectraType(
-                f"Can't make an image for {quantity},"
-                " it does not exist in the Sed."
-            )
-
-        # Strip off and store the units on the spectra for later
-        ifu.units = spectra.units
-        spectra = spectra.ndview
 
         # Ensure the spectra is 2D with a spectra per particle
 
@@ -244,6 +392,8 @@ def _generate_ifu_particle_hist(
         kernel.size,
         sed.nlam,
         nthreads,
+        *_get_rebinning_arrays(rebin),
+        ifu.lam.size,
     )
 
     return ifu
@@ -299,28 +449,16 @@ def _generate_ifu_particle_smoothed(
         )
 
     with timer("_generate_ifu_particle_smoothed.setup"):
-        # Sample the spectra onto the wavelength grid
-        sed = _resample_sed_onto_ifu(sed, ifu, quantity)
+        # Get the spectra we will be sorting into the spectral cube, the
+        # weights rebinning them onto the IFU wavelengths (if they aren't on
+        # them already) and the units of the cube
+        spectra, rebin, ifu.units = _get_ifu_rebinning(sed, ifu, quantity)
 
-        # Store the Sed and quantity
-        ifu.sed = sed
+        # Store the quantity
         ifu.quantity = quantity
-
-        # Get the spectra we will be sorting into the spectral cube
-        spectra = getattr(sed, quantity, None)
-
-        # Stop early if the requested spectral quantity is unavailable
-        if spectra is None:
-            raise exceptions.MissingSpectraType(
-                f"Can't make an image for {quantity},"
-                " it does not exist in the Sed."
-            )
-
-        # Strip off and store the units on the spectra for later
-        ifu.units = spectra.units
         # TODO: Rethink IFU path to avoid contiguous conversion.
         # Consider an IFU-specific backend that consumes native layout.
-        spectra = np.ascontiguousarray(spectra.ndview)
+        spectra = np.ascontiguousarray(spectra)
 
         # Ensure the spectra is 2D with a spectra per particle
 
@@ -400,6 +538,8 @@ def _generate_ifu_particle_smoothed(
         kernel_arr.size,
         sed.nlam,
         nthreads,
+        *_get_rebinning_arrays(rebin),
+        ifu.lam.size,
     )
 
     return ifu
@@ -444,26 +584,13 @@ def _generate_ifu_parametric_smoothed(
         # Avoid cyclic imports
         from synthesizer.parametric.morphology import PopulationMorphology
 
-        # Sample the spectra onto the wavelength grid
-        sed = _resample_sed_onto_ifu(sed, ifu, quantity)
+        # Get the spectra we will be sorting into the spectral cube, the
+        # weights rebinning them onto the IFU wavelengths (if they aren't on
+        # them already) and the units of the cube
+        spectra, rebin, ifu.units = _get_ifu_rebinning(sed, ifu, quantity)
 
-        # Store the Sed and quantity
-        ifu.sed = sed
+        # Store the quantity
         ifu.quantity = quantity
-
-        # Get the spectra we will be sorting into the spectral cube
-        spectra = getattr(sed, quantity, None)
-
-        # Stop early if the requested spectral quantity is unavailable
-        if spectra is None:
-            raise exceptions.MissingSpectraType(
-                f"Can't make an image for {quantity},"
-                " it does not exist in the Sed."
-            )
-
-        # Strip off and store the units on the spectra for later
-        ifu.units = spectra.units
-        spectra = np.ascontiguousarray(spectra.ndview)
 
         # Get the profile of each population in the image's units
         profiles = _get_image_profiles(morphology, ifu.resolution)
@@ -479,6 +606,12 @@ def _generate_ifu_parametric_smoothed(
         ):
             spectra = spectra.sum(axis=0)
         spectra = spectra.reshape(-1, sed.nlam)
+
+        # There are few populations, so rebin their spectra onto the IFU
+        # wavelengths here and now
+        if rebin is not None:
+            spectra = (rebin @ spectra.T).T
+        spectra = np.ascontiguousarray(spectra)
 
         # Reject spectra that do not match the morphology's populations
         if spectra.shape[0] != npop:

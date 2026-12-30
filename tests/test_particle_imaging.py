@@ -520,17 +520,15 @@ class TestSpectralCube:
         assert np.sum(basic_cube.cube) >= 0
 
     @pytest.mark.parametrize(
-        "quantity, cube_lam, frame_lam",
+        "quantity, cube_lam",
         [
             # Observer frame cubes see the emission at 10000-12000 A
-            ("fnu", np.arange(9000.0, 13001.0, 10.0), "obslam"),
+            ("fnu", np.arange(9000.0, 13001.0, 10.0)),
             # Rest frame cubes see the emission at 5000-6000 A
-            ("lnu", np.arange(4000.0, 7001.0, 10.0), "lam"),
+            ("lnu", np.arange(4000.0, 7001.0, 10.0)),
         ],
     )
-    def test_generate_data_cube_hist_frame(
-        self, quantity, cube_lam, frame_lam
-    ):
+    def test_generate_data_cube_hist_frame(self, quantity, cube_lam):
         """Test data cubes resample in the frame of their quantity.
 
         Particles emitting only between 5000 and 6000 A in the rest frame are
@@ -555,9 +553,7 @@ class TestSpectralCube:
         )
         cube.generate_data_cube_hist(sed, coords, quantity=quantity)
 
-        # The cube's wavelengths are the resampled Sed's wavelengths in the
-        # quantity's frame, and the emission lands in the cube
-        np.testing.assert_allclose(getattr(cube.sed, frame_lam), cube.lam)
+        # The emission lands in the cube in the quantity's frame
         assert np.sum(cube.arr) > 0
 
     def test_get_data_cube_hist_delegates(self, basic_cube):
@@ -2584,3 +2580,113 @@ def test_spectral_cube_backend_matches_image_backend(nlam):
         rtol=1e-12,
         atol=0,
     )
+
+
+@pytest.mark.parametrize(
+    "new_lam",
+    [
+        # Coarser than the spectra, finer than them and sticking out of them
+        np.linspace(1200.0, 9000.0, 37),
+        np.linspace(1200.0, 9000.0, 3000),
+        np.geomspace(500.0, 20000.0, 200),
+    ],
+    ids=("coarser", "finer", "out_of_range"),
+)
+def test_rebinning_weights_match_spectres(new_lam):
+    """Test the rebinning weights do exactly what spectres does.
+
+    Args:
+        new_lam (np.ndarray): The wavelengths to rebin onto.
+    """
+    from spectres import spectres
+
+    from synthesizer.imaging.data_cube_generators import (
+        _get_rebinning_weights,
+    )
+
+    # Some spectra on unevenly spaced wavelengths
+    rng = np.random.default_rng(7)
+    old_lam = np.sort(rng.uniform(1000.0, 10000.0, 500))
+    spectra = rng.uniform(0, 1, (4, old_lam.size))
+
+    # The weights should give what spectres gives
+    weights = _get_rebinning_weights(old_lam, new_lam)
+    np.testing.assert_allclose(
+        (weights @ spectra.T).T,
+        spectres(new_lam, old_lam, spectra, fill=0, verbose=False),
+        rtol=1e-12,
+        atol=1e-14,
+    )
+
+
+@pytest.mark.parametrize("cube_type", ["smoothed", "hist"])
+@pytest.mark.parametrize("quantity", ["lnu", "luminosity", "fnu", "flam"])
+def test_data_cube_rebins_spectra_in_backend(cube_type, quantity):
+    """Test a cube rebinned in the backend matches rebinning the Sed first.
+
+    Spectra already on the cube's wavelengths go into the cube as they are,
+    so resampling the Sed onto them beforehand gives the cube to compare to.
+
+    Args:
+        cube_type (str): The type of data cube (smoothed or hist).
+        quantity (str): The Sed quantity the data cube holds.
+    """
+    from astropy.cosmology import Planck18
+
+    from synthesizer.emissions.sed import Sed
+    from synthesizer.imaging.data_cube_generators import (
+        _OBSERVER_FRAME_QUANTITIES,
+    )
+
+    # Some particles with spectra on a fine wavelength grid, observed at z=1
+    rng = np.random.default_rng(11)
+    npart = 50
+    lam = np.linspace(1000.0, 30000.0, 2000) * angstrom
+    lnu = rng.uniform(1e27, 1e28, (npart, lam.size)) * erg / s / Hz
+    sed = Sed(lam=lam, lnu=lnu)
+    sed.get_fnu(Planck18, 1.0)
+    coords = unyt_array(rng.normal(0, 1, (npart, 3)), kpc)
+    smls = unyt_array(rng.uniform(0.3, 1.0, npart), kpc)
+
+    def make_cube(cube_sed):
+        """Make the data cube of an Sed on the coarse cube wavelengths.
+
+        Args:
+            cube_sed (Sed): The Sed to make the data cube from.
+
+        Returns:
+            SpectralCube: The data cube.
+        """
+        cube = SpectralCube(
+            resolution=0.25 * kpc,
+            fov=8.0 * kpc,
+            lam=np.linspace(5000.0, 20000.0, 150) * angstrom,
+        )
+        if cube_type == "hist":
+            cube.generate_data_cube_hist(cube_sed, coords, quantity=quantity)
+        else:
+            cube.generate_data_cube_smoothed(
+                cube_sed,
+                coords,
+                smoothing_lengths=smls,
+                kernel=Kernel().get_kernel(),
+                quantity=quantity,
+                nthreads=2,
+            )
+        return cube
+
+    # Make the cube from the fine spectra, rebinning them in the backend
+    cube = make_cube(sed)
+
+    # And again from spectra put on the cube's wavelengths first
+    if quantity in _OBSERVER_FRAME_QUANTITIES:
+        resampled = sed.get_resampled_observed_sed(cube.lam)
+    else:
+        resampled = sed.get_resampled_sed(new_lam=cube.lam)
+    expected = make_cube(resampled)
+
+    # They should be the same cube
+    assert cube.arr.shape == (32, 32, 150)
+    assert cube.units == expected.units
+    assert np.sum(expected.arr) > 0
+    np.testing.assert_allclose(cube.arr, expected.arr, rtol=1e-10)
