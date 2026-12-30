@@ -752,6 +752,59 @@ class TestFilterCollectionOperations:
         # The two grids must be the same array
         assert np.array_equal(filled._lam, unfilled._lam)
 
+    def test_merged_grid_has_no_non_positive_padding(self):
+        """Test padding a coarse grid never yields non-positive wavelengths.
+
+        A coarse grid starting within 10 steps of zero would be padded to
+        zero and below. Those padded samples must be dropped while all of
+        the filter's own samples and the padding above them are kept.
+        """
+        # Define a filter on a coarse grid whose padding would cross zero
+        lam = np.linspace(1000, 11000, 11)
+        filt = Filter(
+            "generic/coarse",
+            transmission=np.ones(lam.size),
+            new_lam=unyt_array(lam, angstrom),
+        )
+
+        # Derive the collection's grid from the filter
+        fc = FilterCollection(filters=[filt])
+
+        # All wavelengths are positive
+        assert fc._lam.min() > 0
+
+        # The filter's own samples are all kept
+        assert np.all(np.isin(lam, fc._lam))
+
+        # Only the 10 padding samples at or below zero were dropped (10
+        # remain above the filter)
+        assert fc._lam.size == lam.size + 10
+        assert fc._lam.max() == 21000
+
+    def test_merged_grid_keeps_positive_padding(self):
+        """Test a grid whose padding stays positive is left untouched.
+
+        On a fine grid the 10 padding samples either side of the filter are
+        all positive so every one of them must be kept.
+        """
+        # Define a filter on a fine grid well away from zero
+        lam = np.linspace(1000, 20000, 10000)
+        trans = (np.abs(lam - 5000) < 100).astype(float)
+        filt = Filter(
+            "generic/fine",
+            transmission=trans,
+            new_lam=unyt_array(lam, angstrom),
+        )
+
+        # Derive the collection's grid from the filter
+        fc = FilterCollection(filters=[filt])
+
+        # The grid is the non-zero samples plus 10 grid samples either side
+        first = np.argmax(trans > 0) - 10
+        last = first + int((trans > 0).sum()) + 20
+        assert fc._lam.size == last - first
+        assert np.allclose(fc._lam, lam[first:last], rtol=1e-12, atol=0)
+
     def test_plot_transmission_curves(self, lam_linear):
         """Test plot_transmission_curves method."""
         tophat_dict = {

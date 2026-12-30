@@ -900,6 +900,10 @@ class FilterCollection:
             for _ in range(10):
                 lam = np.insert(lam, 0, lam[0] - (lam[1] - lam[0]))
                 lam = np.append(lam, lam[-1] + (lam[-1] - lam[-2]))
+
+            # Drop any padding that fell at or below zero wavelength
+            if lam[0] <= 0:
+                lam = lam[lam > 0]
             arrays[i] = lam
 
         # Combine everything together in order
