@@ -21,6 +21,7 @@ from synthesizer.units import (
     deepcopy_with_shared_units,
     unit_is_compatible,
 )
+from synthesizer.utils.util_funcs import get_attr_unit_conversion
 
 # To catch overflows in the number of pixels we use the absolute maximum
 # representable by a 32-bit integer. This is not a reasonable number of
@@ -142,7 +143,17 @@ class ImagingBase(ABC):
         """
         # Compute how many pixels fall in the FOV, validating before casting
         # to avoid float-to-int overflow for pathological angular conversions.
-        npix = np.asarray(np.round(self.fov / self.resolution + 1e-10))
+        # (this is done on the bare values, unyt's arithmetic costs more than
+        # everything else we do setting up an image put together)
+        fov, resolution = self.fov, self.resolution
+        npix = np.asarray(
+            np.round(
+                fov.ndview
+                * get_attr_unit_conversion(fov.units, resolution.units)
+                / resolution.ndview
+                + 1e-10
+            )
+        )
         if npix.size == 1:
             npix = np.array((npix.item(), npix.item()))
 
