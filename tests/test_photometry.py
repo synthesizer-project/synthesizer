@@ -2,9 +2,10 @@
 
 import numpy as np
 import pytest
-from unyt import Hz, angstrom, c, erg, nJy, s
+from unyt import Hz, angstrom, c, erg, nJy, s, unyt_array
 
 from synthesizer import exceptions
+from synthesizer.emissions import Sed
 from synthesizer.instruments import FilterCollection
 from synthesizer.photometry import PhotometryCollection
 
@@ -261,6 +262,223 @@ def test_apply_filters_casts_lam_nu_to_input_dtype():
     )
     assert result.dtype == np.float32
     assert result.shape == (3, 2)
+
+
+# The sample ranges with non-zero transmission in the filter edge tests, as
+# (first, one past last) indices on a grid with _EDGE_NLAM samples
+_EDGE_NLAM = 12
+_EDGE_SUPPORTS = {
+    "interior": (4, 7),
+    "interior_odd_start": (3, 8),
+    "touches_first": (0, 3),
+    "touches_last": (_EDGE_NLAM - 3, _EDGE_NLAM),
+    "whole_grid": (0, _EDGE_NLAM),
+    "single": (5, 6),
+    "single_first": (0, 1),
+    "single_last": (_EDGE_NLAM - 1, _EDGE_NLAM),
+}
+
+
+def _make_edge_filters():
+    """Create filters whose transmission is non-zero on known samples.
+
+    Returns:
+        tuple:
+            The FilterCollection (one filter per entry of _EDGE_SUPPORTS),
+            the wavelength grid (unyt_array, angstrom) and the frequency grid
+            (unyt_array, Hz).
+    """
+    # Define a coarse grid so the intervals either side of a filter's
+    # non-zero samples carry a large share of the integral
+    lam_vals = np.linspace(1000.0, 2000.0, _EDGE_NLAM)
+    lam = unyt_array(lam_vals, "angstrom")
+
+    # The matching frequency grid (c is in m/s, hence the 1e10)
+    nu = unyt_array(c.value * 1e10 / lam_vals, "Hz")
+
+    # Build a transmission curve per support with a slope across it so the
+    # curves aren't symmetric
+    generic_dict = {}
+    for name, (first, last) in _EDGE_SUPPORTS.items():
+        transmission = np.zeros(_EDGE_NLAM)
+        transmission[first:last] = np.linspace(0.4, 1.0, _EDGE_NLAM)[
+            first:last
+        ]
+        generic_dict[f"generic/{name}"] = transmission
+
+    return FilterCollection(generic_dict=generic_dict, new_lam=lam), lam, nu
+
+
+def _whole_grid_integral(xs, ys, method):
+    """Integrate over every sample of the grid along the final axis.
+
+    Args:
+        xs (np.ndarray):
+            The integration grid.
+        ys (np.ndarray):
+            The integrand, with the grid on the final axis.
+        method (str):
+            Either "trapz" or "simps". The latter is the equal spacing
+            Simpson's rule with a trapezium on a left over final interval,
+            as used by the batched photometry kernel.
+
+    Returns:
+        np.ndarray:
+            The integral, with shape ``ys.shape[:-1]``.
+    """
+    # The trapezium rule is exactly numpy's
+    if method == "trapz":
+        return np.trapezoid(ys, xs, axis=-1)
+
+    # Sum Simpson's rule over each pair of intervals
+    total = np.zeros(ys.shape[:-1])
+    for k in range(0, xs.shape[0] - 2, 2):
+        total += (
+            (xs[k + 2] - xs[k])
+            * (ys[..., k] + 4.0 * ys[..., k + 1] + ys[..., k + 2])
+            / 6.0
+        )
+
+    # Finish an odd number of intervals with a trapezium
+    if (xs.shape[0] - 1) % 2 != 0:
+        total += 0.5 * (xs[-1] - xs[-2]) * (ys[..., -1] + ys[..., -2])
+
+    return total
+
+
+@pytest.mark.parametrize("shape", [(), (4,), (2, 3)])
+@pytest.mark.parametrize("nthreads", [1, 2])
+def test_apply_filters_matches_apply_filter_at_filter_edges(shape, nthreads):
+    """Batched photometry should include the intervals at a filter's edges.
+
+    The transmission rises from zero over the interval before a filter's
+    first non-zero sample and falls to zero over the interval after its last.
+    Both intervals belong in the integral, so the batched path must equal
+    Filter.apply_filter and a plain trapezium over the whole grid.
+
+    Args:
+        shape (tuple):
+            The leading shape of the spectra array.
+        nthreads (int):
+            The number of threads to integrate with.
+    """
+    filters, _, nu = _make_edge_filters()
+
+    # Make spectra with structure on every sample so a dropped interval
+    # changes the result
+    rng = np.random.default_rng(42)
+    spectra = rng.uniform(0.1, 100.0, shape + (_EDGE_NLAM,))
+
+    # Apply every filter in a single batched call
+    batched = filters.apply_filters(
+        spectra,
+        nu=nu.value,
+        nthreads=nthreads,
+        integration_method="trapz",
+    )
+
+    for i, code in enumerate(filters.filter_codes):
+        # Compare to the same filter applied on its own
+        single = filters.filters[code].apply_filter(
+            spectra,
+            nu=nu,
+            integration_method="trapz",
+        )
+        np.testing.assert_allclose(batched[i], single, rtol=1e-12)
+
+        # Compare to a plain trapezium over the whole grid
+        weights = filters.filters[code].t / nu.value
+        expected = np.trapezoid(spectra * weights, nu.value) / np.trapezoid(
+            weights, nu.value
+        )
+        np.testing.assert_allclose(batched[i], expected, rtol=1e-12)
+
+
+@pytest.mark.parametrize("method", ["trapz", "simps"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("nthreads", [1, 2])
+def test_apply_filters_equals_whole_grid_integral(method, dtype, nthreads):
+    """Restricting to a filter's support should not change the integral.
+
+    The batched kernel only visits the samples between each filter's start
+    and end indices. For every method and precision this must give the same
+    answer as integrating the same weights over every sample of the grid.
+
+    Args:
+        method (str):
+            The integration method.
+        dtype (type):
+            The floating point precision of the spectra and grid.
+        nthreads (int):
+            The number of threads to integrate with.
+    """
+    filters, _, nu = _make_edge_filters()
+    xs = np.ascontiguousarray(nu.value, dtype=dtype)
+
+    # Make spectra with structure on every sample so a dropped interval
+    # changes the result
+    rng = np.random.default_rng(42)
+    spectra = np.ascontiguousarray(
+        rng.uniform(0.1, 100.0, (2, 3, _EDGE_NLAM)), dtype=dtype
+    )
+
+    # Apply every filter in a single batched call
+    batched = filters.apply_filters(
+        spectra,
+        nu=xs,
+        nthreads=nthreads,
+        integration_method=method,
+        out_dtype=np.float64,
+    )
+
+    # Get the weights the kernel integrated (in double precision so the
+    # reference doesn't lose precision of its own)
+    weights = filters._get_batched_weights(xs, space="nu", method=method)[0]
+    weights = weights.astype(np.float64)
+    xs = xs.astype(np.float64)
+    spectra = spectra.astype(np.float64)
+
+    # Float32 results carry single precision rounding
+    rtol = 1e-12 if dtype == np.float64 else 1e-5
+
+    for i in range(filters.nfilters):
+        # A filter can lose all its transmission on a float32 grid, in which
+        # case there is nothing to compare
+        denominator = _whole_grid_integral(xs, weights[i], method)
+        if denominator == 0:
+            continue
+
+        # Integrate the weighted spectra over every sample
+        expected = (
+            _whole_grid_integral(xs, spectra * weights[i], method)
+            / denominator
+        )
+        np.testing.assert_allclose(batched[i], expected, rtol=rtol)
+
+
+def test_get_photo_lnu_includes_filter_edges():
+    """Sed photometry should include the intervals at a filter's edges.
+
+    A spike on a filter's last non-zero sample contributes through the
+    interval beyond that sample too, so Sed.get_photo_lnu must agree with
+    Filter.apply_filter.
+    """
+    filters, lam, _ = _make_edge_filters()
+
+    # A flat spectrum with a spike on the interior filter's last sample
+    lnu = np.ones(_EDGE_NLAM)
+    lnu[_EDGE_SUPPORTS["interior"][1] - 1] = 100.0
+    sed = Sed(lam, unyt_array(lnu, "erg/s/Hz"))
+
+    # Get the photometry through the collection and the filter on its own
+    photo = sed.get_photo_lnu(filters)
+    single = filters.filters["generic/interior"].apply_filter(
+        sed.lnu, nu=sed.nu
+    )
+
+    np.testing.assert_allclose(
+        photo["generic/interior"].value, single, rtol=1e-12
+    )
 
 
 def test_photometry_collection_addition():
