@@ -1417,7 +1417,16 @@ class Sed:
                 "and are on a shared observed wavelength grid."
             )
 
-    def _get_fnu_per_row(self, cosmo, z, nthreads, out_dtype, z_range):
+    def _get_fnu_per_row(
+        self,
+        cosmo,
+        z,
+        nthreads,
+        out_dtype,
+        z_range,
+        igm=None,
+        emitter=None,
+    ):
         """Calculate the observed spectra with one redshift per spectrum.
 
         Every spectrum is redshifted and rebinned onto one shared observed
@@ -1427,6 +1436,12 @@ class Sed:
         edges lie midway to its neighbours in frequency (see
         get_inverse_lam_bin_edges), so the rebin conserves the trapezium
         rule integral of each spectrum over frequency.
+
+        An IGM model attenuates each spectrum with the transmission at its
+        own redshift, applied on the rest frame wavelengths before the
+        rebin. The transmissions are computed a block of spectra at a time
+        (see IGMBase.get_transmission_batch), so only a block's worth is
+        ever held.
 
         Args:
             cosmo (astropy.cosmology):
@@ -1442,6 +1457,12 @@ class Sed:
             z_range (tuple of float):
                 The (lowest, highest) redshift the shared grid should hold.
                 If None the range of z is used.
+            igm (IGMBase):
+                The IGM model (a class or an instance), or None for no IGM
+                absorption.
+            emitter (Galaxy/Stars/BlackHoles):
+                The emitter of the spectra, which the IGM looks for its
+                parameters on before falling back to its own.
 
         Returns:
             fnu (unyt_array)
@@ -1519,17 +1540,61 @@ class Sed:
         ):
             self._fnu = np.empty(fnu_shape, dtype=fnu_dtype)
 
-        # Call the threaded C++ function to redshift and rebin each spectrum
-        compute_fnu_per_row(
-            self._lnu.reshape(-1, self._lam.size),
-            get_inverse_lam_bin_edges(self._lam),
-            get_inverse_lam_bin_edges(self._obslam),
-            shifts,
-            factors,
-            nthreads,
-            self._fnu.reshape(-1, self._obslam.size),
-            fnu_dtype,
-        )
+        # Get the spectra and fluxes as rows and the bin edges of both grids
+        lnu = self._lnu.reshape(-1, self._lam.size)
+        fnu = self._fnu.reshape(-1, self._obslam.size)
+        src_inv_edges = get_inverse_lam_bin_edges(self._lam)
+        tgt_inv_edges = get_inverse_lam_bin_edges(self._obslam)
+        nrows = lnu.shape[0]
+
+        # Without an IGM every spectrum is done in one call. With one the
+        # transmissions are computed a block of spectra at a time, so we
+        # never hold a transmission for every element of the spectra
+        block = nrows
+        if igm is not None:
+            block = 256
+
+            # Support both class references and instantiated objects
+            if callable(igm):
+                igm = igm()
+
+            # Without tables each transmission is computed from scratch
+            if getattr(igm, "_tables", None) is None:
+                warn(
+                    f"{igm!r} is not tabulated, so the transmission of each "
+                    f"of the {nrows} spectra is computed exactly, which is "
+                    "slow. Tabulate it on the rest frame wavelengths first "
+                    "(e.g. igm.tabulate(sed.lam))."
+                )
+
+        # Loop over the blocks of spectra
+        for start in range(0, nrows, block):
+            stop = min(start + block, nrows)
+
+            # Get the transmission of each spectrum in this block at its
+            # own redshift, on the rest frame wavelengths
+            transmission = None
+            if igm is not None:
+                transmission = igm.get_transmission_batch(
+                    z.reshape(-1)[start:stop],
+                    self.lam,
+                    emitter,
+                    nthreads=nthreads,
+                )
+
+            # Call the threaded C++ function to redshift, attenuate and
+            # rebin each spectrum
+            compute_fnu_per_row(
+                lnu[start:stop],
+                src_inv_edges,
+                tgt_inv_edges,
+                shifts[start:stop],
+                factors[start:stop],
+                nthreads,
+                fnu[start:stop],
+                fnu_dtype,
+                transmission,
+            )
 
         # Return the fnu with units, without making a copy
         return self.fnu
@@ -1563,7 +1628,12 @@ class Sed:
         integral of each spectrum over frequency. An array of equal
         redshifts therefore does not exactly reproduce the result for a
         single redshift: sharp features (e.g. emission lines stored in one
-        element) are spread over up to two elements.
+        element) are spread over up to two elements. An IGM model attenuates
+        each spectrum with the transmission at its own redshift before the
+        rebin. This needs a transmission per spectrum, so the model should
+        be tabulated on the rest frame wavelengths first (see
+        IGMBase.tabulate, whose dz sets the accuracy); an untabulated model
+        warns and computes each transmission exactly, which is much slower.
 
         NOTE: if a redshift of 0 is passed the flux return will be calculated
         assuming a distance of 10 pc omitting IGM (and any peculiar velocity)
@@ -1610,21 +1680,19 @@ class Sed:
                 positive or falls outside z_range, or if z_range is passed
                 with a single redshift.
             UnimplementedFunctionality
-                If an array of redshifts is passed with an IGM model or a
-                peculiar velocity.
+                If an array of redshifts is passed with a peculiar velocity.
         """
         # With one redshift per spectrum everything is rebinned onto a
         # shared observed wavelength grid
         if np.ndim(z) != 0:
-            # TODO: The IGM and peculiar velocities need applying per
-            # spectrum
-            if igm is not None or peculiar_velocity is not None:
+            # TODO: Peculiar velocities need applying per spectrum
+            if peculiar_velocity is not None:
                 raise exceptions.UnimplementedFunctionality(
-                    "An IGM model and peculiar velocities are not yet "
-                    "supported for an array of redshifts."
+                    "Peculiar velocities are not yet supported for an "
+                    "array of redshifts."
                 )
             return self._get_fnu_per_row(
-                cosmo, z, nthreads, out_dtype, z_range
+                cosmo, z, nthreads, out_dtype, z_range, igm, emitter
             )
 
         # A single redshift has no need of a shared grid

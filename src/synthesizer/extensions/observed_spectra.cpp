@@ -361,13 +361,22 @@ PyObject *compute_fnu(PyObject *self, PyObject *args) {
  * @param shift: The factor multiplying this row's wavelengths (1 + z).
  * @param factor: The factor converting this row's luminosity density into
  *     flux density.
+ * @param transmission: This row's transmission in each rest-frame bin (e.g.
+ *     of the IGM at this row's redshift), shape (nsrc), applied before the
+ *     bins are averaged. NULL for no attenuation.
  * @param out_row: The output observed spectrum, shape (ntgt).
  */
 template <typename Real, typename OutT>
 static inline void rebin_shifted_row(
     const Real *lnu_row, const double *src_inv_edges, npy_intp nsrc,
     const double *tgt_inv_edges, const double *tgt_inv_widths, npy_intp ntgt,
-    double shift, double factor, OutT *out_row) {
+    double shift, double factor, const double *transmission, OutT *out_row) {
+  /* The value of a rest-frame bin, attenuated if there is a transmission. */
+  const auto value = [lnu_row, transmission](npy_intp ibin) {
+    const double lnu = static_cast<double>(lnu_row[ibin]);
+    return transmission != nullptr ? lnu * transmission[ibin] : lnu;
+  };
+
   /* The blue and red ends of the rest-frame bins. */
   const double src_blue = src_inv_edges[0];
   const double src_red = src_inv_edges[nsrc];
@@ -428,15 +437,14 @@ static inline void rebin_shifted_row(
      * the width of the overlap. */
     double sum = 0.0;
     while (src_inv_edges[isrc + 1] > red) {
-      sum += static_cast<double>(lnu_row[isrc]) *
-             (blue - src_inv_edges[isrc + 1]);
+      sum += value(isrc) * (blue - src_inv_edges[isrc + 1]);
       blue = src_inv_edges[isrc + 1];
       isrc++;
     }
 
     /* The rest-frame bin running past the red edge is shared with the next
      * observed bin. */
-    sum += static_cast<double>(lnu_row[isrc]) * (blue - red);
+    sum += value(isrc) * (blue - red);
 
     /* Average over the observed bin and convert to a flux. */
     out_row[itgt] = static_cast<OutT>(sum * (scale * tgt_inv_widths[itgt]));
@@ -449,8 +457,8 @@ static inline void rebin_shifted_row(
 /**
  * @brief Redshift every spectrum onto the shared observed grid.
  *
- * Each row has its own shift and flux factor and is written to the matching
- * row of the output by rebin_shifted_row.
+ * Each row has its own shift, flux factor and (optionally) transmission and
+ * is written to the matching row of the output by rebin_shifted_row.
  *
  * @tparam Real The floating-point type of the rest-frame spectra.
  * @tparam OutT The floating-point type stored in the output.
@@ -462,6 +470,8 @@ static inline void rebin_shifted_row(
  *     strictly decreasing, shape (ntgt + 1).
  * @param shifts: The wavelength shift factor of each row, shape (nrows).
  * @param factors: The luminosity to flux factor of each row, shape (nrows).
+ * @param transmission: The transmission of each row in each rest-frame bin,
+ *     shape (nrows, nsrc), or NULL for no attenuation.
  * @param nthreads: The number of threads to use. If less than 2 the rows
  *     are done in a single thread.
  * @param fnu_out: The preallocated output observed spectra, shape (nrows,
@@ -476,8 +486,9 @@ static inline void rebin_shifted_row(
 template <typename Real, typename OutT>
 static bool compute_fnu_per_row_kernel(
     const Real *lnu, const double *src_inv_edges, const double *tgt_inv_edges,
-    const double *shifts, const double *factors, int nthreads, OutT *fnu_out,
-    npy_intp nrows, npy_intp nsrc, npy_intp ntgt) {
+    const double *shifts, const double *factors, const double *transmission,
+    int nthreads, OutT *fnu_out, npy_intp nrows, npy_intp nsrc,
+    npy_intp ntgt) {
 
   /* The widths of the observed bins are the same for every row, so invert
    * them once to keep the division out of the row routine. */
@@ -496,10 +507,11 @@ static bool compute_fnu_per_row_kernel(
     schedule(static)
 #endif
   for (npy_intp irow = 0; irow < nrows; irow++) {
-    rebin_shifted_row<Real, OutT>(lnu + irow * nsrc, src_inv_edges, nsrc,
-                                  tgt_inv_edges, tgt_inv_widths.get(), ntgt,
-                                  shifts[irow], factors[irow],
-                                  fnu_out + irow * ntgt);
+    rebin_shifted_row<Real, OutT>(
+        lnu + irow * nsrc, src_inv_edges, nsrc, tgt_inv_edges,
+        tgt_inv_widths.get(), ntgt, shifts[irow], factors[irow],
+        transmission != nullptr ? transmission + irow * nsrc : nullptr,
+        fnu_out + irow * ntgt);
   }
 
   return true;
@@ -528,13 +540,15 @@ PyObject *compute_fnu_per_row(PyObject *self, PyObject *args) {
   int nthreads;
   PyObject *fnu_out_obj;
   PyObject *out_dtype_obj = NULL;
+  PyObject *transmission_obj = NULL;
 
   /* Parse the Python arguments. The expected signature is
    * compute_fnu_per_row(lnu, src_inv_edges, tgt_inv_edges, shifts, factors,
-   *                     nthreads, fnu_out[, out_dtype]). */
-  if (!PyArg_ParseTuple(args, "OOOOOiO|O", &lnu_obj, &src_inv_edges_obj,
+   *                     nthreads, fnu_out[, out_dtype[, transmission]]). */
+  if (!PyArg_ParseTuple(args, "OOOOOiO|OO", &lnu_obj, &src_inv_edges_obj,
                         &tgt_inv_edges_obj, &shifts_obj, &factors_obj,
-                        &nthreads, &fnu_out_obj, &out_dtype_obj)) {
+                        &nthreads, &fnu_out_obj, &out_dtype_obj,
+                        &transmission_obj)) {
     return NULL;
   }
 
@@ -593,6 +607,28 @@ PyObject *compute_fnu_per_row(PyObject *self, PyObject *args) {
     return NULL;
   }
 
+  /* The transmission is optional, but if given it must be double precision
+   * with one value for every element of the spectra. */
+  PyArrayObject *np_transmission = NULL;
+  if (transmission_obj != NULL && transmission_obj != Py_None) {
+    if (!PyArray_Check(transmission_obj)) {
+      PyErr_SetString(PyExc_TypeError,
+                      "transmission must be a NumPy array or None.");
+      return NULL;
+    }
+    np_transmission = (PyArrayObject *)transmission_obj;
+    if (PyArray_NDIM(np_transmission) != 2 ||
+        PyArray_TYPE(np_transmission) != NPY_FLOAT64 ||
+        !PyArray_ISCARRAY_RO(np_transmission) ||
+        PyArray_DIMS(np_transmission)[0] != nrows ||
+        PyArray_DIMS(np_transmission)[1] != nsrc) {
+      PyErr_SetString(PyExc_ValueError,
+                      "transmission must be a C-contiguous float64 array "
+                      "with shape (nrows, nsrc).");
+      return NULL;
+    }
+  }
+
   /* Resolve output typenum if provided. */
   int out_typenum = -1;
   if (out_dtype_obj != NULL && out_dtype_obj != Py_None) {
@@ -633,8 +669,9 @@ PyObject *compute_fnu_per_row(PyObject *self, PyObject *args) {
       return compute_fnu_per_row_kernel<LnuReal, OutT>(
           data_ptr<LnuReal>(np_lnu), data_ptr<double>(np_src),
           data_ptr<double>(np_tgt), data_ptr<double>(np_shifts),
-          data_ptr<double>(np_factors), nthreads, data_ptr<OutT>(np_fnu_out),
-          nrows, nsrc, ntgt);
+          data_ptr<double>(np_factors),
+          np_transmission ? data_ptr<double>(np_transmission) : nullptr,
+          nthreads, data_ptr<OutT>(np_fnu_out), nrows, nsrc, ntgt);
     });
   });
 

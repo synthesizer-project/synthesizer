@@ -1,6 +1,7 @@
 """A test suite for testing the Sed class."""
 
 import copy
+import warnings
 
 import numpy as np
 import pytest
@@ -30,7 +31,11 @@ from unyt import (
 
 from synthesizer import exceptions
 from synthesizer.cosmology import get_luminosity_distance
-from synthesizer.emission_models.attenuation import PowerLaw
+from synthesizer.emission_models.attenuation import (
+    Inoue14,
+    Madau96,
+    PowerLaw,
+)
 from synthesizer.emissions import Sed
 from synthesizer.emissions.sed import Sed
 from synthesizer.emissions.utils import (
@@ -1141,11 +1146,315 @@ def test_get_fnu_array_rejects_bad_redshifts():
         with pytest.raises(exceptions.InconsistentArguments):
             sed.get_fnu(Planck18, np.array([1.0, 2.0, bad, 1.0, 1.0]))
 
-    # The IGM and peculiar velocities come later
-    with pytest.raises(exceptions.UnimplementedFunctionality):
-        sed.get_fnu(Planck18, np.ones(5), igm=object())
+    # Peculiar velocities come later
     with pytest.raises(exceptions.UnimplementedFunctionality):
         sed.get_fnu(Planck18, np.ones(5), peculiar_velocity=100 * km / s)
+
+
+def _rebinned_scalar_fnu(sed, z, igm):
+    """Observe each row at its own single redshift and rebin the result.
+
+    Args:
+        sed (Sed):
+            Spectra already observed with an array of redshifts, whose
+            shared observed grid the rows are rebinned onto.
+        z (np.ndarray):
+            The redshift of each row.
+        igm (IGMBase):
+            The IGM model passed to each single redshift get_fnu call (or
+            None).
+
+    Returns:
+        np.ndarray:
+            The single redshift flux of each row (attenuated on its own
+            observed wavelengths by get_fnu), rebinned onto the shared
+            grid by the dense reference rebin, which knows nothing of the
+            IGM.
+    """
+    lnu = sed._lnu.reshape(-1, sed._lam.size)
+    out = np.empty((lnu.shape[0], sed._obslam.size))
+    for irow, this_z in enumerate(np.asarray(z, dtype=np.float64).ravel()):
+        one = Sed(sed.lam, unyt_array(lnu[irow], sed.lnu.units))
+        one.get_fnu(Planck18, float(this_z), igm=igm)
+        out[irow] = _reference_rebin(
+            sed._lam, one._fnu, 1.0 + this_z, sed._obslam
+        )
+    return out
+
+
+@pytest.mark.parametrize("igm_class", [Inoue14, Madau96])
+@pytest.mark.parametrize("tabulated", [True, False])
+def test_get_fnu_array_applies_igm_per_row(igm_class, tabulated):
+    """Each row should be attenuated at its own redshift.
+
+    Args:
+        igm_class (type):
+            The IGM model to test.
+        tabulated (bool):
+            Whether the model is tabulated (to a redshift below the highest
+            row, which falls back to the exact transmission) or not.
+    """
+    sed = _per_row_sed()
+    z = np.array([3.1, 0.4, 5.9, 1.2, 4.82])
+    igm = igm_class()
+    if tabulated:
+        igm.tabulate(sed.lam, z_max=5.0)
+
+    # Without the IGM
+    sed.get_fnu(Planck18, z)
+    no_igm = sed._fnu.copy()
+
+    # With it, an untabulated model warns that it is slow
+    if tabulated:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message=r"(?s).*not\s+tabulated")
+            fnu = sed.get_fnu(Planck18, z, igm=igm)
+    else:
+        with pytest.warns(RuntimeWarning, match=r"not\s+tabulated"):
+            fnu = sed.get_fnu(Planck18, z, igm=igm)
+
+    # The shared grid and the redshifts are as without the IGM
+    assert fnu.shape == no_igm.shape
+    assert sed.redshift is z
+
+    # Each row is the rebin of its own single redshift call with the same
+    # model (to the 1e-6 of the array distances; the absolute tolerance
+    # covers the fully absorbed elements)
+    expected = _rebinned_scalar_fnu(sed, z, igm)
+    for irow in range(z.size):
+        np.testing.assert_allclose(
+            sed._fnu[irow],
+            expected[irow],
+            rtol=5e-6,
+            atol=1e-12 * no_igm[irow].max(),
+        )
+
+        # Blueward of Lyman alpha the row is absorbed...
+        lya = 1216.0 * (1.0 + z[irow])
+        blue = (sed._obslam < 0.95 * lya) & (no_igm[irow] > 0)
+        assert blue.any()
+        assert np.all(sed._fnu[irow][blue] < no_igm[irow][blue])
+
+        # ...and more than a bin redward of it the row is untouched
+        red = sed._obslam > 1.02 * lya
+        np.testing.assert_array_equal(sed._fnu[irow][red], no_igm[irow][red])
+
+    # A class works like an instance
+    if not tabulated:
+        with pytest.warns(RuntimeWarning, match=r"not\s+tabulated"):
+            sed.get_fnu(Planck18, z, igm=igm_class)
+        np.testing.assert_allclose(
+            sed._fnu, expected, rtol=5e-6, atol=1e-12 * no_igm.max()
+        )
+
+
+@pytest.mark.parametrize("igm_class", [Inoue14, Madau96])
+def test_get_fnu_array_igm_leaves_unabsorbed_spectra_unchanged(igm_class):
+    """Spectra with nothing blueward of Lyman alpha should be unchanged.
+
+    Args:
+        igm_class (type):
+            The IGM model to test.
+    """
+    lam = np.geomspace(1300.0, 5e4, 400)
+    sed = _per_row_sed(lam=lam)
+    z = np.array([3.1, 0.4, 5.9, 1.2, 4.82])
+    sed.get_fnu(Planck18, z)
+    no_igm = sed._fnu.copy()
+
+    # Tabulated transmissions are exactly 1
+    sed.get_fnu(Planck18, z, igm=igm_class().tabulate(sed.lam, z_max=7.0))
+    np.testing.assert_array_equal(sed._fnu, no_igm)
+
+    # As are exact ones
+    with pytest.warns(RuntimeWarning, match=r"not\s+tabulated"):
+        sed.get_fnu(Planck18, z, igm=igm_class())
+    np.testing.assert_array_equal(sed._fnu, no_igm)
+
+
+def test_get_fnu_array_igm_keeps_precision_order_and_threads():
+    """The dtype, row order, blocks and threads should not change a row."""
+    # More rows than fit in a single block of transmissions
+    nrows = 600
+    rng = np.random.default_rng(42)
+    z = rng.uniform(0.3, 6.0, nrows)
+    sed64 = _per_row_sed(nrows=nrows, dtype=np.float64)
+    sed32 = _per_row_sed(nrows=nrows, dtype=np.float32)
+    igm = Inoue14().tabulate(sed64.lam, z_max=6.0)
+    sed64.get_fnu(Planck18, z, igm=igm)
+    sed32.get_fnu(Planck18, z, igm=igm)
+
+    # Each flux inherits the precision of its luminosity
+    assert sed64._fnu.dtype == np.float64
+    assert sed32._fnu.dtype == np.float32
+    scale = sed64._fnu.max(axis=1, keepdims=True)
+    np.testing.assert_allclose(
+        sed32._fnu / scale, sed64._fnu / scale, rtol=1e-5, atol=1e-6
+    )
+
+    # Every row matches its own single redshift call, whichever block it
+    # fell in
+    expected = _rebinned_scalar_fnu(sed64, z, igm)
+    np.testing.assert_allclose(
+        sed64._fnu / scale, expected / scale, rtol=5e-6, atol=1e-12
+    )
+
+    # Starting part way through moves the block boundaries without
+    # changing any row
+    fnu = sed64._fnu.copy()
+    obslam = sed64._obslam.copy()
+    z_range = (z.min(), z.max())
+    part = Sed(sed64.lam, sed64.lnu[100:])
+    part.get_fnu(Planck18, z[100:], igm=igm, z_range=z_range)
+    np.testing.assert_array_equal(part._obslam, obslam)
+    np.testing.assert_array_equal(part._fnu, fnu[100:])
+
+    # Sorting the rows by redshift just reorders the result
+    order = np.argsort(z)
+    sorted_sed = Sed(sed64.lam, sed64.lnu[order])
+    sorted_sed.get_fnu(Planck18, z[order], igm=igm)
+    np.testing.assert_array_equal(sorted_sed._fnu, fnu[order])
+
+    # Single precision redshifts are used as the doubles they convert to
+    z32 = z.astype(np.float32)
+    sed64.get_fnu(Planck18, z32, igm=igm, z_range=(0.2, 6.1))
+    from_single = sed64._fnu.copy()
+    sed64.get_fnu(
+        Planck18, z32.astype(np.float64), igm=igm, z_range=(0.2, 6.1)
+    )
+    np.testing.assert_array_equal(sed64._fnu, from_single)
+
+    # Threads don't change the answer
+    serial = sed32._fnu.copy()
+    sed32.get_fnu(Planck18, z, igm=igm, nthreads=4)
+    np.testing.assert_array_equal(sed32._fnu, serial)
+
+    # The output dtype can be overridden
+    sed32.get_fnu(Planck18, z, igm=igm, out_dtype=np.float64)
+    assert sed32._fnu.dtype == np.float64
+
+    # Extra leading axes are just more rows
+    stacked = Sed(sed64.lam, sed64.lnu[:6].reshape(2, 3, -1))
+    stacked.get_fnu(Planck18, z[:6].reshape(2, 3), igm=igm, z_range=z_range)
+    np.testing.assert_array_equal(stacked._fnu.reshape(6, -1), fnu[:6])
+
+
+def test_get_fnu_array_igm_honours_a_finer_tabulation():
+    """A finer redshift step should be used, and be closer to exact."""
+    sed = _per_row_sed()
+    z = np.array([4.803, 4.811, 4.817, 4.829, 4.836])
+    coarse = Inoue14().tabulate(sed.lam, z_min=4.7, z_max=4.9)
+    fine = Inoue14().tabulate(sed.lam, z_min=4.7, z_max=4.9, dz=0.001)
+
+    # The default step is unchanged and the finer one is what was asked for
+    np.testing.assert_allclose(np.diff(coarse._tables.z_grid), 0.02)
+    np.testing.assert_allclose(np.diff(fine._tables.z_grid), 0.001)
+
+    # Get the error of each against the exact transmission
+    sed.get_fnu(Planck18, z)
+    scale = sed._fnu.max(axis=1, keepdims=True)
+    exact = _rebinned_scalar_fnu(sed, z, Inoue14())
+    errors = {}
+    for name, igm in (("coarse", coarse), ("fine", fine)):
+        sed.get_fnu(Planck18, z, igm=igm)
+
+        # Each model's own tables were used
+        np.testing.assert_allclose(
+            sed._fnu / scale,
+            _rebinned_scalar_fnu(sed, z, igm) / scale,
+            rtol=5e-6,
+            atol=1e-12,
+        )
+        errors[name] = np.max(np.abs(sed._fnu - exact) / scale)
+
+    # The finer tables are closer to the exact transmission
+    assert errors["fine"] < 0.2 * errors["coarse"]
+    assert errors["fine"] < 1e-5
+
+
+def test_get_fnu_scalar_redshift_with_igm_is_unchanged():
+    """A single redshift with an IGM should give exactly what it did."""
+    z = 4.82
+    for dtype in (np.float32, np.float64):
+        for igm in (Inoue14(), Inoue14, Madau96()):
+            sed = _per_row_sed(dtype=dtype)
+            fnu = sed.get_fnu(Planck18, z, igm=igm)
+
+            # Repeat the conversion directly with the scaling kernel
+            luminosity_distance_cm = get_luminosity_distance(
+                Planck18, z
+            ).to_value(cm)
+            conversion = (
+                (1 * erg / s / Hz).to_value(nJy * cm**2)
+                * (1.0 + z)
+                / (4 * np.pi * luminosity_distance_cm**2)
+            )
+            expected = np.empty_like(sed._lnu)
+            obslam = np.empty_like(sed._lam)
+            obsnu = np.empty_like(sed._nu)
+            compute_fnu(
+                sed._lnu,
+                sed._lam,
+                sed._nu,
+                1.0 + z,
+                conversion,
+                1,
+                expected,
+                obslam,
+                obsnu,
+                dtype,
+            )
+
+            # Multiply the one transmission into every row, in place
+            model = igm() if callable(igm) else igm
+            expected *= model.get_transmission(z, obslam * angstrom)
+
+            # Everything matches bit for bit and keeps the rest frame shape
+            assert fnu.shape == sed._lnu.shape
+            assert sed._fnu.dtype == dtype
+            np.testing.assert_array_equal(sed._fnu, expected)
+            np.testing.assert_array_equal(sed._obslam, obslam)
+            np.testing.assert_array_equal(sed._obsnu, obsnu)
+
+
+def test_compute_fnu_per_row_transmission():
+    """The kernel should apply a transmission per rest frame element."""
+    lam = np.geomspace(500.0, 5e4, 20)
+    obslam = get_shared_observed_lam(lam, 1.0, 2.0)
+    src = get_inverse_lam_bin_edges(lam)
+    tgt = get_inverse_lam_bin_edges(obslam)
+    lnu = np.random.default_rng(1).uniform(1.0, 2.0, (3, lam.size))
+    shifts = np.array([2.0, 2.5, 3.0])
+    ones = np.ones(3)
+    args = (lnu, src, tgt, shifts, ones, 1)
+
+    # No transmission, however it is spelt
+    plain = np.empty((3, obslam.size))
+    compute_fnu_per_row(*args, plain)
+    out = np.empty((3, obslam.size))
+    compute_fnu_per_row(*args, out, None, None)
+    np.testing.assert_array_equal(out, plain)
+
+    # A transmission of 1 changes nothing
+    compute_fnu_per_row(*args, out, None, np.ones(lnu.shape))
+    np.testing.assert_array_equal(out, plain)
+
+    # A transmission is the same as attenuating the spectra first
+    transmission = np.random.default_rng(2).uniform(0.0, 1.0, lnu.shape)
+    compute_fnu_per_row(*args, out, None, transmission)
+    attenuated = np.empty((3, obslam.size))
+    compute_fnu_per_row(lnu * transmission, *args[1:], attenuated)
+    np.testing.assert_allclose(out, attenuated, rtol=1e-13)
+
+    # The wrong shape, dtype or type
+    with pytest.raises(ValueError):
+        compute_fnu_per_row(*args, out, None, transmission[:2])
+    with pytest.raises(ValueError):
+        compute_fnu_per_row(*args, out, None, transmission[:, :-1])
+    with pytest.raises(ValueError):
+        compute_fnu_per_row(*args, out, None, transmission.astype(np.float32))
+    with pytest.raises(TypeError):
+        compute_fnu_per_row(*args, out, None, transmission.tolist())
 
 
 def test_get_fnu_scalar_after_array_restores_rest_frame_shape():
