@@ -26,11 +26,10 @@ from synthesizer.imaging.image_generators import (
     _get_backend_geometry,
     _get_backend_scale,
     _get_image_profiles,
-    _get_imaging_unit_scales,
+    _get_particle_imaging_geometry,
     _make_parametric_images,
     _prepare_component_image_labels,
     _prepare_galaxy_image_labels,
-    _standardize_imaging_units,
     _standardize_sph_kernel,
     _validate_centered_coordinates,
     _validate_coordinate_extent,
@@ -763,38 +762,18 @@ def _generate_ifu_generic(
     # (the smoothed backend converts the particles itself so there we only
     # need the conversion factors, not converted copies)
     centre = coord_scale = sml_scale = None
-    if (
-        isinstance(emitter, Particles)
-        and img_type == "smoothed"
-        and getattr(emitter, "name", None) != "Black Holes"
-    ):
-        resolution, fov, coord_scale, sml_scale = _get_imaging_unit_scales(
-            resolution=instrument.resolution,
-            fov=fov,
-            emitter=emitter,
-            cosmo=cosmo,
+    if isinstance(emitter, Particles):
+        (
+            resolution,
+            fov,
+            coords,
+            smls,
+            centre,
+            coord_scale,
+            sml_scale,
+        ) = _get_particle_imaging_geometry(
+            instrument.resolution, fov, emitter, cosmo, img_type
         )
-        coords = emitter.coordinates
-        smls = emitter.smoothing_lengths
-        centre = emitter.centre.ndview
-    elif isinstance(emitter, Particles):
-        needs_smoothing_lengths = img_type == "smoothed"
-        resolution, fov, coords, smls = _standardize_imaging_units(
-            resolution=instrument.resolution,
-            fov=fov,
-            emitter=emitter,
-            cosmo=cosmo,
-            include_smoothing_lengths=needs_smoothing_lengths,
-        )
-
-        # Validate that smoothing lengths exist for smoothed particle imaging
-
-        # Stop early if the smoothed path lacks smoothing lengths
-        if img_type == "smoothed" and smls is None:
-            raise exceptions.InconsistentArguments(
-                "Smoothed particle imaging requires smoothing_lengths. "
-                "The emitter must have a smoothing_lengths attribute."
-            )
     else:
         # Parametric emitters: keep original resolution/fov, skip coord
         # standardization

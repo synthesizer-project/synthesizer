@@ -752,6 +752,9 @@ def _get_imaging_unit_scales(resolution, fov, emitter, cosmo=None):
     # Standardise a single stand-in particle with a coordinate and smoothing
     # length of 1, what comes back is what 1 of the emitter's units is in
     # the image's
+    # NOTE: this only works while every conversion is a simple scaling. If
+    # _standardize_imaging_units ever does anything else to the coordinates
+    # (a proper projection, say) this needs rethinking.
     stand_in = SimpleNamespace(
         centered_coordinates=unyt_array(
             np.ones((1, 3)), emitter.coordinates.units
@@ -770,6 +773,87 @@ def _get_imaging_unit_scales(resolution, fov, emitter, cosmo=None):
     )
 
     return resolution, fov, coords[0, 0], smls[0]
+
+
+def _get_particle_imaging_geometry(resolution, fov, emitter, cosmo, img_type):
+    """Get a particle emitter's geometry ready for an image or cube.
+
+    The resolution, fov and the emitter's geometry are put in the same unit
+    system (see _standardize_imaging_units). For the histogram backends (and
+    black holes, which are always a histogram) that means converted, centred
+    copies of the coordinates. The smoothed backends convert and centre the
+    particles themselves as they read them, so they get the emitter's own
+    arrays along with the centre and the factors to do it with.
+
+    Args:
+        resolution (unyt_quantity):
+            The size of a pixel (angular or Cartesian).
+        fov (unyt_quantity/tuple of unyt_quantity):
+            The width of the image (angular or Cartesian).
+        emitter (Stars/BlackHoles):
+            The emitter to image.
+        cosmo (astropy.cosmology.Cosmology):
+            The cosmology, needed when converting between angular and
+            Cartesian units.
+        img_type (str):
+            The type of image to make, "hist" or "smoothed".
+
+    Returns:
+        tuple:
+            - standardized_resolution (unyt_quantity)
+            - standardized_fov (unyt_array)
+            - coords (unyt_array): The coordinates to hand the backend.
+            - smls (unyt_array): The smoothing lengths to hand the backend
+              (None for a histogram).
+            - centre (np.ndarray): The centre the smoothed backend should
+              subtract from the coordinates (None if they are centred).
+            - coord_scale (unyt_quantity): What 1 of the coordinates' units
+              is on the image (None if they are converted).
+            - sml_scale (unyt_quantity): The same for the smoothing lengths.
+
+    Raises:
+        InconsistentArguments:
+            If a smoothed image is asked for without smoothing lengths, or
+            the units can't be converted (see _standardize_imaging_units).
+    """
+    # Smoothed? Then we only need the conversion factors, not converted
+    # copies (black holes are always a histogram whatever was asked for)
+    if img_type == "smoothed" and getattr(emitter, "name", None) != (
+        "Black Holes"
+    ):
+        resolution, fov, coord_scale, sml_scale = _get_imaging_unit_scales(
+            resolution=resolution,
+            fov=fov,
+            emitter=emitter,
+            cosmo=cosmo,
+        )
+        return (
+            resolution,
+            fov,
+            emitter.coordinates,
+            emitter.smoothing_lengths,
+            emitter.centre.ndview,
+            coord_scale,
+            sml_scale,
+        )
+
+    # Otherwise, get converted and centred copies
+    resolution, fov, coords, smls = _standardize_imaging_units(
+        resolution=resolution,
+        fov=fov,
+        emitter=emitter,
+        cosmo=cosmo,
+        include_smoothing_lengths=img_type == "smoothed",
+    )
+
+    # Validate that smoothing lengths exist for smoothed particle imaging
+    if img_type == "smoothed" and smls is None:
+        raise exceptions.InconsistentArguments(
+            "Smoothed particle imaging requires smoothing_lengths. "
+            "The emitter must have a smoothing_lengths attribute."
+        )
+
+    return resolution, fov, coords, smls, None, None, None
 
 
 def _get_backend_scale(arr, scale, spatial_units):
@@ -1743,36 +1827,18 @@ def _generate_image_collection_generic(
     # (the smoothed backend converts the particles itself so there we only
     # need the conversion factors, not converted copies)
     centre = coord_scale = sml_scale = None
-    if (
-        isinstance(emitter, Particles)
-        and img_type == "smoothed"
-        and getattr(emitter, "name", None) != "Black Holes"
-    ):
-        resolution, fov, coord_scale, sml_scale = _get_imaging_unit_scales(
-            resolution=instrument.resolution,
-            fov=fov,
-            emitter=emitter,
-            cosmo=cosmo,
+    if isinstance(emitter, Particles):
+        (
+            resolution,
+            fov,
+            coords,
+            smls,
+            centre,
+            coord_scale,
+            sml_scale,
+        ) = _get_particle_imaging_geometry(
+            instrument.resolution, fov, emitter, cosmo, img_type
         )
-        coords = emitter.coordinates
-        smls = emitter.smoothing_lengths
-        centre = emitter.centre.ndview
-    elif isinstance(emitter, Particles):
-        needs_smoothing_lengths = img_type == "smoothed"
-        resolution, fov, coords, smls = _standardize_imaging_units(
-            resolution=instrument.resolution,
-            fov=fov,
-            emitter=emitter,
-            cosmo=cosmo,
-            include_smoothing_lengths=needs_smoothing_lengths,
-        )
-
-        # Validate that smoothing lengths exist for smoothed particle imaging
-        if img_type == "smoothed" and smls is None:
-            raise exceptions.InconsistentArguments(
-                "Smoothed particle imaging requires smoothing_lengths. "
-                "The emitter must have a smoothing_lengths attribute."
-            )
     else:
         # Parametric emitters: keep original resolution/fov, skip coord
         # standardization
@@ -1925,35 +1991,18 @@ def _generate_line_map_collection_generic(
     # (the smoothed backend converts the particles itself so there we only
     # need the conversion factors, not converted copies)
     centre = coord_scale = sml_scale = None
-    if (
-        isinstance(emitter, Particles)
-        and img_type == "smoothed"
-        and getattr(emitter, "name", None) != "Black Holes"
-    ):
-        resolution, fov, coord_scale, sml_scale = _get_imaging_unit_scales(
-            resolution=instrument.resolution,
-            fov=fov,
-            emitter=emitter,
-            cosmo=cosmo,
+    if isinstance(emitter, Particles):
+        (
+            resolution,
+            fov,
+            coords,
+            smls,
+            centre,
+            coord_scale,
+            sml_scale,
+        ) = _get_particle_imaging_geometry(
+            instrument.resolution, fov, emitter, cosmo, img_type
         )
-        coords = emitter.coordinates
-        smls = emitter.smoothing_lengths
-        centre = emitter.centre.ndview
-    elif isinstance(emitter, Particles):
-        needs_smoothing_lengths = img_type == "smoothed"
-        resolution, fov, coords, smls = _standardize_imaging_units(
-            resolution=instrument.resolution,
-            fov=fov,
-            emitter=emitter,
-            cosmo=cosmo,
-            include_smoothing_lengths=needs_smoothing_lengths,
-        )
-
-        if img_type == "smoothed" and smls is None:
-            raise exceptions.InconsistentArguments(
-                "Smoothed particle imaging requires smoothing_lengths. "
-                "The emitter must have a smoothing_lengths attribute."
-            )
     else:
         resolution = instrument.resolution
         fov = fov
