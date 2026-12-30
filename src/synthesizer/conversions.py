@@ -83,6 +83,7 @@ def _get_arcsec_per_kpc_at_z(cosmo, redshift):
 
     # Get the conversion factor from the (cached) angular diameter distance,
     # i.e. the number of arcseconds in a radian over the distance in kpc
+    # NOTE: get_angular_diameter_distance always returns Mpc, hence the 1000.
     arcsec_per_kpc = (
         (180 / np.pi)
         * 3600

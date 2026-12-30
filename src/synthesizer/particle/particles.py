@@ -196,6 +196,8 @@ class Particles:
 
         # Centre one axis at a time (this is much quicker than broadcasting
         # the centre over every particle)
+        # NOTE: the bare values can be subtracted because the coordinates
+        # and the centre are both stored in the same (spatial) units.
         centred = np.empty(
             self._coordinates.shape,
             dtype=np.result_type(self._coordinates, self._centre),
