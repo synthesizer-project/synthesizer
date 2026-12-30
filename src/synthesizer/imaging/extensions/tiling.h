@@ -35,6 +35,11 @@
  * the dynamic schedule can balance them. */
 #define TILES_PER_THREAD 8
 
+/*! The fewest particles a thread should have to itself when we cost and
+ * sort the particles. With fewer, starting the threads takes longer than
+ * the work does. */
+#define MIN_PARTS_PER_THREAD 1024
+
 /*! The most cells we split the image into on the finest level of the particle
  * grid (each thread counts its particles in every cell, so we don't want
  * silly numbers of them). */
@@ -231,9 +236,16 @@ static void init_particle_cells(particle_cells<GeomReal> &cells, int npart,
     side *= 2;
   }
 
-  /* Each thread gets one run of particles (none of this is zeroed here,
-   * the threads do that as they first touch their own bit). */
-  cells.nchunks = std::max(nthreads, 1);
+  /* Each thread gets one run of particles, as long as there are enough
+   * particles to be worth waking the threads for. It's all the threads or
+   * just the one, a team of any other size would have OpenMP resizing its
+   * team on the way into and out of the tile loop on every call (none of
+   * this is zeroed here, the threads do that as they first touch their own
+   * bit). */
+  cells.nchunks = 1;
+  if (nthreads > 1 && npart / nthreads >= MIN_PARTS_PER_THREAD) {
+    cells.nchunks = nthreads;
+  }
   cells.keys.reset(new int[std::max(npart, 1)]);
   cells.counts.reset(new size_t[(size_t)cells.nchunks * cells.ncells]);
 }
@@ -292,7 +304,6 @@ static inline int get_particle_cell(const particle_cells<GeomReal> &cells,
  * @param npix_y The number of pixels along the y axis.
  * @param nblock_x The number of blocks along the x axis.
  * @param nblock_y The number of blocks along the y axis.
- * @param nthreads The number of threads to use.
  * @param bounds The minimum then maximum of the positions along each axis,
  *               as they were given to us (output, 6 values, can be NULL).
  * @param cells The particle cells (the cell of each particle and the counts
@@ -304,8 +315,8 @@ static inline int get_particle_cell(const particle_cells<GeomReal> &cells,
 template <typename GeomReal>
 static std::vector<double> sum_block_costs(
     const particle_geometry<GeomReal> &geom, double threshold, double res,
-    int npix_x, int npix_y, int nblock_x, int nblock_y, int nthreads,
-    double *bounds, particle_cells<GeomReal> &cells) {
+    int npix_x, int npix_y, int nblock_x, int nblock_y, double *bounds,
+    particle_cells<GeomReal> &cells) {
 
   /* The corners of the blocks (there's one more than there are blocks). */
   const size_t ncorner_y = (size_t)nblock_y + 1;
@@ -322,7 +333,7 @@ static std::vector<double> sum_block_costs(
   }
 #ifdef WITH_OPENMP
 #pragma omp parallel for schedule(static, 1) \
-    num_threads(nthreads) if (nthreads > 1)
+    num_threads(cells.nchunks) if (cells.nchunks > 1)
 #endif
   for (int chunk = 0; chunk < cells.nchunks; chunk++) {
     std::vector<double> marks(counts.size(), 0.0);
@@ -488,9 +499,8 @@ static std::vector<image_tile> build_image_tiles(
    * cost of any tile (and find the cell of each particle on the way). */
   const int nblock_x = (npix_x + MIN_TILE_SIDE - 1) / MIN_TILE_SIDE;
   const int nblock_y = (npix_y + MIN_TILE_SIDE - 1) / MIN_TILE_SIDE;
-  const std::vector<double> sums =
-      sum_block_costs(geom, threshold, res, npix_x, npix_y, nblock_x, nblock_y,
-                      nthreads, bounds, cells);
+  const std::vector<double> sums = sum_block_costs(
+      geom, threshold, res, npix_x, npix_y, nblock_x, nblock_y, bounds, cells);
 
   /* Cut the image into tiles of that side, dropping those with nothing to
    * do. */
@@ -567,12 +577,10 @@ static std::vector<image_tile> build_image_tiles(
  *
  * @param geom The particle geometry.
  * @param cells The particle cells.
- * @param nthreads The number of threads to use.
  */
 template <typename GeomReal>
 static void sort_particles_into_cells(const particle_geometry<GeomReal> &geom,
-                                      particle_cells<GeomReal> &cells,
-                                      int nthreads) {
+                                      particle_cells<GeomReal> &cells) {
 
   tic("sort_particles_into_cells");
 
@@ -597,7 +605,7 @@ static void sort_particles_into_cells(const particle_geometry<GeomReal> &geom,
   /* Each run writes its particles into their cells. */
 #ifdef WITH_OPENMP
 #pragma omp parallel for schedule(static, 1) \
-    num_threads(nthreads) if (nthreads > 1)
+    num_threads(cells.nchunks) if (cells.nchunks > 1)
 #endif
   for (int chunk = 0; chunk < cells.nchunks; chunk++) {
     size_t *cursor = &cells.counts[(size_t)chunk * cells.ncells];

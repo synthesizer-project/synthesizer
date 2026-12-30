@@ -290,7 +290,7 @@ static void populate_spectral_cube(const SigReal *spectra, const double *table,
       geom, threshold, res, npix_x, npix_y, block, nthreads, bounds, cells);
 
   /* Sort the particles into their cells. */
-  sort_particles_into_cells(geom, cells, nthreads);
+  sort_particles_into_cells(geom, cells);
 
   /* The largest tile sets the size of each thread's buffer. */
   size_t max_tile_pix = 0;
