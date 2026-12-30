@@ -522,13 +522,13 @@ PyObject *make_spectral_cube(PyObject *self, PyObject *args) {
        * pixel is a few look ups (normalised to conserve flux, truncated or
        * not). */
       tic("make_spectral_cube.build_kernel_integral_table");
-      const std::vector<double> table =
-          build_kernel_integral_table(kernel, kdim, threshold);
+      const std::shared_ptr<const std::vector<double>> table =
+          get_kernel_integral_table(kernel, kdim, threshold);
       toc("make_spectral_cube.build_kernel_integral_table");
 
       /* Populate the cube. */
       populate_spectral_cube<GeomReal, SigReal>(
-          spectra, table.data(), res, npix_x, npix_y, threshold, cube, nlam,
+          spectra, table->data(), res, npix_x, npix_y, threshold, cube, nlam,
           geom, nthreads, rebin, bounds);
 
       return Py_BuildValue("N", np_cube);

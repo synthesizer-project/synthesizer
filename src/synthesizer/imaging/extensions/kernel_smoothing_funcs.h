@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -80,9 +81,9 @@ inline double interpolate_kernel(double q, const double *kernel, int kdim,
  *
  * @return The table ((KERNEL_INTEGRAL_CELLS + 1)^2 entries, x major).
  */
-inline std::vector<double> compute_kernel_integral_table(const double *kernel,
-                                                         int kdim,
-                                                         double threshold) {
+inline std::vector<double> build_kernel_integral_table(const double *kernel,
+                                                       int kdim,
+                                                       double threshold) {
 
   /* The 2 Gauss-Legendre points of a cell (as fractions of its width). */
   const double gauss[2] = {0.21132486540518713, 0.78867513459481287};
@@ -135,30 +136,32 @@ inline std::vector<double> compute_kernel_integral_table(const double *kernel,
  * Building the table is quick, but next to a small image it is not nothing,
  * and the same kernel is used call after call. So we hold on to the last
  * table we built (and the kernel it was built from) and hand that back
- * whenever we are given the same kernel again.
+ * whenever we are given the same kernel again (the table itself, not a
+ * copy of it).
  *
  * @param kernel The precomputed kernel look up table.
  * @param kdim The dimension of the kernel array.
  * @param threshold The threshold value for kernel truncation.
  *
- * @return The table (see compute_kernel_integral_table).
+ * @return The table (see build_kernel_integral_table).
  */
-inline std::vector<double> build_kernel_integral_table(const double *kernel,
-                                                       int kdim,
-                                                       double threshold) {
+inline std::shared_ptr<const std::vector<double>> get_kernel_integral_table(
+    const double *kernel, int kdim, double threshold) {
 
   /* The last kernel we saw and its table (shared by every thread calling
    * in from Python, hence the lock). */
   static std::mutex lock;
   static std::vector<double> last_kernel;
-  static std::vector<double> last_table;
+  static std::shared_ptr<const std::vector<double>> last_table;
   static double last_threshold = -1.0;
   std::lock_guard<std::mutex> guard(lock);
 
   /* A new kernel? Then build its table. */
-  if (last_threshold != threshold || last_kernel.size() != (size_t)kdim ||
+  if (!last_table || last_threshold != threshold ||
+      last_kernel.size() != (size_t)kdim ||
       !std::equal(kernel, kernel + kdim, last_kernel.begin())) {
-    last_table = compute_kernel_integral_table(kernel, kdim, threshold);
+    last_table = std::make_shared<const std::vector<double>>(
+        build_kernel_integral_table(kernel, kdim, threshold));
     last_kernel.assign(kernel, kernel + kdim);
     last_threshold = threshold;
   }

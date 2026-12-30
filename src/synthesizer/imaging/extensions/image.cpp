@@ -305,14 +305,14 @@ PyObject *make_img(PyObject *self, PyObject *args) {
        * pixel is a few look ups (normalised to conserve flux, truncated or
        * not). */
       tic("make_img.build_kernel_integral_table");
-      const std::vector<double> table =
-          build_kernel_integral_table(kernel, kdim, threshold);
+      const std::shared_ptr<const std::vector<double>> table =
+          get_kernel_integral_table(kernel, kdim, threshold);
       toc("make_img.build_kernel_integral_table");
 
       /* Populate the image. */
       populate_smoothed_image<GeomReal, SigReal>(
-          pix_values, table.data(), res, npix_x, npix_y, threshold, img, nimgs,
-          geom, nthreads, bounds);
+          pix_values, table->data(), res, npix_x, npix_y, threshold, img,
+          nimgs, geom, nthreads, bounds);
 
       return Py_BuildValue("N", np_img);
     });
