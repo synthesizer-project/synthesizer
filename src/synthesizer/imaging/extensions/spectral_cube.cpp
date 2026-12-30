@@ -133,13 +133,19 @@ static void apply_tile_weights(const std::vector<kernel_weight> &weights,
     int last = -1;
     for (const kernel_weight &w : weights) {
       const SigReal *spec = &spectra[(size_t)w.index * nlam];
-      double *pix = &buf[(size_t)w.pix * nb];
+
+      /* Nothing below overlaps the pixel's block of the buffer, and the
+       * weight can't change under us (telling the compiler so keeps these
+       * loops vectorised, they are where all the time goes). */
+      double *__restrict pix = &buf[(size_t)w.pix * nb];
+      const double weight = w.weight;
 
       /* Already on the cube's wavelengths? Then add the spectrum as it
        * is. */
       if (rebin.start == NULL) {
+        const SigReal *__restrict chunk = spec + lam0;
         for (int k = 0; k < nb; k++) {
-          pix[k] += w.weight * static_cast<double>(spec[lam0 + k]);
+          pix[k] += weight * static_cast<double>(chunk[k]);
         }
         continue;
       }
@@ -160,8 +166,9 @@ static void apply_tile_weights(const std::vector<kernel_weight> &weights,
       }
 
       /* Add the rebinned spectrum. */
+      const double *__restrict rebinned_spec = rebinned.data();
       for (int k = 0; k < nb; k++) {
-        pix[k] += w.weight * rebinned[k];
+        pix[k] += weight * rebinned_spec[k];
       }
     }
 
