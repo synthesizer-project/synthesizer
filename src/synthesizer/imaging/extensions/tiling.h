@@ -22,15 +22,15 @@
 #include <omp.h>
 #endif
 
-/* The most memory (bytes) a tile's accumulation buffer should use, so it
+/*! The most memory (bytes) a tile's accumulation buffer should use, so it
  * stays in a core's L2 cache. This sets the starting tile size. */
 #define TILE_BUFFER_BYTES 262144
 
-/* The smallest and largest tile side (pixels). */
+/*! The smallest and largest tile side (pixels). */
 #define MIN_TILE_SIDE 4
 #define MAX_TILE_SIDE 128
 
-/* How many tiles per thread we aim for when splitting expensive tiles, so
+/*! How many tiles per thread we aim for when splitting expensive tiles, so
  * the dynamic schedule can balance them. */
 #define TILES_PER_THREAD 8
 
@@ -49,70 +49,6 @@ struct image_tile {
   /*! The estimated cost of the tile (particle-pixel pairs to evaluate). */
   double cost;
 };
-
-/**
- * @brief Calculate the weight of a particle's kernel in one pixel.
- *
- * @param part The particle.
- * @param iii The pixel's index along x.
- * @param jjj The pixel's index along y.
- * @param kernel The kernel to use for the calculation.
- * @param kdim The dimension of the kernel.
- * @param threshold The threshold for the kernel.
- * @param norm_factor The normalisation conserving flux when truncating.
- * @param res The pixel resolution.
- *
- * @return The fraction of the particle's kernel in the pixel (0 if the
- *         kernel doesn't reach it).
- */
-template <typename GeomReal>
-static inline double pixel_kernel_weight(const particle<GeomReal> *part,
-                                         int iii, int jjj,
-                                         const double *kernel, int kdim,
-                                         double threshold, double norm_factor,
-                                         double res) {
-
-  /* Calculate the pixel bounds. */
-  double pix_x_min = iii * res;
-  double pix_x_max = (iii + 1) * res;
-  double pix_y_min = jjj * res;
-  double pix_y_max = (jjj + 1) * res;
-
-  /* Calculate kernel support radius */
-  double kernel_radius = part->sml * threshold;
-
-  /* Fast path: kernel wholly inside this pixel. */
-  double kvalue;
-  if (kernel_fully_inside_pixel(part, pix_x_min, pix_x_max, pix_y_min,
-                                pix_y_max, kernel_radius)) {
-    kvalue = 1.0; /* Entire kernel mass inside this pixel */
-  } else {
-    /* Determine overlap of kernel and pixel. */
-    double q_min, q_max, q_center;
-    calculate_pixel_kernel_overlap(part->pos[0], part->pos[1], pix_x_min,
-                                   pix_x_max, pix_y_min, pix_y_max, part->sml,
-                                   q_min, q_max, q_center);
-
-    /* Pixels that don't overlap with the kernel at all get nothing. */
-    if (q_min >= threshold) {
-      return 0.0;
-    }
-
-    if (q_max < threshold) {
-      /* Pixel wholly inside kernel: center-sample with SPH
-       * normalization (fast path). */
-      kvalue = pixel_inside_kernel_contribution(pix_x_min, pix_y_min, res,
-                                                part, kernel, kdim, threshold);
-    } else {
-      /* Partial overlap: integrate over pixel area. */
-      kvalue = pixel_kernel_partial_overlap_contribution(
-          part, pix_x_min, pix_y_min, kernel, kdim, threshold, res);
-    }
-  }
-
-  /* Apply kernel normalization to conserve flux when truncated. */
-  return kvalue * norm_factor;
-}
 
 /**
  * @brief Get the range of a particle's kernel pixels inside a tile.
@@ -239,7 +175,8 @@ static void estimate_tile_costs(std::vector<image_tile> &tiles, size_t start,
   (void)nthreads;
 
 #ifdef WITH_OPENMP
-#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 16)
+#pragma omp parallel for num_threads(nthreads) \
+    schedule(dynamic, 16) if (nthreads > 1)
 #endif
   for (size_t t = start; t < tiles.size(); t++) {
     tiles[t].cost = count_tile_pairs(root, tiles[t], threshold, res);
@@ -343,4 +280,4 @@ static std::vector<image_tile> build_image_tiles(const cell<GeomReal> *root,
   return tiles;
 }
 
-#endif  // TILING_H
+#endif /* TILING_H */

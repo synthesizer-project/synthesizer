@@ -8,6 +8,8 @@ functionality works as expected with various inputs and configurations.
 
 import numpy as np
 import pytest
+from synthesizer.imaging.extensions.image import make_img
+from synthesizer.imaging.extensions.spectral_cube import make_spectral_cube
 from unyt import (
     Hz,
     Msun,
@@ -160,7 +162,9 @@ class TestImageGeneration:
         # The signal should be conserved (to the accuracy of a 10 bin table)
         np.testing.assert_allclose(img.arr.sum(), 2.0, rtol=0.02)
 
-    @pytest.mark.parametrize("sml_in_pixels", [0.3, 0.7, 1.0, 1.2, 2.0, 5.0])
+    @pytest.mark.parametrize(
+        "sml_in_pixels", [0.3, 0.7, 1.0, 1.2, 2.0, 5.0, 10.0]
+    )
     def test_small_kernels_conserve_signal(self, sml_in_pixels):
         """Test kernels a pixel or so across put all their signal in pixels.
 
@@ -2563,13 +2567,6 @@ def test_spectral_cube_backend_matches_image_backend(nlam):
     Args:
         nlam (int): The number of wavelengths.
     """
-    from synthesizer.imaging.extensions.image import make_img
-    from synthesizer.imaging.extensions.spectral_cube import (
-        make_spectral_cube,
-    )
-
-    from synthesizer.kernel_functions import Kernel
-
     # Some clustered particles with a range of kernel sizes
     rng = np.random.default_rng(3)
     n, npix = 2000, 64

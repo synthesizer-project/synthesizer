@@ -15,11 +15,12 @@
 /* Include octree header for particle struct definition. */
 #include "../../extensions/octree.h"
 
-/*! The sample points per smoothing length used when integrating a kernel over
- * a pixel. The integral of a kernel a pixel or two across is then good to
- * about 0.1%, where a fixed few points per pixel left it up to 2% out.
- * Doubling this cuts the error to 1 part in 10^4 at up to twice the cost. */
-#define KERNEL_SAMPLES_PER_SML 8
+/*! The sample points per smoothing length (along each axis) used when
+ * integrating a kernel over a pixel. The points are those of 2 point
+ * Gauss-Legendre quadrature. With this many a kernel of any size next to the
+ * pixels has its total conserved to better than 0.1% and each pixel good to
+ * 0.3% of the brightest. */
+#define KERNEL_SAMPLES_PER_SML 6
 
 /**
  * @brief Inline function for kernel interpolation.
@@ -204,12 +205,79 @@ inline bool kernel_fully_inside_pixel(const particle<GeomReal> *part,
 }
 
 /**
+ * @brief Integrate a particle's kernel over a rectangle.
+ *
+ * The rectangle is cut into cells, each sampled at the points of 2 point
+ * Gauss-Legendre quadrature along each axis. The number of cells follows the
+ * size of the rectangle next to the smoothing length, so however big or small
+ * the kernel is next to a pixel it is sampled at the same density (and no
+ * more): a pixel well inside a wide kernel gets a single cell, while a
+ * narrow kernel gets enough cells to resolve it.
+ *
+ * @param part Pointer to the particle.
+ * @param x_lo Rectangle minimum x coordinate.
+ * @param y_lo Rectangle minimum y coordinate.
+ * @param width_x Rectangle width along x.
+ * @param width_y Rectangle width along y.
+ * @param kernel Pointer to kernel interpolation table.
+ * @param kdim Dimension of kernel table.
+ * @param threshold Kernel threshold value.
+ *
+ * @return The kernel contribution value (normalized).
+ */
+template <typename GeomReal>
+inline double integrate_kernel_over_rectangle(const particle<GeomReal> *part,
+                                              double x_lo, double y_lo,
+                                              double width_x, double width_y,
+                                              const double *kernel, int kdim,
+                                              double threshold) {
+
+  /* The 2 Gauss-Legendre points of a cell (as fractions of its width). */
+  const double gauss[2] = {0.21132486540518713, 0.78867513459481287};
+
+  /* How many cells do we need to resolve the kernel? (each holds 2 sample
+   * points per axis) */
+  const double cells_per_sml = 0.5 * KERNEL_SAMPLES_PER_SML;
+  const int ncell_x =
+      std::max(1, static_cast<int>(ceil(cells_per_sml * width_x / part->sml)));
+  const int ncell_y =
+      std::max(1, static_cast<int>(ceil(cells_per_sml * width_y / part->sml)));
+  const double cell_x = width_x / ncell_x;
+  const double cell_y = width_y / ncell_y;
+
+  /* Sum the kernel over every sample point (the points are equally
+   * weighted). */
+  double kvalue_sum = 0.0;
+  for (int si = 0; si < 2 * ncell_x; si++) {
+
+    /* Get this sample's offset from the particle along x. */
+    const double dx = x_lo + (si / 2 + gauss[si % 2]) * cell_x - part->pos[0];
+
+    for (int sj = 0; sj < 2 * ncell_y; sj++) {
+
+      /* Get this sample's offset from the particle along y. */
+      const double dy =
+          y_lo + (sj / 2 + gauss[sj % 2]) * cell_y - part->pos[1];
+
+      /* Add the kernel contribution from this sample point. */
+      const double q = sqrt(dx * dx + dy * dy) / part->sml;
+      kvalue_sum += interpolate_kernel(q, kernel, kdim, threshold);
+    }
+  }
+
+  /* Average the kernel value over the sample points. */
+  const double kvalue =
+      kvalue_sum / static_cast<double>(4 * ncell_x * ncell_y);
+
+  /* Apply SPH normalization: kernel value / h^2 * rectangle area */
+  return kvalue / (part->sml * part->sml) * width_x * width_y;
+}
+
+/**
  * @brief Calculate contribution when entire pixel is inside the kernel.
  *
- * When the pixel is wholly contained within the kernel support, we evaluate
- * the kernel on a grid of points across the pixel (at least 3x3, and finer
- * when the kernel is narrow next to the pixel) and apply proper SPH
- * normalization.
+ * When the pixel is wholly contained within the kernel support, we integrate
+ * the kernel over the whole pixel (see integrate_kernel_over_rectangle).
  *
  * @param pix_x_min Pixel minimum x coordinate.
  * @param pix_y_min Pixel minimum y coordinate.
@@ -228,40 +296,18 @@ inline double pixel_inside_kernel_contribution(double pix_x_min,
                                                const double *kernel, int kdim,
                                                double threshold) {
 
-  /* Sample the pixel area on a grid fine enough to resolve the kernel (a
-   * pixel inside the kernel is under 2 smoothing lengths across, so this is
-   * bounded). */
-  const int grid = std::max(
-      3, static_cast<int>(ceil(KERNEL_SAMPLES_PER_SML * res / part->sml)));
-  double sum = 0.0;
-
-  for (int si = 0; si < grid; si++) {
-    for (int sj = 0; sj < grid; sj++) {
-      double sample_x = pix_x_min + (si + 0.5) * res / grid;
-      double sample_y = pix_y_min + (sj + 0.5) * res / grid;
-
-      double dx = sample_x - part->pos[0];
-      double dy = sample_y - part->pos[1];
-      double q = sqrt(dx * dx + dy * dy) / part->sml;
-
-      sum += interpolate_kernel(q, kernel, kdim, threshold);
-    }
-  }
-
-  double avg = sum / static_cast<double>(grid * grid);
-
-  /* Apply SPH normalization: kernel value / h^2 * pixel_area */
-  return avg / (part->sml * part->sml) * res * res;
+  /* The whole pixel is inside the kernel, so integrate over all of it. */
+  return integrate_kernel_over_rectangle(part, pix_x_min, pix_y_min, res, res,
+                                         kernel, kdim, threshold);
 }
 
 /**
  * @brief Calculate contribution when pixel is partially inside the kernel.
  *
- * When the pixel straddles the kernel boundary, we integrate the kernel on a
- * grid of points across the part of the pixel the kernel can reach (the
- * pixel's overlap with the square bounding the kernel). Sampling only the
- * overlap keeps the cost bounded however small the kernel is next to the
- * pixel.
+ * When the pixel straddles the kernel boundary, we integrate the kernel over
+ * the part of the pixel the kernel can reach (the pixel's overlap with the
+ * square bounding the kernel). Sampling only the overlap keeps the cost
+ * bounded however small the kernel is next to the pixel.
  *
  * @param part Pointer to the particle.
  * @param pix_x_min Pixel minimum x coordinate.
@@ -292,40 +338,71 @@ inline double pixel_kernel_partial_overlap_contribution(
     return 0.0;
   }
 
-  /* Sample finely enough to resolve the kernel, with a minimum of 4
-   * samples per axis. */
-  int n_sub_x = std::max(
-      4, static_cast<int>(ceil(KERNEL_SAMPLES_PER_SML * width_x / part->sml)));
-  int n_sub_y = std::max(
-      4, static_cast<int>(ceil(KERNEL_SAMPLES_PER_SML * width_y / part->sml)));
+  /* Integrate the kernel over the overlap. */
+  return integrate_kernel_over_rectangle(part, x_lo, y_lo, width_x, width_y,
+                                         kernel, kdim, threshold);
+}
 
-  double kvalue_sum = 0.0;
+/**
+ * @brief Calculate the weight of a particle's kernel in one pixel.
+ *
+ * @param part The particle.
+ * @param iii The pixel's index along x.
+ * @param jjj The pixel's index along y.
+ * @param kernel The kernel to use for the calculation.
+ * @param kdim The dimension of the kernel.
+ * @param threshold The threshold for the kernel.
+ * @param norm_factor The normalisation conserving flux when truncating.
+ * @param res The pixel resolution.
+ *
+ * @return The fraction of the particle's kernel in the pixel (0 if the
+ *         kernel doesn't reach it).
+ */
+template <typename GeomReal>
+inline double pixel_kernel_weight(const particle<GeomReal> *part, int iii,
+                                  int jjj, const double *kernel, int kdim,
+                                  double threshold, double norm_factor,
+                                  double res) {
 
-  /* Deterministic grid integration over the overlap area */
-  for (int si = 0; si < n_sub_x; si++) {
-    for (int sj = 0; sj < n_sub_y; sj++) {
+  /* Calculate the pixel bounds. */
+  double pix_x_min = iii * res;
+  double pix_x_max = (iii + 1) * res;
+  double pix_y_min = jjj * res;
+  double pix_y_max = (jjj + 1) * res;
 
-      /* Sample at sub-pixel positions */
-      double sample_x = x_lo + (si + 0.5) * width_x / n_sub_x;
-      double sample_y = y_lo + (sj + 0.5) * width_y / n_sub_y;
+  /* Calculate kernel support radius */
+  double kernel_radius = part->sml * threshold;
 
-      /* Calculate distance to particle */
-      double dx_s = sample_x - part->pos[0];
-      double dy_s = sample_y - part->pos[1];
-      double b_s = sqrt(dx_s * dx_s + dy_s * dy_s);
-      double q_s = b_s / part->sml;
+  /* Fast path: kernel wholly inside this pixel. */
+  double kvalue;
+  if (kernel_fully_inside_pixel(part, pix_x_min, pix_x_max, pix_y_min,
+                                pix_y_max, kernel_radius)) {
+    kvalue = 1.0; /* Entire kernel mass inside this pixel */
+  } else {
+    /* Determine overlap of kernel and pixel. */
+    double q_min, q_max, q_center;
+    calculate_pixel_kernel_overlap(part->pos[0], part->pos[1], pix_x_min,
+                                   pix_x_max, pix_y_min, pix_y_max, part->sml,
+                                   q_min, q_max, q_center);
 
-      /* Add kernel contribution from this sample point */
-      kvalue_sum += interpolate_kernel(q_s, kernel, kdim, threshold);
+    /* Pixels that don't overlap with the kernel at all get nothing. */
+    if (q_min >= threshold) {
+      return 0.0;
+    }
+
+    if (q_max < threshold) {
+      /* Pixel wholly inside kernel: integrate over the whole pixel. */
+      kvalue = pixel_inside_kernel_contribution(pix_x_min, pix_y_min, res,
+                                                part, kernel, kdim, threshold);
+    } else {
+      /* Partial overlap: integrate over pixel area. */
+      kvalue = pixel_kernel_partial_overlap_contribution(
+          part, pix_x_min, pix_y_min, kernel, kdim, threshold, res);
     }
   }
 
-  /* Average kernel value over sample points */
-  double kvalue_interpolated =
-      kvalue_sum / static_cast<double>(n_sub_x * n_sub_y);
-
-  /* Apply SPH normalization: kernel value / h^2 * overlap area */
-  return kvalue_interpolated / (part->sml * part->sml) * width_x * width_y;
+  /* Apply kernel normalization to conserve flux when truncated. */
+  return kvalue * norm_factor;
 }
 
 #endif /* KERNEL_SMOOTHING_FUNCS_H */
