@@ -263,6 +263,73 @@ def test_apply_filters_casts_lam_nu_to_input_dtype():
     assert result.shape == (3, 2)
 
 
+@pytest.mark.parametrize("touching", ["first", "last", "both", "neither"])
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+@pytest.mark.parametrize("space", ["nu", "lam"])
+def test_apply_filters_float32_spectra_match_float64(touching, ndim, space):
+    """Float32 spectra should give the float64 photometry at grid ends.
+
+    The filter is defined on the spectral grid itself, so rounding the grid
+    to float32 must neither zero the transmission at the first or last
+    sample nor leak transmission into a sample where it is zero.
+
+    Args:
+        touching (str): Which end(s) of the grid the filter has non-zero
+            transmission at ("first", "last", "both" or "neither").
+        ndim (int): The number of dimensions of the spectra array.
+        space (str): Whether to integrate over frequency ("nu") or
+            wavelength ("lam").
+    """
+    # Define a grid whose float32 rounding moves both end samples outwards
+    # in wavelength and in frequency
+    lam = np.linspace(912.3, 1e5, 1000) * angstrom
+    nlam = len(lam)
+    idx = np.arange(nlam)
+
+    # Define a filter on the grid with the requested end samples non-zero
+    transmission = {
+        "first": np.where(idx < nlam // 2, 1.0, 0.0),
+        "last": np.where(idx >= nlam // 2, 1.0, 0.0),
+        "both": np.ones(nlam),
+        "neither": np.where((idx > 1) & (idx < nlam - 2), 1.0, 0.0),
+    }[touching]
+    filters = FilterCollection(
+        generic_dict={"generic/filter.f1": transmission},
+        new_lam=lam,
+    )
+
+    # Build spectra of the requested dimensionality at both precisions
+    shape = (2, 3)[: ndim - 1] + (nlam,)
+    spectra64 = np.ascontiguousarray(
+        np.broadcast_to(np.linspace(0.2, 1.4, nlam), shape)
+    )
+    spectra32 = np.ascontiguousarray(spectra64, dtype=np.float32)
+
+    # The grid is passed in double precision either way
+    if space == "nu":
+        grid = {"nu": (c / lam).to("Hz").value}
+    else:
+        grid = {"lam": lam.value}
+
+    # Compute the photometry at each precision
+    reference = filters.apply_filters(spectra64, out_dtype=np.float64, **grid)
+    result = filters.apply_filters(spectra32, out_dtype=np.float64, **grid)
+
+    assert result.shape == (1,) + shape[:-1]
+    np.testing.assert_allclose(result, reference, rtol=5e-6)
+
+    # A grid passed with its units attached must give the same photometry
+    if space == "nu":
+        with_units = filters.apply_filters(
+            spectra32, out_dtype=np.float64, nu=(c / lam).to("Hz")
+        )
+    else:
+        with_units = filters.apply_filters(
+            spectra32, out_dtype=np.float64, lam=lam
+        )
+    np.testing.assert_array_equal(with_units, result)
+
+
 def test_photometry_collection_addition():
     """Photometry collections with matching filters should add."""
     lam = np.linspace(1000, 5000, 500) * angstrom

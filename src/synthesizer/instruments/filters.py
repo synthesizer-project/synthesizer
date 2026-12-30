@@ -1061,6 +1061,7 @@ class FilterCollection:
         xs,
         space="nu",
         method="trapz",
+        interp_xs=None,
     ):
         """Get cached batched weights/denominators for a grid.
 
@@ -1068,6 +1069,9 @@ class FilterCollection:
             xs (np.ndarray): Integration grid.
             space (str): Either "lam" or "nu".
             method (str): Integration method.
+            interp_xs (np.ndarray): The grid the transmission curves are
+                interpolated onto, for when xs is a reduced precision cast
+                of it. If None, xs is used.
 
         Returns:
             tuple[np.ndarray, np.ndarray]: (weights_2d, denominators)
@@ -1109,11 +1113,15 @@ class FilterCollection:
                 trans = native_payload["transmission_2d"]
 
         if trans is None:
+            # Interpolate on the grid as it was given: rounding it to the
+            # spectra's precision can push samples over the ends of a
+            # filter's wavelength range (zeroing them) or across a zero in
+            # its transmission.
             trans = np.ascontiguousarray(
                 np.vstack(
                     [
                         self.filters[code]._interpolate_transmission(
-                            xarr,
+                            xarr if interp_xs is None else interp_xs,
                             self.filters[code]._original_nu
                             if space == "nu"
                             else self.filters[code]._original_lam,
@@ -1218,17 +1226,20 @@ class FilterCollection:
                 )
 
             # The xs will be frequency values in Hz matching the input dtype
-            xs = np.asarray((c / self.lam).to("Hz").value, dtype=input_dtype)
+            interp_xs = (c / self.lam).to("Hz").value
+            xs = np.asarray(interp_xs, dtype=input_dtype)
             space = "nu"
 
         # Frequencies provided, xs will be frequency values in Hz
         elif nu is not None:
-            xs = np.asarray(nu, dtype=input_dtype)
+            interp_xs = np.asarray(nu)
+            xs = np.asarray(interp_xs, dtype=input_dtype)
             space = "nu"
 
         # Wavelengths provided, xs will be wavelength values in Angstrom
         else:
-            xs = np.asarray(lam, dtype=input_dtype)
+            interp_xs = np.asarray(lam)
+            xs = np.asarray(interp_xs, dtype=input_dtype)
             space = "lam"
 
         # If nthreads is -1 we use all available threads
@@ -1248,6 +1259,7 @@ class FilterCollection:
             xs,
             space=space,
             method=integration_method,
+            interp_xs=interp_xs,
         )
 
         # Get and return the photometry by applying the filter curves
