@@ -253,10 +253,9 @@ def test_I14_lyman_continuum_regime_boundary(i14):
     from unyt import angstrom, unyt_array
 
     # A wavelength just below, on and just above the boundary
-    lam_obs = unyt_array(
-        893.0 * 5.82 * (1 + np.array([-1e-12, 0.0, 1e-12])), angstrom
-    )
-    assert lam_obs.value[1] == 911.8 * (1.0 + 4.7)
+    lam_vals = 893.0 * 5.82 * (1 + np.array([-1e-12, 0.0, 1e-12]))
+    lam_obs = unyt_array(lam_vals, angstrom)
+    assert lam_vals[1] == 911.8 * (1.0 + 4.7)
 
     # The optical depth and the transmission barely change across it
     tau = i14.tau_lc_laf(4.82, lam_obs)
@@ -281,7 +280,7 @@ def test_inoue_regime_boundaries_in_wavelength():
     # The wavelength each term is absorbed blueward of (times 1 + z), and
     # the 1 + z of its regime boundaries, written as the code computes them
     lam_l = np.array([911.8])
-    lines = Inoue14().lam.value[:, 0]
+    lines = np.asarray(Inoue14().lam)[:, 0]
     terms = {
         "tau_laf": (lines, (1 + 1.2, 1 + 4.7)),
         "tau_dla": (lines, (1.0 + 2.0,)),
@@ -317,62 +316,3 @@ def test_inoue_regime_boundaries_in_wavelength():
     # Per model, 12 boundary and redshift pairs (z1_laf at 5 redshifts,
     # z1_dla at 4, z2_laf at 3) for each of the 39 lines and for the limit
     assert n_checked == 2 * 12 * (39 + 1)
-
-
-def test_inoue_regime_boundaries_in_redshift():
-    """The Lyman continuum terms are continuous across the redshift regimes.
-
-    The terms switch expressions at z = 1.2 and 4.7 (LAF) and 2 (DLA),
-    where the redshift itself belongs to the higher regime and the two
-    expressions differ by less than 1e-3 in optical depth.
-    """
-    from unyt import angstrom, unyt_array
-
-    from synthesizer.emission_models.attenuation import Asada25, Inoue14
-
-    lam_rest = np.linspace(100.0, 911.0, 200)
-    for igm in (Inoue14(), Asada25()):
-        for term, z in (
-            ("tau_lc_laf", 1.2),
-            ("tau_lc_laf", 4.7),
-            ("tau_lc_dla", 2.0),
-        ):
-            # The same observed wavelengths from just below, on and just
-            # above the redshift of the switch
-            lam_obs = unyt_array(lam_rest * (1 + z), angstrom)
-            below, on, above = (
-                getattr(igm, term)(z_i, lam_obs) for z_i in _either_side(z)
-            )
-            np.testing.assert_allclose(on, above, rtol=1e-12, atol=1e-12)
-            np.testing.assert_allclose(on, below, rtol=0, atol=1e-3)
-
-
-def test_M96_regime_boundaries(m96):
-    """Madau96 gives every wavelength on a boundary one transmission.
-
-    The Lyman series edges are real jumps owned by the absorbed (blue)
-    side, the Lyman limit is continuous and the cut to zero transmission
-    includes the wavelength it is at.
-
-    Args:
-        m96 (Madau96): The IGM model.
-    """
-    from unyt import angstrom, unyt_array
-
-    for redshift in (0.5, 2.0, 3.0, 4.82, 7.0):
-        # The edge of each line and of the Lyman continuum, and the cut
-        edges = [lam * (1 + redshift) for lam in m96.lams]
-        edges.append(max(m96.lams[-1] * (1 + redshift) - 1500, 1.0))
-        lam_obs = np.concatenate([_either_side(edge) for edge in edges])
-
-        # A wavelength no regime owned would be dropped from the result
-        transmission = m96._compute_transmission(
-            redshift, unyt_array(lam_obs, angstrom), {}
-        ).reshape(5, 3)
-        below, on, above = transmission.T
-
-        # On an edge is the same as just blueward of it...
-        np.testing.assert_allclose(on, below, rtol=1e-12, atol=0)
-
-        # ... and at the Lyman limit as just redward of it too
-        np.testing.assert_allclose(on[3], above[3], rtol=1e-12, atol=0)

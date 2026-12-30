@@ -258,7 +258,8 @@ def test_node_on_regime_boundary(cls):
     Args:
         cls (type): The IGM model.
     """
-    lam = unyt_array([500.0, 893.0, 1000.0], angstrom)
+    lam_vals = np.array([500.0, 893.0, 1000.0])
+    lam = unyt_array(lam_vals, angstrom)
     igm = cls().tabulate(lam, z_max=5.0)
 
     # Make sure a node really is on the boundary
@@ -266,7 +267,7 @@ def test_node_on_regime_boundary(cls):
 
     # Either side of the node the table agrees with the exact model
     for z in (4.81, 4.82, 4.83):
-        lam_obs = unyt_array(lam.value * (1 + z), angstrom)
+        lam_obs = unyt_array(lam_vals * (1 + z), angstrom)
         np.testing.assert_allclose(
             igm.get_transmission(z, lam_obs),
             _exact(igm, z, lam_obs),
