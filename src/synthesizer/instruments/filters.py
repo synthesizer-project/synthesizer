@@ -931,11 +931,11 @@ class FilterCollection:
                 # Get the indices of the gaps
                 gaps = np.where(diffs > min_res)[0]
 
-                # Loop over the gaps and fill them
-                for g in gaps:
-                    new_lam = np.insert(
-                        new_lam, g + 1, (new_lam[g] + new_lam[g + 1]) / 2
-                    )
+                # Fill every gap with its midpoint in a single insert (the
+                # indices are all relative to the array before this pass)
+                new_lam = np.insert(
+                    new_lam, gaps + 1, (new_lam[gaps] + new_lam[gaps + 1]) / 2
+                )
 
                 # Get the new minimum resolution
                 diffs = np.diff(new_lam)

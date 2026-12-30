@@ -19,7 +19,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
-from unyt import Hz, angstrom, c, erg, s
+from unyt import Hz, angstrom, c, erg, s, unyt_array
 
 from synthesizer import exceptions
 from synthesizer.instruments import Filter, FilterCollection
@@ -657,6 +657,100 @@ class TestFilterCollectionOperations:
         # Should have wavelength array spanning both filters
         assert fc.lam.min() < 2000 * angstrom
         assert fc.lam.max() > 5000 * angstrom
+
+    def test_fill_gaps_grid_is_clean(self):
+        """Test the gap filled grid has no duplicates and is not bloated.
+
+        Two well separated filters on a shared grid leave a wide gap. The
+        filled grid must be strictly increasing, no coarser than the filters'
+        own grid and no finer than half of it (each gap is only ever halved).
+        """
+        # Define two narrow filters far apart on the same wavelength grid
+        lam = np.linspace(1000, 20000, 10000)
+        filters = [
+            Filter(
+                f"generic/box{i}",
+                transmission=(np.abs(lam - cent) < 100).astype(float),
+                new_lam=unyt_array(lam, angstrom),
+            )
+            for i, cent in enumerate((5000, 12000))
+        ]
+
+        # Combine them with gap filling (the default)
+        fc = FilterCollection(filters=filters, fill_gaps=True)
+
+        # Get the spacing of the filters' grid and of the merged grid
+        step = np.max(np.diff(lam))
+        diffs = np.diff(fc._lam)
+
+        # No duplicated or out of order wavelengths
+        assert diffs.min() > 0
+
+        # The gap is filled down to the filters' own resolution...
+        assert diffs.max() <= step
+
+        # ... and no further than one halving beyond it
+        assert diffs.min() > step / 2
+        assert fc._lam.size <= 2 * (fc._lam[-1] - fc._lam[0]) / step + 1
+
+    def test_fill_gaps_false_grid(self):
+        """Test the merged grid without gap filling.
+
+        The grid must hold exactly each filter's non-zero samples plus the 10
+        padding samples either side of each filter, leaving the gap empty.
+        """
+        # Define two narrow filters far apart on the same wavelength grid
+        lam = np.linspace(1000, 20000, 10000)
+        transmissions = [
+            (np.abs(lam - cent) < 100).astype(float) for cent in (5000, 12000)
+        ]
+        filters = [
+            Filter(
+                f"generic/box{i}",
+                transmission=t,
+                new_lam=unyt_array(lam, angstrom),
+            )
+            for i, t in enumerate(transmissions)
+        ]
+
+        # Combine them without gap filling
+        fc = FilterCollection(filters=filters, fill_gaps=False)
+
+        # Every non-zero sample of each filter is kept exactly
+        for t in transmissions:
+            assert np.all(np.isin(lam[t > 0], fc._lam))
+
+        # Nothing but those samples and the padding is included
+        n_non_zero = sum(int((t > 0).sum()) for t in transmissions)
+        assert fc._lam.size == n_non_zero + 20 * len(filters)
+        assert np.all(np.diff(fc._lam) > 0)
+
+        # The gap between the filters is left open
+        assert np.max(np.diff(fc._lam)) > 1000
+
+    def test_fill_gaps_no_gaps_is_noop(self):
+        """Test gap filling changes nothing when there are no gaps.
+
+        Overlapping filters on a shared grid leave nothing to fill, so the
+        merged grid must be identical with and without gap filling.
+        """
+        # Define two overlapping filters on the same wavelength grid
+        lam = np.linspace(1000, 20000, 10000)
+        filters = [
+            Filter(
+                f"generic/box{i}",
+                transmission=(np.abs(lam - cent) < 600).astype(float),
+                new_lam=unyt_array(lam, angstrom),
+            )
+            for i, cent in enumerate((5000, 6000))
+        ]
+
+        # Combine them with and without gap filling
+        filled = FilterCollection(filters=filters, fill_gaps=True)
+        unfilled = FilterCollection(filters=filters, fill_gaps=False)
+
+        # The two grids must be the same array
+        assert np.array_equal(filled._lam, unfilled._lam)
 
     def test_plot_transmission_curves(self, lam_linear):
         """Test plot_transmission_curves method."""
