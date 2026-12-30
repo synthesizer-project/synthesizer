@@ -193,7 +193,19 @@ class Particles:
             raise exceptions.InconsistentArguments(
                 "Can't centre coordinates without a centre."
             )
-        return self.coordinates - self.centre
+
+        # Centre one axis at a time (this is much quicker than broadcasting
+        # the centre over every particle)
+        centred = np.empty(
+            self._coordinates.shape,
+            dtype=np.result_type(self._coordinates, self._centre),
+        )
+        for i in range(3):
+            np.subtract(
+                self._coordinates[:, i], self._centre[i], out=centred[:, i]
+            )
+
+        return unyt_array(centred, self.coordinates.units)
 
     def get_projected_angular_coordinates(
         self,
