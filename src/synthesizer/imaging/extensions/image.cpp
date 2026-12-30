@@ -47,9 +47,7 @@
  * @param tile The tile.
  * @param buf The tile's accumulation buffer (tile pixels x nimgs).
  * @param threshold The threshold for the kernel.
- * @param kdim The dimension of the kernel.
- * @param kernel The kernel to use for the calculation.
- * @param norm_factor The normalisation conserving flux when truncating.
+ * @param table The kernel integral table.
  * @param nimgs The number of images to populate.
  * @param pix_values The pixel values to use for each image.
  * @param res The pixel resolution.
@@ -57,8 +55,7 @@
 template <typename GeomReal, typename SigReal>
 static void populate_tile_recursive(const cell<GeomReal> *c,
                                     const image_tile &tile, double *buf,
-                                    double threshold, int kdim,
-                                    const double *kernel, double norm_factor,
+                                    double threshold, const double *table,
                                     int nimgs, const SigReal *pix_values,
                                     double res) {
 
@@ -72,8 +69,8 @@ static void populate_tile_recursive(const cell<GeomReal> *c,
     for (int ip = 0; ip < 8; ip++) {
       const cell<GeomReal> *cp = &c->progeny[ip];
       if (cp->part_count > 0) {
-        populate_tile_recursive(cp, tile, buf, threshold, kdim, kernel,
-                                norm_factor, nimgs, pix_values, res);
+        populate_tile_recursive(cp, tile, buf, threshold, table, nimgs,
+                                pix_values, res);
       }
     }
     return;
@@ -95,8 +92,8 @@ static void populate_tile_recursive(const cell<GeomReal> *c,
     const SigReal *values = &pix_values[(size_t)part->index * nimgs];
     for (int iii = i_lo; iii <= i_hi; iii++) {
       for (int jjj = j_lo; jjj <= j_hi; jjj++) {
-        double kvalue = pixel_kernel_weight(part, iii, jjj, kernel, kdim,
-                                            threshold, norm_factor, res);
+        double kvalue =
+            pixel_kernel_weight(part, iii, jjj, table, threshold, res);
         if (kvalue == 0.0) {
           continue;
         }
@@ -124,14 +121,12 @@ static void populate_tile_recursive(const cell<GeomReal> *c,
  *
  * @param pix_values: The particle data to be sorted into pixels
  *                    (luminosity/flux/mass etc.).
- * @param kernel: The kernel data (integrated along the z axis and softed by
- *                impact parameter).
+ * @param table: The kernel integral table (see
+ *               build_kernel_integral_table).
  * @param res: The pixel resolution.
  * @param npix_x: The number of pixels along the x axis.
  * @param npix_y: The number of pixels along the y axis.
  * @param threshold: The threshold of the SPH kernel.
- * @param kdim: The number of elements in the kernel.
- * @param norm_factor: The normalisation conserving flux when truncating.
  * @param img: The image to be populated.
  * @param nimgs: The number of images to populate.
  * @param root: The root of the tree.
@@ -139,10 +134,9 @@ static void populate_tile_recursive(const cell<GeomReal> *c,
  */
 template <typename GeomReal, typename SigReal>
 static void populate_smoothed_image(const SigReal *pix_values,
-                                    const double *kernel, const double res,
+                                    const double *table, const double res,
                                     const int npix_x, const int npix_y,
-                                    const double threshold, const int kdim,
-                                    double norm_factor, SigReal *img,
+                                    const double threshold, SigReal *img,
                                     const int nimgs, cell<GeomReal> *root,
                                     const int nthreads) {
 
@@ -176,8 +170,8 @@ static void populate_smoothed_image(const SigReal *pix_values,
 
       /* Accumulate the tile's kernels. */
       std::fill(buf.begin(), buf.begin() + nbuf, 0.0);
-      populate_tile_recursive(root, tile, buf.data(), threshold, kdim, kernel,
-                              norm_factor, nimgs, pix_values, res);
+      populate_tile_recursive(root, tile, buf.data(), threshold, table, nimgs,
+                              pix_values, res);
 
       /* Add the tile to the image, one contiguous row of pixels at a time
        * (no other tile touches these pixels). */
@@ -302,13 +296,18 @@ PyObject *make_img(PyObject *self, PyObject *args) {
 
       toc("make_img.create_output_array");
 
-      /* Compute normalization to conserve flux when truncating kernel. */
-      double norm_factor = compute_kernel_norm(kernel, kdim, threshold);
+      /* Integrate the kernel over rectangles once, so the weight of a
+       * pixel is a few look ups (normalised to conserve flux, truncated or
+       * not). */
+      tic("make_img.build_kernel_integral_table");
+      const std::vector<double> table =
+          build_kernel_integral_table(kernel, kdim, threshold);
+      toc("make_img.build_kernel_integral_table");
 
       /* Populate the image. */
-      populate_smoothed_image<GeomReal, SigReal>(
-          pix_values, kernel, res, npix_x, npix_y, threshold, kdim,
-          norm_factor, img, nimgs, root, nthreads);
+      populate_smoothed_image<GeomReal, SigReal>(pix_values, table.data(), res,
+                                                 npix_x, npix_y, threshold,
+                                                 img, nimgs, root, nthreads);
 
       /* Cleanup the cell tree. */
       cleanup_cell_tree<GeomReal>(root);

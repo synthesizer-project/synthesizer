@@ -193,18 +193,15 @@ static void apply_tile_weights(const std::vector<kernel_weight> &weights,
  * @param weights The weights recorded so far (appended to).
  * @param flush The function applying the weights and emptying the list.
  * @param threshold The threshold for the kernel.
- * @param kdim The dimension of the kernel.
- * @param kernel The kernel to use for the calculation.
- * @param norm_factor The normalisation conserving flux when truncating.
+ * @param table The kernel integral table.
  * @param res The pixel resolution.
  */
 template <typename GeomReal, typename Flush>
 static void record_tile_weights(const cell<GeomReal> *c,
                                 const image_tile &tile,
                                 std::vector<kernel_weight> &weights,
-                                Flush &flush, double threshold, int kdim,
-                                const double *kernel, double norm_factor,
-                                double res) {
+                                Flush &flush, double threshold,
+                                const double *table, double res) {
 
   /* Skip cells whose kernels can't reach the tile. */
   if (!cell_reaches_tile(c, tile, threshold, res)) {
@@ -216,8 +213,7 @@ static void record_tile_weights(const cell<GeomReal> *c,
     for (int ip = 0; ip < 8; ip++) {
       const cell<GeomReal> *cp = &c->progeny[ip];
       if (cp->part_count > 0) {
-        record_tile_weights(cp, tile, weights, flush, threshold, kdim, kernel,
-                            norm_factor, res);
+        record_tile_weights(cp, tile, weights, flush, threshold, table, res);
       }
     }
     return;
@@ -238,8 +234,8 @@ static void record_tile_weights(const cell<GeomReal> *c,
     /* Record the weight of every pixel the kernel reaches. */
     for (int iii = i_lo; iii <= i_hi; iii++) {
       for (int jjj = j_lo; jjj <= j_hi; jjj++) {
-        double kvalue = pixel_kernel_weight(part, iii, jjj, kernel, kdim,
-                                            threshold, norm_factor, res);
+        double kvalue =
+            pixel_kernel_weight(part, iii, jjj, table, threshold, res);
         if (kvalue == 0.0) {
           continue;
         }
@@ -266,14 +262,11 @@ static void record_tile_weights(const cell<GeomReal> *c,
  * does.
  *
  * @param spectra The particle spectra (npart x nlam).
- * @param kernel The kernel data (integrated along the z axis and softed by
- *               impact parameter).
+ * @param table The kernel integral table (see build_kernel_integral_table).
  * @param res The pixel resolution.
  * @param npix_x The number of pixels along the x axis.
  * @param npix_y The number of pixels along the y axis.
  * @param threshold The threshold of the SPH kernel.
- * @param kdim The number of elements in the kernel.
- * @param norm_factor The normalisation conserving flux when truncating.
  * @param cube The spectral cube to populate (npix_x x npix_y x
  *             rebin.nlam_out).
  * @param nlam The number of wavelengths the spectra are on.
@@ -283,11 +276,12 @@ static void record_tile_weights(const cell<GeomReal> *c,
  *              wavelengths.
  */
 template <typename GeomReal, typename SigReal>
-static void populate_spectral_cube(
-    const SigReal *spectra, const double *kernel, const double res,
-    const int npix_x, const int npix_y, const double threshold, const int kdim,
-    double norm_factor, SigReal *cube, const int nlam, cell<GeomReal> *root,
-    const int nthreads, const rebinning &rebin) {
+static void populate_spectral_cube(const SigReal *spectra, const double *table,
+                                   const double res, const int npix_x,
+                                   const int npix_y, const double threshold,
+                                   SigReal *cube, const int nlam,
+                                   cell<GeomReal> *root, const int nthreads,
+                                   const rebinning &rebin) {
 
   tic("populate_spectral_cube");
 
@@ -328,8 +322,7 @@ static void populate_spectral_cube(
 
       /* Record the tile's kernel weights (applying them whenever the list
        * fills up) and apply whatever is left at the end. */
-      record_tile_weights(root, tile, weights, flush, threshold, kdim, kernel,
-                          norm_factor, res);
+      record_tile_weights(root, tile, weights, flush, threshold, table, res);
       flush();
     }
   }
@@ -490,13 +483,18 @@ PyObject *make_spectral_cube(PyObject *self, PyObject *args) {
 
       toc("make_spectral_cube.create_output_array");
 
-      /* Compute normalization to conserve flux when truncating kernel. */
-      double norm_factor = compute_kernel_norm(kernel, kdim, threshold);
+      /* Integrate the kernel over rectangles once, so the weight of a
+       * pixel is a few look ups (normalised to conserve flux, truncated or
+       * not). */
+      tic("make_spectral_cube.build_kernel_integral_table");
+      const std::vector<double> table =
+          build_kernel_integral_table(kernel, kdim, threshold);
+      toc("make_spectral_cube.build_kernel_integral_table");
 
       /* Populate the cube. */
       populate_spectral_cube<GeomReal, SigReal>(
-          spectra, kernel, res, npix_x, npix_y, threshold, kdim, norm_factor,
-          cube, nlam, root, nthreads, rebin);
+          spectra, table.data(), res, npix_x, npix_y, threshold, cube, nlam,
+          root, nthreads, rebin);
 
       /* Cleanup the cell tree. */
       cleanup_cell_tree<GeomReal>(root);
