@@ -28,7 +28,10 @@ from unyt import (
 )
 
 from synthesizer import exceptions
-from synthesizer.cosmology import get_luminosity_distance
+from synthesizer.cosmology import (
+    get_angular_diameter_distance,
+    get_luminosity_distance,
+)
 from synthesizer.synth_warnings import warn
 from synthesizer.units import Units, accepts, convert_in_place
 
@@ -73,8 +76,13 @@ def _get_arcsec_per_kpc_at_z(cosmo, redshift):
         )
         return (kpc / _LOCAL_DISTANCE).to("").value * (180 / np.pi) * 3600
 
-    # Get the conversion factor from the cosmology
-    arcsec_per_kpc = cosmo.arcsec_per_kpc_proper(redshift).value
+    # Get the conversion factor from the (cached) angular diameter distance,
+    # i.e. the number of arcseconds in a radian over the distance in kpc
+    arcsec_per_kpc = (
+        (180 / np.pi)
+        * 3600
+        / (get_angular_diameter_distance(cosmo, redshift).value * 1000)
+    )
 
     # Ensure the conversion factor is finite and positive
     if not np.isfinite(arcsec_per_kpc) or arcsec_per_kpc <= 0:
