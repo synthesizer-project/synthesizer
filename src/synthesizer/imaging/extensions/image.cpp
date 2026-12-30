@@ -1,5 +1,5 @@
 /******************************************************************************
- * C functions for calculating the value of a stellar particles SPH kernel
+ * C functions for smoothing particles into images with their SPH kernels.
  *****************************************************************************/
 
 /* C includes. */
@@ -92,7 +92,7 @@ static void populate_tile_recursive(const cell<GeomReal> *c,
     }
 
     /* Loop over those pixels adding the particle's contribution. */
-    const SigReal *values = &pix_values[part->index * nimgs];
+    const SigReal *values = &pix_values[(size_t)part->index * nimgs];
     for (int iii = i_lo; iii <= i_hi; iii++) {
       for (int jjj = j_lo; jjj <= j_hi; jjj++) {
         double kvalue = pixel_kernel_weight(part, iii, jjj, kernel, kdim,
@@ -138,11 +138,15 @@ static void populate_tile_recursive(const cell<GeomReal> *c,
  * @param nthreads: The number of threads to use.
  */
 template <typename GeomReal, typename SigReal>
-static void populate_smoothed_image_tiled(
-    const SigReal *pix_values, const double *kernel, const double res,
-    const int npix_x, const int npix_y, const double threshold, const int kdim,
-    double norm_factor, SigReal *img, const int nimgs, cell<GeomReal> *root,
-    const int nthreads) {
+static void populate_smoothed_image(const SigReal *pix_values,
+                                    const double *kernel, const double res,
+                                    const int npix_x, const int npix_y,
+                                    const double threshold, const int kdim,
+                                    double norm_factor, SigReal *img,
+                                    const int nimgs, cell<GeomReal> *root,
+                                    const int nthreads) {
+
+  tic("populate_smoothed_image");
 
   /* Cut the image into tiles. */
   std::vector<image_tile> tiles =
@@ -187,47 +191,6 @@ static void populate_smoothed_image_tiled(
       }
     }
   }
-}
-
-/**
- * @brief Populate the image.
- *
- * This is a wrapper which will call the correct version of the function to
- * populate the image based on whether or not OpenMP is available and the
- * number of threads to use.
- *
- * @param pix_values: The particle data to be sorted into pixels
- *                    (luminosity/flux/mass etc.).
- * @param kernel: The kernel data (integrated along the z axis and softed by
- *                impact parameter).
- * @param res: The pixel resolution.
- * @param npix_x: The number of pixels along the x axis.
- * @param npix_y: The number of pixels along the y axis.
- * @param npart: The number of particles.
- * @param threshold: The threshold of the SPH kernel.
- * @param kdim: The number of elements in the kernel.
- * @param img: The image to be populated.
- * @param nimgs: The number of images to populate.
- * @param root: The root of the tree.
- * @param nthreads: The number of threads to use.
- */
-template <typename GeomReal, typename SigReal>
-void populate_smoothed_image(const SigReal *pix_values, const double *kernel,
-                             const double res, const int npix_x,
-                             const int npix_y, const int npart,
-                             const double threshold, const int kdim,
-                             SigReal *img, const int nimgs,
-                             cell<GeomReal> *root, const int nthreads) {
-  tic("populate_smoothed_image");
-  (void)npart;
-
-  /* Compute normalization to conserve flux when truncating kernel. */
-  double norm_factor = compute_kernel_norm(kernel, kdim, threshold);
-
-  /* Populate the image tile by tile. */
-  populate_smoothed_image_tiled(pix_values, kernel, res, npix_x, npix_y,
-                                threshold, kdim, norm_factor, img, nimgs, root,
-                                nthreads);
 
   toc("populate_smoothed_image");
 }
@@ -247,10 +210,12 @@ void populate_smoothed_image(const SigReal *pix_values, const double *kernel,
  * @param np_kernel: The kernel data (integrated along the z axis and
  * softed by impact parameter).
  * @param res: The pixel resolution.
- * @param npix: The number of pixels along an axis.
+ * @param npix_x: The number of pixels along the x axis.
+ * @param npix_y: The number of pixels along the y axis.
  * @param npart: The number of particles.
  * @param threshold: The threshold of the SPH kernel.
  * @param kdim: The number of elements in the kernel.
+ * @param nimgs: The number of images to populate.
  * @param nthreads: The number of threads to use.
  */
 PyObject *make_img(PyObject *self, PyObject *args) {
@@ -337,10 +302,13 @@ PyObject *make_img(PyObject *self, PyObject *args) {
 
       toc("make_img.create_output_array");
 
+      /* Compute normalization to conserve flux when truncating kernel. */
+      double norm_factor = compute_kernel_norm(kernel, kdim, threshold);
+
       /* Populate the image. */
       populate_smoothed_image<GeomReal, SigReal>(
-          pix_values, kernel, res, npix_x, npix_y, npart, threshold, kdim, img,
-          nimgs, root, nthreads);
+          pix_values, kernel, res, npix_x, npix_y, threshold, kdim,
+          norm_factor, img, nimgs, root, nthreads);
 
       /* Cleanup the cell tree. */
       cleanup_cell_tree<GeomReal>(root);
