@@ -1141,12 +1141,6 @@ class FilterCollection:
                 j0 = int(nonzero[0]) - 1
                 j1 = int(nonzero[-1]) + 2
 
-                # Simpson pairs must stay aligned with those of the whole
-                # grid, so start on an even sample and end on one too
-                if method == "simps":
-                    j0 -= j0 % 2
-                    j1 += (j1 - 1) % 2
-
                 # Clamp the support to the grid
                 starts[i] = max(j0, 0)
                 ends[i] = min(j1, xarr.shape[0])
