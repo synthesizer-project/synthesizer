@@ -1533,7 +1533,7 @@ class Sed:
             vel_shifts = np.empty(z.size, dtype=np.float64)
             np.divide(
                 velocity.reshape(-1),
-                float(c.value) * get_attr_unit_conversion(c.units, km / s),
+                float(c) * get_attr_unit_conversion(c.units, km / s),
                 out=vel_shifts,
             )
 
