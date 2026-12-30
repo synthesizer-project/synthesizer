@@ -53,6 +53,11 @@
  * costs next to nothing extra. */
 #define MAX_TILE_WEIGHTS 262144
 
+/* The stride (in bytes) used to touch every page of a new cube. This is the
+ * smallest page there is, with bigger pages we just touch each a few times
+ * over. */
+#define CUBE_PAGE_BYTES 4096
+
 /**
  * @brief The weights rebinning spectra onto the cube's wavelengths.
  *
@@ -487,6 +492,21 @@ PyObject *make_spectral_cube(PyObject *self, PyObject *args) {
         return NULL;
       }
       SigReal *cube = (SigReal *)PyArray_DATA(np_cube);
+
+      /* Touch every page of the cube now, each thread taking one run of
+       * pages. The memory only really arrives when it is first touched, and
+       * leaving that to the tile loop has the threads queueing on the
+       * operating system (touching the pages here instead more than halves
+       * the time to populate a big cube on many threads). */
+      char *cube_bytes = (char *)cube;
+      const long long cube_nbytes = (long long)PyArray_NBYTES(np_cube);
+#ifdef WITH_OPENMP
+#pragma omp parallel for schedule(static) \
+    num_threads(nthreads) if (nthreads > 1)
+#endif
+      for (long long b = 0; b < cube_nbytes; b += CUBE_PAGE_BYTES) {
+        cube_bytes[b] = 0;
+      }
 
       toc("make_spectral_cube.create_output_array");
 
