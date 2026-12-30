@@ -4,9 +4,11 @@
  * This uses the same tiles as the image extension (see tiling.h), but a
  * spectral cube can have far more wavelengths than an image has filters, so
  * a pixel's spectrum alone can overflow the cache. Each tile therefore first
- * records the weight of every kernel pixel it contains, then applies those
+ * records the weights of the kernel pixels it contains, then applies those
  * weights one block of wavelengths at a time, keeping the working buffer
- * cache sized however many wavelengths there are.
+ * cache sized however many wavelengths there are. The weights are applied
+ * whenever the list of them fills up, so it stays a fixed size however many
+ * kernels reach a tile.
  *****************************************************************************/
 
 /* C includes. */
@@ -41,6 +43,11 @@
  * (TILE_BUFFER_BYTES) this sets the tile size. */
 #define WAVELENGTH_BLOCK 256
 
+/* The number of kernel weights a tile records before applying them (4 MB
+ * per thread). This is many more than a tile has pixels, so applying them
+ * costs next to nothing extra. */
+#define MAX_TILE_WEIGHTS 262144
+
 /**
  * @brief The weight of one particle's kernel in one pixel of a tile.
  */
@@ -57,25 +64,82 @@ struct kernel_weight {
 };
 
 /**
+ * @brief Add a tile's recorded kernel weights to the spectral cube.
+ *
+ * The weights are applied to one block of wavelengths at a time in a cache
+ * sized buffer, which is then added to the cube.
+ *
+ * @param weights The weights to apply.
+ * @param tile The tile.
+ * @param spectra The particle spectra (npart x nlam).
+ * @param cube The spectral cube to populate (npix_x x npix_y x nlam).
+ * @param buf The thread's accumulation buffer (tile pixels x block).
+ * @param nlam The number of wavelengths.
+ * @param block The number of wavelengths applied at once.
+ * @param npix_y The number of pixels along the y axis.
+ */
+template <typename SigReal>
+static void apply_tile_weights(const std::vector<kernel_weight> &weights,
+                               const image_tile &tile, const SigReal *spectra,
+                               SigReal *cube, std::vector<double> &buf,
+                               const int nlam, const int block,
+                               const int npix_y) {
+
+  /* Get the tile's size. */
+  const int tile_height = tile.j_max - tile.j_min;
+  const int tile_pix = (tile.i_max - tile.i_min) * tile_height;
+
+  /* Apply the weights one block of wavelengths at a time. */
+  for (int lam0 = 0; lam0 < nlam; lam0 += block) {
+    const int nb = std::min(block, nlam - lam0);
+
+    /* Accumulate this block for every weight. */
+    std::fill(buf.begin(), buf.begin() + (size_t)tile_pix * nb, 0.0);
+    for (const kernel_weight &w : weights) {
+      const SigReal *spec = &spectra[(size_t)w.index * nlam + lam0];
+      double *pix = &buf[(size_t)w.pix * nb];
+      for (int k = 0; k < nb; k++) {
+        pix[k] += w.weight * static_cast<double>(spec[k]);
+      }
+    }
+
+    /* Add the block to the cube (no other tile touches these pixels). */
+    for (int iii = tile.i_min; iii < tile.i_max; iii++) {
+      for (int jjj = tile.j_min; jjj < tile.j_max; jjj++) {
+        SigReal *out = &cube[((size_t)iii * npix_y + jjj) * nlam + lam0];
+        const double *pix = &buf[(size_t)((iii - tile.i_min) * tile_height +
+                                          (jjj - tile.j_min)) *
+                                 nb];
+        for (int k = 0; k < nb; k++) {
+          out[k] += static_cast<SigReal>(pix[k]);
+        }
+      }
+    }
+  }
+}
+
+/**
  * @brief Recursively record the kernel weights falling in a tile.
  *
  * Particles in a leaf are recorded together, so each particle's weights are
- * contiguous and its spectrum is reused across its pixels.
+ * contiguous and its spectrum is reused across its pixels. Whenever the list
+ * of weights fills up it is flushed (applied to the cube and emptied).
  *
  * @param c The cell to record.
  * @param tile The tile.
  * @param weights The weights recorded so far (appended to).
+ * @param flush The function applying the weights and emptying the list.
  * @param threshold The threshold for the kernel.
  * @param kdim The dimension of the kernel.
  * @param kernel The kernel to use for the calculation.
  * @param norm_factor The normalisation conserving flux when truncating.
  * @param res The pixel resolution.
  */
-template <typename GeomReal>
+template <typename GeomReal, typename Flush>
 static void record_tile_weights(const cell<GeomReal> *c,
                                 const image_tile &tile,
                                 std::vector<kernel_weight> &weights,
-                                double threshold, int kdim,
+                                Flush &flush, double threshold, int kdim,
                                 const double *kernel, double norm_factor,
                                 double res) {
 
@@ -89,7 +153,7 @@ static void record_tile_weights(const cell<GeomReal> *c,
     for (int ip = 0; ip < 8; ip++) {
       const cell<GeomReal> *cp = &c->progeny[ip];
       if (cp->part_count > 0) {
-        record_tile_weights(cp, tile, weights, threshold, kdim, kernel,
+        record_tile_weights(cp, tile, weights, flush, threshold, kdim, kernel,
                             norm_factor, res);
       }
     }
@@ -121,6 +185,11 @@ static void record_tile_weights(const cell<GeomReal> *c,
              (iii - tile.i_min) * tile_height + (jjj - tile.j_min), kvalue});
       }
     }
+
+    /* Is the list full? Then apply what we have and start again. */
+    if (weights.size() >= MAX_TILE_WEIGHTS) {
+      flush();
+    }
   }
 }
 
@@ -128,9 +197,10 @@ static void record_tile_weights(const cell<GeomReal> *c,
  * @brief Populate the spectral cube tile by tile.
  *
  * The threads take the tiles in turn. For each tile the kernel weights are
- * recorded once, then applied to one block of wavelengths at a time in a
- * cache sized buffer, which is added to the cube. A tile's pixels belong to
- * it alone, so no thread ever writes where another does.
+ * recorded, then applied to one block of wavelengths at a time in a cache
+ * sized buffer, which is added to the cube (see apply_tile_weights). A
+ * tile's pixels belong to it alone, so no thread ever writes where another
+ * does.
  *
  * @param spectra The particle spectra (npart x nlam).
  * @param kernel The kernel data (integrated along the z axis and softed by
@@ -182,42 +252,19 @@ static void populate_spectral_cube(const SigReal *spectra,
 #endif
     for (size_t t = 0; t < tiles.size(); t++) {
       const image_tile &tile = tiles[t];
-      int tile_height = tile.j_max - tile.j_min;
-      int tile_pix = (tile.i_max - tile.i_min) * tile_height;
 
-      /* Record the tile's kernel weights. */
-      weights.clear();
-      record_tile_weights(root, tile, weights, threshold, kdim, kernel,
+      /* Applying the weights adds them to the cube and empties the list. */
+      auto flush = [&]() {
+        apply_tile_weights(weights, tile, spectra, cube, buf, nlam, block,
+                           npix_y);
+        weights.clear();
+      };
+
+      /* Record the tile's kernel weights (applying them whenever the list
+       * fills up) and apply whatever is left at the end. */
+      record_tile_weights(root, tile, weights, flush, threshold, kdim, kernel,
                           norm_factor, res);
-
-      /* Apply the weights one block of wavelengths at a time. */
-      for (int lam0 = 0; lam0 < nlam; lam0 += block) {
-        int nb = std::min(block, nlam - lam0);
-
-        /* Accumulate this block for every weight in the tile. */
-        std::fill(buf.begin(), buf.begin() + (size_t)tile_pix * nb, 0.0);
-        for (const kernel_weight &w : weights) {
-          const SigReal *spec = &spectra[(size_t)w.index * nlam + lam0];
-          double *pix = &buf[(size_t)w.pix * nb];
-          for (int k = 0; k < nb; k++) {
-            pix[k] += w.weight * static_cast<double>(spec[k]);
-          }
-        }
-
-        /* Add the block to the cube (no other tile touches these pixels). */
-        for (int iii = tile.i_min; iii < tile.i_max; iii++) {
-          for (int jjj = tile.j_min; jjj < tile.j_max; jjj++) {
-            SigReal *out = &cube[((size_t)iii * npix_y + jjj) * nlam + lam0];
-            const double *pix =
-                &buf[(size_t)((iii - tile.i_min) * tile_height +
-                              (jjj - tile.j_min)) *
-                     nb];
-            for (int k = 0; k < nb; k++) {
-              out[k] += static_cast<SigReal>(pix[k]);
-            }
-          }
-        }
-      }
+      flush();
     }
   }
 

@@ -19,7 +19,6 @@ import numpy as np
 from unyt import angstrom
 
 from synthesizer import exceptions
-from synthesizer.imaging.extensions.image import make_img
 from synthesizer.imaging.extensions.spectral_cube import make_spectral_cube
 from synthesizer.imaging.image_generators import (
     _get_image_profiles,
@@ -219,7 +218,7 @@ def _generate_ifu_particle_hist(
         kernel = _standardize_sph_kernel(Kernel())
 
     # Generate the histogram IFU from the prepared particle inputs
-    ifu.arr = make_img(
+    ifu.arr = make_spectral_cube(
         np.ascontiguousarray(spectra),
         smls,
         np.ascontiguousarray(_coords),
