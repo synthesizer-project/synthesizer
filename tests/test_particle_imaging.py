@@ -2582,6 +2582,92 @@ def test_spectral_cube_backend_matches_image_backend(nlam):
     )
 
 
+def test_smoothed_backend_threads_match_with_sorted_particles():
+    """Test the threaded particle sort and the cells give the serial image.
+
+    There are enough particles here for the costing and sorting of the
+    particles to be threaded, with kernels from a fraction of a pixel to
+    wider than the image (so every level of the particle cells is used) and
+    some particles off the image altogether.
+
+    With one thread this image is a single tile, which reads every cell, so
+    it can't miss a particle. With more threads the tiles are smaller and
+    each only reads the cells around it, so any kernel a tile failed to find
+    would show up as a difference.
+    """
+    # Clustered particles spilling off the image, with a wide range of
+    # kernel sizes
+    rng = np.random.default_rng(7)
+    n, npix = 20000, 64
+    pos = np.zeros((n, 3))
+    pos[:, :2] = rng.normal(npix / 2, 20, (n, 2))
+    sml = rng.lognormal(np.log(2), 1.2, n)
+    signal = rng.uniform(0, 1, n)
+    kernel = Kernel(name="quartic").get_kernel()
+
+    # Make sure we really do have kernels smaller than a pixel and wider
+    # than the image
+    assert sml.min() < 0.5 and sml.max() > npix / 2
+
+    # The serial image is the reference
+    args = (signal, sml, pos, kernel, 1.0, npix, npix, n, 1.0, kernel.size, 1)
+    serial = make_img(*args, 1)
+    assert serial.sum() > 0
+
+    # Every thread count should give it back
+    for nthreads in (2, 4, 8):
+        np.testing.assert_allclose(
+            make_img(*args, nthreads),
+            serial,
+            rtol=1e-10,
+            atol=0,
+            err_msg=f"Image with {nthreads} threads differs from serial",
+        )
+
+
+def test_smoothed_backend_transform_matches_converted_particles():
+    """Test the backend scaling and shifting particles matches doing it first.
+
+    The backend can be handed the particles as they are along with the
+    factors and offsets putting them on the image. That must give the same
+    image as converting them ourselves, and report the extent of the
+    positions it was given.
+    """
+    # Some particles in their own units and frame, away from the origin
+    rng = np.random.default_rng(11)
+    n, npix = 3000, 48
+    pos = rng.normal(500.0, 0.004, (n, 3))
+    sml = rng.lognormal(np.log(0.001), 0.6, n)
+    signal = rng.uniform(0, 1, n)
+    kernel = Kernel(name="quartic").get_kernel()
+
+    # What it takes to put them on the image
+    pos_scale, sml_scale = 1000.0, 1500.0
+    offset = npix / 2 - 500.0 * pos_scale
+
+    # Do the conversion ourselves
+    converted_pos = pos * pos_scale + offset
+    converted_sml = sml * sml_scale
+
+    # And let the backend do it
+    tail = (kernel, 1.0, npix, npix, n, 1.0, kernel.size, 1, 4)
+    bounds = np.empty(6)
+    img = make_img(
+        signal, sml, pos, *tail, pos_scale, sml_scale, offset, offset, bounds
+    )
+    converted_img = make_img(signal, converted_sml, converted_pos, *tail)
+
+    # They agree to rounding (the two don't round the shift identically, so
+    # the faintest pixels can differ in their last few digits)
+    np.testing.assert_allclose(
+        img, converted_img, rtol=1e-7, atol=1e-9 * converted_img.max()
+    )
+
+    # The extent is of the positions as we gave them
+    np.testing.assert_array_equal(bounds[:3], pos.min(axis=0))
+    np.testing.assert_array_equal(bounds[3:], pos.max(axis=0))
+
+
 @pytest.mark.parametrize(
     "new_lam",
     [
