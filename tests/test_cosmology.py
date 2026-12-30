@@ -1,6 +1,8 @@
 """A test suite for the cosmology module."""
 
 import gc
+import sys
+import threading
 import weakref
 
 import numpy as np
@@ -20,6 +22,7 @@ from astropy.cosmology import (
 from unyt import Mpc, unyt_array, unyt_quantity
 
 from synthesizer.cosmology import (
+    _DISTANCE_GRID_STEP,
     _cached_angular_diameter_distance,
     _cached_luminosity_distance,
     _distance_grids,
@@ -512,3 +515,114 @@ class TestCosmologyDistanceFunctions:
             rtol=1e-6,
             atol=0,
         ), "Distances for the second cosmology differ from astropy's"
+
+    def test_array_redshift_grid_is_thread_safe(self):
+        """Test threads sharing and extending one cosmology's grid.
+
+        Several threads call both array distance helpers at once on the same
+        cosmology, some on the same range of redshifts and some on ranges
+        that keep widening, so the cached grid is read while it is being
+        extended. Every result must match astropy's, no thread may raise and
+        the grid left behind must be whole and correct.
+        """
+        cosmo = FlatLambdaCDM(H0=67, Om0=0.33, Tcmb0=2.725)
+        nthreads = 6
+        nrounds = 8
+        errors = []
+        requested = []
+        barrier = threading.Barrier(nthreads)
+
+        def worker(ithread):
+            """Call the array distance helpers on a sequence of ranges.
+
+            Even threads repeat one range and odd threads widen theirs each
+            round, at both ends.
+
+            Args:
+                ithread (int): The index of this thread.
+            """
+            try:
+                rng = np.random.default_rng(ithread)
+
+                # Start every thread at the same time
+                barrier.wait()
+
+                for iround in range(nrounds):
+                    # Define this round's range of redshifts
+                    if ithread % 2 == 0:
+                        lo, hi = 1.0, 2.0
+                    else:
+                        lo = 1.0 / (1 + iround + ithread)
+                        hi = 2.0 + 0.3 * iround + 0.1 * ithread
+                    zs = rng.uniform(lo, hi, 4000)
+                    requested.append((zs.min(), zs.max()))
+
+                    # Both distances must match astropy's
+                    for func, exact in (
+                        (get_luminosity_distance, cosmo.luminosity_distance),
+                        (
+                            get_angular_diameter_distance,
+                            cosmo.angular_diameter_distance,
+                        ),
+                    ):
+                        result = func(cosmo, zs)
+
+                        # Check a sample, to keep astropy's share of the
+                        # time small
+                        if not np.allclose(
+                            result.value[::20],
+                            exact(zs[::20]).value,
+                            rtol=1e-6,
+                            atol=0,
+                        ):
+                            errors.append(
+                                f"Thread {ithread} round {iround}: "
+                                f"{func.__name__} differs from astropy"
+                            )
+            except Exception as e:  # noqa: BLE001 (reported by the test)
+                errors.append(f"Thread {ithread} raised {e!r}")
+
+        # Switch between threads as often as possible to provoke any race
+        # (this matters when the GIL is enabled)
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            threads = [
+                threading.Thread(target=worker, args=(i,))
+                for i in range(nthreads)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        finally:
+            sys.setswitchinterval(interval)
+
+        assert len(errors) == 0, "\n".join(errors)
+
+        # The grid left behind must be whole: every node in its place with
+        # the right value
+        first, grid_x, grid_dist = _distance_grids[_get_cosmo_key(cosmo)]
+        assert grid_x.size == grid_dist.size, (
+            "The grid's nodes and values have different sizes"
+        )
+        assert np.array_equal(
+            grid_x,
+            np.arange(first, first + grid_x.size) * _DISTANCE_GRID_STEP,
+        ), "The grid's nodes are not where they should be"
+        grid_z = np.expm1(grid_x)
+        assert np.allclose(
+            grid_dist * grid_z,
+            cosmo.comoving_transverse_distance(grid_z).value,
+            rtol=1e-12,
+            atol=0,
+        ), "The grid's values are wrong"
+
+        # And it must cover every redshift any thread asked for, none of the
+        # nodes a thread added may have been lost
+        assert grid_z[0] <= min(lo for lo, _ in requested), (
+            "The grid doesn't reach the lowest redshift requested"
+        )
+        assert grid_z[-1] >= max(hi for _, hi in requested), (
+            "The grid doesn't reach the highest redshift requested"
+        )

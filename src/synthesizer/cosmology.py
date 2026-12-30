@@ -19,6 +19,7 @@ astropy cosmology models:
 """
 
 import inspect
+import threading
 from functools import lru_cache
 
 import astropy.cosmology as cosmo_module
@@ -52,6 +53,10 @@ _distance_grids = {}
 # The most cosmologies to keep a grid for (a grid reaching z = 10 has about
 # 2400 nodes, 40 kB)
 _MAX_DISTANCE_GRIDS = 16
+
+# The lock held while a grid is made or extended, so threads sharing a
+# cosmology can't lose each other's nodes
+_distance_grid_lock = threading.Lock()
 
 
 def _remember_cosmology(cosmo_key, cosmo):
@@ -302,40 +307,56 @@ def _get_distance_grid(cosmo, first, last):
     cosmo_key = _get_cosmo_key(cosmo)
     cached = _distance_grids.get(cosmo_key)
 
-    if cached is None:
-        # Make room by dropping the oldest grid (dicts keep insertion order)
-        if len(_distance_grids) >= _MAX_DISTANCE_GRIDS:
-            _distance_grids.pop(next(iter(_distance_grids)), None)
-
-        # Nothing to reuse, compute every node requested
-        grid_first = first
-        grid_x, grid_dist = _compute_nodes(first, last + 1)
-
-    else:
+    # If the grid we have covers the nodes requested we're done (a stored
+    # grid is never modified, so this needs no lock)
+    if cached is not None:
         grid_first, grid_x, grid_dist = cached
-        grid_last = grid_first + grid_x.size - 1
-
-        # If the grid we have covers the nodes requested we're done
-        if grid_first <= first and last <= grid_last:
+        if grid_first <= first and last <= grid_first + grid_x.size - 1:
             return grid_x, grid_dist
 
-        # Otherwise, compute only the nodes missing below and above it
-        pieces = [(grid_x, grid_dist)]
-        if first < grid_first:
-            pieces.insert(0, _compute_nodes(first, grid_first))
+    # Otherwise we need to make or extend the grid. Only one thread may do
+    # this at a time, or one could overwrite the nodes another just added.
+    with _distance_grid_lock:
+        # Get the grid again, another thread may have changed it while we
+        # waited for the lock
+        cached = _distance_grids.get(cosmo_key)
+
+        if cached is None:
+            # Make room by dropping the oldest grid (dicts keep insertion
+            # order)
+            if len(_distance_grids) >= _MAX_DISTANCE_GRIDS:
+                _distance_grids.pop(next(iter(_distance_grids)), None)
+
+            # Nothing to reuse, compute every node requested
             grid_first = first
-        if last > grid_last:
-            pieces.append(_compute_nodes(grid_last + 1, last + 1))
-        grid_x = np.concatenate([piece[0] for piece in pieces])
-        grid_dist = np.concatenate([piece[1] for piece in pieces])
+            grid_x, grid_dist = _compute_nodes(first, last + 1)
 
-    # The grid is shared between calls so nothing may modify it
-    grid_x.flags.writeable = False
-    grid_dist.flags.writeable = False
+        else:
+            grid_first, grid_x, grid_dist = cached
+            grid_last = grid_first + grid_x.size - 1
 
-    # Store the new grid in a single assignment, so another thread sees
-    # either the old grid or the new one
-    _distance_grids[cosmo_key] = (grid_first, grid_x, grid_dist)
+            # Compute only the nodes missing below and above the grid
+            pieces = [(grid_x, grid_dist)]
+            if first < grid_first:
+                pieces.insert(0, _compute_nodes(first, grid_first))
+                grid_first = first
+            if last > grid_last:
+                pieces.append(_compute_nodes(grid_last + 1, last + 1))
+
+            # If another thread already added them there is nothing to do
+            if len(pieces) == 1:
+                return grid_x, grid_dist
+
+            grid_x = np.concatenate([piece[0] for piece in pieces])
+            grid_dist = np.concatenate([piece[1] for piece in pieces])
+
+        # The grid is shared between calls so nothing may modify it
+        grid_x.flags.writeable = False
+        grid_dist.flags.writeable = False
+
+        # Store the new grid in a single assignment, so a thread reading
+        # without the lock sees either the old grid or the new one
+        _distance_grids[cosmo_key] = (grid_first, grid_x, grid_dist)
 
     return grid_x, grid_dist
 
