@@ -40,6 +40,11 @@ from synthesizer.units import Units, accepts, convert_in_place
 # used for observer frame conversions at z=0
 _LOCAL_DISTANCE = 10 * pc
 
+# The units of the conversion factors between spatial and angular distances
+# (dividing units is slow, so we do it once here rather than on every call)
+_ARCSEC_PER_KPC = arcsecond / kpc
+_KPC_PER_ARCSEC = kpc / arcsecond
+
 
 def _get_arcsec_per_kpc_at_z(cosmo, redshift):
     """Return the angular conversion factor at a redshift.
@@ -627,7 +632,7 @@ def spatial_to_angular_at_z(spatial, cosmo, redshift):
     """
     # Get the conversion factor
     arcsec_per_kpc = _get_arcsec_per_kpc_at_z(cosmo, redshift)
-    arcsec_per_kpc_at_z = arcsec_per_kpc * arcsecond / kpc
+    arcsec_per_kpc_at_z = arcsec_per_kpc * _ARCSEC_PER_KPC
     return spatial * arcsec_per_kpc_at_z
 
 
@@ -649,5 +654,5 @@ def angular_to_spatial_at_z(angular, cosmo, redshift):
     """
     # Get the conversion factor
     arcsec_per_kpc = _get_arcsec_per_kpc_at_z(cosmo, redshift)
-    kpc_per_arcsec_at_z = 1 / arcsec_per_kpc * kpc / arcsecond
+    kpc_per_arcsec_at_z = 1 / arcsec_per_kpc * _KPC_PER_ARCSEC
     return angular * kpc_per_arcsec_at_z

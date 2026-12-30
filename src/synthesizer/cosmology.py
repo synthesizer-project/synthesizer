@@ -72,6 +72,23 @@ def _remember_cosmology(cosmo_key, cosmo):
     _cosmologies[cosmo_key] = cosmo
 
 
+@lru_cache(maxsize=None)
+def _get_cosmo_param_names(cosmo_class):
+    """Get the names of the parameters a cosmology class is made from.
+
+    Inspecting a constructor's signature is slow next to everything else we
+    do with a cosmology, so we only do it once for each class.
+
+    Args:
+        cosmo_class (type): The class of an astropy cosmology.
+
+    Returns:
+        tuple: The names of the constructor's parameters (without self).
+    """
+    names = inspect.signature(cosmo_class.__init__).parameters.keys()
+    return tuple(name for name in names if name != "self")
+
+
 def _get_cosmo_key(cosmo):
     """Create a hashable key for a cosmology object.
 
@@ -93,10 +110,7 @@ def _get_cosmo_key(cosmo):
     params = {}
 
     # Get the valid parameters for this cosmology class from its constructor
-    valid_params = set(
-        inspect.signature(cosmo.__class__.__init__).parameters.keys()
-    )
-    valid_params.discard("self")  # Remove 'self'
+    valid_params = _get_cosmo_param_names(cosmo.__class__)
 
     # Dynamically extract all parameters that the constructor accepts
     for param_name in valid_params:
