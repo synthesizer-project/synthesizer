@@ -21,12 +21,14 @@ from synthesizer.units import (
     accepts,
     convert_in_place,
     deepcopy_with_shared_units,
+    get_array_quantity_view,
     get_quantity_unit,
 )
 from synthesizer.utils import TableFormatter
 from synthesizer.utils.geometry import get_rotation_matrix
 from synthesizer.utils.operation_timers import timed, timer
 from synthesizer.utils.precision import resolve_out_dtype
+from synthesizer.utils.util_funcs import get_attr_unit_conversion
 
 
 class Particles:
@@ -1000,6 +1002,83 @@ class Particles:
         self.radii = np.linalg.norm(self.centered_coordinates, axis=1)
 
         return self.radii
+
+    @accepts(observer=Mpc)
+    def get_los_velocities(self, observer=None):
+        """Get the line of sight velocity of each particle.
+
+        Without an observer the line of sight is the z axis (as it is for
+        imaging and for vel_shift on an emission model), so this is the z
+        component of the velocities. With an observer (e.g. in a lightcone)
+        the line of sight runs from the observer to each particle, so this
+        is the radial component of the velocities, v . x / |x| with x the
+        position of the particle relative to the observer.
+
+        Either way a positive velocity is receding. The velocities are used
+        as they are stored: no bulk or observer velocity is subtracted, so
+        they are in whatever frame they were loaded in.
+
+        Args:
+            observer (unyt_array of float):
+                The position of the observer, shape (3,), in the frame of
+                the coordinates. If None the line of sight is the z axis.
+
+        Returns:
+            unyt_array of float:
+                The line of sight velocities, shape (nparticles,), in the
+                units of the velocities. Without an observer this is a view
+                of the z component.
+
+        Raises:
+            InconsistentArguments
+                If there are no velocities, or with an observer if there
+                are no coordinates, the observer isn't a single position or
+                a particle sits on the observer (where there is no line of
+                sight).
+        """
+        # We can't do anything without velocities
+        if self.velocities is None:
+            raise exceptions.InconsistentArguments(
+                "Can't calculate line of sight velocities without velocities."
+            )
+        unit = get_quantity_unit(self, "velocities")
+
+        # Without an observer the line of sight is the z axis
+        if observer is None:
+            return get_array_quantity_view(self._velocities[:, 2], unit)
+
+        # Otherwise we need positions to define each line of sight
+        if self.coordinates is None:
+            raise exceptions.InconsistentArguments(
+                "Can't calculate line of sight velocities from an observer "
+                "without coordinates."
+            )
+        if observer.shape != (3,):
+            raise exceptions.InconsistentArguments(
+                "The observer must be a single position with shape (3,) "
+                f"(got {observer.shape})."
+            )
+
+        # Get the position of each particle relative to the observer, in
+        # the units of the coordinates
+        seps = self._coordinates - observer.ndview * get_attr_unit_conversion(
+            observer.units, get_quantity_unit(self, "coordinates")
+        )
+
+        # Get the distance of each particle from the observer, which must
+        # not be zero for there to be a direction
+        dists = np.sqrt(np.einsum("ij,ij->i", seps, seps))
+        if dists.size > 0 and not dists.min() > 0:
+            raise exceptions.InconsistentArguments(
+                "Can't calculate line of sight velocities for particles at "
+                "the observer's position."
+            )
+
+        # Project the velocities onto the lines of sight
+        los_velocities = np.einsum("ij,ij->i", self._velocities, seps)
+        los_velocities /= dists
+
+        return get_array_quantity_view(los_velocities, unit)
 
     @accepts(aperture_radius=Mpc)
     def _aperture_mask(self, aperture_radius):

@@ -1426,6 +1426,7 @@ class Sed:
         z_range,
         igm=None,
         emitter=None,
+        peculiar_velocity=None,
     ):
         """Calculate the observed spectra with one redshift per spectrum.
 
@@ -1443,6 +1444,14 @@ class Sed:
         (see IGMBase.get_transmission_batch), so only a block's worth is
         ever held.
 
+        A line of sight peculiar velocity v (positive receding) moves each
+        spectrum to the observed redshift 1 + z_obs = (1 + z)(1 + v / c) in
+        the same rebin, exactly as get_fnu does for a single redshift: the
+        luminosity distance and the IGM stay at the cosmological z, and the
+        flux is divided by 1 + v / c. The IGM acts on a spectrum at the
+        wavelengths it has in the cosmological frame, lam * (1 + v / c), so
+        its transmission is interpolated linearly to those wavelengths.
+
         Args:
             cosmo (astropy.cosmology):
                 astropy cosmology instance.
@@ -1456,13 +1465,19 @@ class Sed:
                 the flux inherits the luminosity's dtype.
             z_range (tuple of float):
                 The (lowest, highest) redshift the shared grid should hold.
-                If None the range of z is used.
+                If None the range of z is used. With peculiar velocities
+                these are observed redshifts (z_obs above), so the lowest
+                can be below zero (but above -1).
             igm (IGMBase):
                 The IGM model (a class or an instance), or None for no IGM
                 absorption.
             emitter (Galaxy/Stars/BlackHoles):
                 The emitter of the spectra, which the IGM looks for its
                 parameters on before falling back to its own.
+            peculiar_velocity (unyt_quantity/unyt_array):
+                The line of sight peculiar velocity in km/s (positive
+                receding), either one for every spectrum or one for each
+                (with the shape of z). None for no velocity.
 
         Returns:
             fnu (unyt_array)
@@ -1472,7 +1487,10 @@ class Sed:
         Raises:
             InconsistentArguments
                 If the redshifts don't match the spectra, aren't all
-                positive and finite, or fall outside z_range.
+                positive and finite, or fall outside z_range, if the
+                peculiar velocities don't match the redshifts or aren't all
+                finite and above -c, or if the spectra already include
+                particle velocity shifts (vel_shift=True).
         """
         # We need one redshift per spectrum
         z = np.asarray(z)
@@ -1491,17 +1509,63 @@ class Sed:
                 "An array of redshifts must be finite and greater than 0."
             )
 
+        # Get the Doppler factor and the observed redshift of each spectrum
+        vel_shifts = None
+        if peculiar_velocity is not None:
+            # Particle velocity shifts already include any bulk motion
+            if self.vel_shifted:
+                raise exceptions.InconsistentArguments(
+                    "Can't apply a peculiar_velocity to spectra generated "
+                    "with vel_shift=True; the velocities would be applied "
+                    "twice."
+                )
+
+            # We need one velocity for all the spectra or one for each
+            velocity = peculiar_velocity.ndview
+            if velocity.ndim != 0 and velocity.shape != z.shape:
+                raise exceptions.InconsistentArguments(
+                    "An array of peculiar velocities needs one velocity per "
+                    f"redshift (got velocities with shape {velocity.shape} "
+                    f"for redshifts with shape {z.shape})."
+                )
+
+            # Get v / c (get_fnu's accepts decorator ensures km / s)
+            vel_shifts = np.empty(z.size, dtype=np.float64)
+            np.divide(
+                velocity.reshape(-1),
+                float(c.value) * get_attr_unit_conversion(c.units, km / s),
+                out=vel_shifts,
+            )
+
+            # Get the observed redshifts, z + (1 + z) v / c, which is
+            # exactly z for no velocity
+            z_obs = np.add(z.reshape(-1), 1.0, dtype=np.float64)
+            z_obs *= vel_shifts
+            z_obs += z.reshape(-1)
+
+            # Turn v / c into the Doppler factors in place
+            vel_shifts += 1.0
+
+            # The shared grid has to hold the observed redshifts
+            z_min = z_obs.min()
+            z_max = z_obs.max()
+            if not (vel_shifts.min() > 0 and np.isfinite(z_max)):
+                raise exceptions.InconsistentArguments(
+                    "Peculiar velocities must be finite and greater than -c."
+                )
+
         # Get the redshift range the shared grid covers
         if z_range is None:
             z_range = (z_min, z_max)
-        elif not (0 <= z_range[0] <= z_min and z_max <= z_range[1]):
+        elif not (z_range[0] <= z_min and z_max <= z_range[1]):
             raise exceptions.InconsistentArguments(
                 f"The redshifts ({z_min} -> {z_max}) fall outside z_range "
                 f"({z_range[0]} -> {z_range[1]})."
             )
 
-        # Store the redshifts for later use
-        self.redshift = z
+        # Store the redshifts for later use (as for a single redshift these
+        # are the observed ones if there are peculiar velocities)
+        self.redshift = z if vel_shifts is None else z_obs.reshape(z.shape)
 
         # Resolve the output dtype (inherit the luminosity dtype by default)
         fnu_dtype = (
@@ -1531,6 +1595,13 @@ class Sed:
             self.__class__.__dict__["fnu"].unit * cm**2,
         ) / (4 * np.pi * get_attr_unit_conversion(dist.units, cm) ** 2)
 
+        # A peculiar velocity moves the spectrum to its observed redshift
+        # with the distance at the cosmological one, leaving 1 / (1 + v / c)
+        # in the flux (as for a single redshift)
+        if vel_shifts is not None:
+            factors /= vel_shifts
+            np.add(z_obs, 1.0, out=shifts)
+
         # Get the flux buffer, reusing it if it already fits
         fnu_shape = self._lnu.shape[:-1] + self._obslam.shape
         if (
@@ -1551,8 +1622,15 @@ class Sed:
         # transmissions are computed a block of spectra at a time, so we
         # never hold a transmission for every element of the spectra
         block = nrows
+        src_lam = None
         if igm is not None:
             block = 256
+
+            # The IGM acts at the wavelengths the spectra have in the
+            # cosmological frame, which a peculiar velocity moves off the
+            # rest frame wavelengths the transmissions are computed at
+            if vel_shifts is not None:
+                src_lam = np.asarray(self._lam, dtype=np.float64)
 
             # Support both class references and instantiated objects
             if callable(igm):
@@ -1594,6 +1672,8 @@ class Sed:
                 fnu[start:stop],
                 fnu_dtype,
                 transmission,
+                src_lam,
+                vel_shifts[start:stop] if src_lam is not None else None,
             )
 
         # Return the fnu with units, without making a copy
@@ -1635,6 +1715,23 @@ class Sed:
         IGMBase.tabulate, whose dz sets the accuracy); an untabulated model
         warns and computes each transmission exactly, which is much slower.
 
+        A line of sight peculiar velocity v (positive = receding from the
+        observer, in the frame the redshift is cosmological in) is a
+        Doppler shift on top of the cosmological redshift, using the first
+        order factor 1 + v / c. The observed wavelengths become
+        lam * (1 + z)(1 + v / c) and the observed frequencies
+        nu / ((1 + z)(1 + v / c)), with redshift set to this z_obs. The
+        luminosity distance and the IGM are evaluated at the cosmological z
+        (the IGM at the wavelengths the light has there,
+        lam * (1 + v / c)). The flux density is divided by 1 + v / c, so
+        the flux integrated over observed frequency falls by
+        (1 + v / c)^2; no other beaming or relativistic term is applied.
+        With an array of redshifts the velocity can be one for every
+        spectrum or one for each, and is applied in the same rebin; z_range
+        must then hold the observed redshifts z_obs, which the velocities
+        move slightly outside the range of z. An array of velocities needs
+        an array of redshifts.
+
         NOTE: if a redshift of 0 is passed the flux return will be calculated
         assuming a distance of 10 pc omitting IGM (and any peculiar velocity)
         since at this distance IGM contribution makes no sense.
@@ -1655,10 +1752,12 @@ class Sed:
             out_dtype (np.dtype, optional):
                 Requested floating-point dtype for the flux array. If None
                 the flux inherits the luminosity's dtype.
-            peculiar_velocity (unyt_quantity):
+            peculiar_velocity (unyt_quantity/unyt_array):
                 Line-of-sight peculiar velocity (positive = receding). Shifts
                 the spectrum to z_obs with 1 + z_obs = (1 + z)(1 + v / c);
-                distance and IGM stay at z. Defaults to None (no shift).
+                distance and IGM stay at z. With an array of redshifts this
+                can also be one velocity for each spectrum (with the shape
+                of z). Defaults to None (no shift).
             emitter (Galaxy/Stars/BlackHoles, optional):
                 The emitter of the spectra. The IGM looks for its parameters
                 on this before falling back to its own. Defaults to None.
@@ -1666,7 +1765,9 @@ class Sed:
                 The (lowest, highest) redshift the shared observed wavelength
                 grid should hold, for an array of redshifts only. Calls with
                 the same z_range (and rest frame wavelengths) share the same
-                observed wavelengths. Defaults to the range of z.
+                observed wavelengths. Defaults to the range of z (of z_obs
+                with a peculiar velocity, which can be below zero for a
+                nearby approaching source).
 
         Returns:
             fnu (ndarray)
@@ -1677,22 +1778,30 @@ class Sed:
                 If a peculiar_velocity is passed for spectra that already
                 include particle velocity shifts (vel_shift=True), if an
                 array of redshifts doesn't match the spectra, isn't all
-                positive or falls outside z_range, or if z_range is passed
-                with a single redshift.
-            UnimplementedFunctionality
-                If an array of redshifts is passed with a peculiar velocity.
+                positive or falls outside z_range, if z_range is passed
+                with a single redshift, or if an array of peculiar
+                velocities doesn't match an array of redshifts.
         """
         # With one redshift per spectrum everything is rebinned onto a
         # shared observed wavelength grid
         if np.ndim(z) != 0:
-            # TODO: Peculiar velocities need applying per spectrum
-            if peculiar_velocity is not None:
-                raise exceptions.UnimplementedFunctionality(
-                    "Peculiar velocities are not yet supported for an "
-                    "array of redshifts."
-                )
             return self._get_fnu_per_row(
-                cosmo, z, nthreads, out_dtype, z_range, igm, emitter
+                cosmo,
+                z,
+                nthreads,
+                out_dtype,
+                z_range,
+                igm,
+                emitter,
+                peculiar_velocity,
+            )
+
+        # One velocity per spectrum needs the shared grid too, which only
+        # an array of redshifts gives
+        if np.ndim(peculiar_velocity) != 0:
+            raise exceptions.InconsistentArguments(
+                "An array of peculiar velocities needs an array of "
+                "redshifts (one per spectrum)."
             )
 
         # A single redshift has no need of a shared grid

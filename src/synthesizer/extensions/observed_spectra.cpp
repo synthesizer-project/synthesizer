@@ -358,23 +358,80 @@ PyObject *compute_fnu(PyObject *self, PyObject *args) {
  * @param tgt_inv_widths: One over the width of each observed bin in inverse
  *     wavelength, shape (ntgt).
  * @param ntgt: The number of observed bins.
- * @param shift: The factor multiplying this row's wavelengths (1 + z).
+ * @param shift: The factor multiplying this row's wavelengths (1 + z, times
+ *     1 + v / c if the row has a line of sight velocity).
  * @param factor: The factor converting this row's luminosity density into
  *     flux density.
  * @param transmission: This row's transmission in each rest-frame bin (e.g.
  *     of the IGM at this row's redshift), shape (nsrc), applied before the
  *     bins are averaged. NULL for no attenuation.
+ * @param src_lam: The rest-frame wavelengths the transmission is sampled
+ *     at, strictly increasing, shape (nsrc). Only used (and can otherwise be
+ *     NULL) when transmission_shift is not 1.
+ * @param transmission_shift: The factor (1 + v / c) between the wavelength
+ *     a bin is emitted at and the wavelength the transmission acts on it
+ *     at. A row moving along the line of sight meets the absorbers at the
+ *     Doppler shifted wavelength, so each bin takes the transmission
+ *     interpolated linearly at src_lam * transmission_shift (held at the end
+ *     values beyond the sampled wavelengths). Exactly 1 uses each bin's own
+ *     transmission.
  * @param out_row: The output observed spectrum, shape (ntgt).
  */
 template <typename Real, typename OutT>
 static inline void rebin_shifted_row(
     const Real *lnu_row, const double *src_inv_edges, npy_intp nsrc,
     const double *tgt_inv_edges, const double *tgt_inv_widths, npy_intp ntgt,
-    double shift, double factor, const double *transmission, OutT *out_row) {
+    double shift, double factor, const double *transmission,
+    const double *src_lam, double transmission_shift, OutT *out_row) {
+  /* Is the transmission wanted at Doppler shifted wavelengths? */
+  const bool shifted_transmission = transmission != nullptr &&
+                                    src_lam != nullptr &&
+                                    transmission_shift != 1.0 && nsrc > 1;
+
+  /* The sample at or blueward of the last wavelength the transmission was
+   * interpolated at. The bins are visited in order, so this only ever walks
+   * a few samples between them. */
+  npy_intp iwalk = 0;
+
+  /* The last bin a transmission was interpolated for and its value, kept
+   * because a bin is asked for once for every observed bin it overlaps. */
+  npy_intp ilast = -1;
+  double tlast = 1.0;
+
   /* The value of a rest-frame bin, attenuated if there is a transmission. */
-  const auto value = [lnu_row, transmission](npy_intp ibin) {
+  const auto value = [lnu_row, transmission, src_lam, transmission_shift,
+                      shifted_transmission, nsrc, &iwalk, &ilast,
+                      &tlast](npy_intp ibin) {
     const double lnu = static_cast<double>(lnu_row[ibin]);
-    return transmission != nullptr ? lnu * transmission[ibin] : lnu;
+
+    /* No attenuation, or attenuation at the bin's own wavelength. */
+    if (transmission == nullptr) return lnu;
+    if (!shifted_transmission) return lnu * transmission[ibin];
+
+    /* We may already have this bin's transmission. */
+    if (ibin == ilast) return lnu * tlast;
+    ilast = ibin;
+
+    /* The wavelength the transmission acts on this bin at, beyond the
+     * samples the end values are held. */
+    const double lam = src_lam[ibin] * transmission_shift;
+    if (!(lam > src_lam[0])) {
+      tlast = transmission[0];
+    } else if (!(lam < src_lam[nsrc - 1])) {
+      tlast = transmission[nsrc - 1];
+    } else {
+
+      /* Walk to the pair of samples either side of it. */
+      while (src_lam[iwalk] > lam) iwalk--;
+      while (src_lam[iwalk + 1] <= lam) iwalk++;
+
+      /* Interpolate linearly between them. */
+      const double frac =
+          (lam - src_lam[iwalk]) / (src_lam[iwalk + 1] - src_lam[iwalk]);
+      tlast = transmission[iwalk] +
+              frac * (transmission[iwalk + 1] - transmission[iwalk]);
+    }
+    return lnu * tlast;
   };
 
   /* The blue and red ends of the rest-frame bins. */
@@ -425,6 +482,9 @@ static inline void rebin_shifted_row(
                   src_inv_edges - 1;
   isrc = isrc < nsrc - 1 ? isrc : nsrc - 1;
 
+  /* The transmission walk starts from the same bin. */
+  iwalk = isrc;
+
   /* Walk the observed bins, consuming the rest-frame bins as we pass them. */
   for (npy_intp itgt = first; itgt < last; itgt++) {
 
@@ -472,6 +532,11 @@ static inline void rebin_shifted_row(
  * @param factors: The luminosity to flux factor of each row, shape (nrows).
  * @param transmission: The transmission of each row in each rest-frame bin,
  *     shape (nrows, nsrc), or NULL for no attenuation.
+ * @param src_lam: The rest-frame wavelengths the transmission is sampled
+ *     at, shape (nsrc), or NULL if no row's transmission is shifted.
+ * @param transmission_shifts: The factor (1 + v / c) shifting the
+ *     wavelengths each row's transmission acts at, shape (nrows), or NULL
+ *     if no row's transmission is shifted.
  * @param nthreads: The number of threads to use. If less than 2 the rows
  *     are done in a single thread.
  * @param fnu_out: The preallocated output observed spectra, shape (nrows,
@@ -487,8 +552,8 @@ template <typename Real, typename OutT>
 static bool compute_fnu_per_row_kernel(
     const Real *lnu, const double *src_inv_edges, const double *tgt_inv_edges,
     const double *shifts, const double *factors, const double *transmission,
-    int nthreads, OutT *fnu_out, npy_intp nrows, npy_intp nsrc,
-    npy_intp ntgt) {
+    const double *src_lam, const double *transmission_shifts, int nthreads,
+    OutT *fnu_out, npy_intp nrows, npy_intp nsrc, npy_intp ntgt) {
 
   /* The widths of the observed bins are the same for every row, so invert
    * them once to keep the division out of the row routine. */
@@ -511,6 +576,8 @@ static bool compute_fnu_per_row_kernel(
         lnu + irow * nsrc, src_inv_edges, nsrc, tgt_inv_edges,
         tgt_inv_widths.get(), ntgt, shifts[irow], factors[irow],
         transmission != nullptr ? transmission + irow * nsrc : nullptr,
+        src_lam,
+        transmission_shifts != nullptr ? transmission_shifts[irow] : 1.0,
         fnu_out + irow * ntgt);
   }
 
@@ -541,14 +608,18 @@ PyObject *compute_fnu_per_row(PyObject *self, PyObject *args) {
   PyObject *fnu_out_obj;
   PyObject *out_dtype_obj = NULL;
   PyObject *transmission_obj = NULL;
+  PyObject *src_lam_obj = NULL;
+  PyObject *transmission_shifts_obj = NULL;
 
   /* Parse the Python arguments. The expected signature is
    * compute_fnu_per_row(lnu, src_inv_edges, tgt_inv_edges, shifts, factors,
-   *                     nthreads, fnu_out[, out_dtype[, transmission]]). */
-  if (!PyArg_ParseTuple(args, "OOOOOiO|OO", &lnu_obj, &src_inv_edges_obj,
+   *                     nthreads, fnu_out[, out_dtype[, transmission[,
+   *                     src_lam, transmission_shifts]]]). */
+  if (!PyArg_ParseTuple(args, "OOOOOiO|OOOO", &lnu_obj, &src_inv_edges_obj,
                         &tgt_inv_edges_obj, &shifts_obj, &factors_obj,
                         &nthreads, &fnu_out_obj, &out_dtype_obj,
-                        &transmission_obj)) {
+                        &transmission_obj, &src_lam_obj,
+                        &transmission_shifts_obj)) {
     return NULL;
   }
 
@@ -629,6 +700,47 @@ PyObject *compute_fnu_per_row(PyObject *self, PyObject *args) {
     }
   }
 
+  /* The transmission can be shifted in wavelength row by row, which needs
+   * the wavelengths it is sampled at and a shift for each row (both double
+   * precision), and a transmission to shift. */
+  PyArrayObject *np_src_lam = NULL;
+  PyArrayObject *np_transmission_shifts = NULL;
+  const bool have_src_lam = src_lam_obj != NULL && src_lam_obj != Py_None;
+  const bool have_transmission_shifts =
+      transmission_shifts_obj != NULL && transmission_shifts_obj != Py_None;
+  if (have_src_lam || have_transmission_shifts) {
+    if (np_transmission == NULL || !have_src_lam ||
+        !have_transmission_shifts) {
+      PyErr_SetString(PyExc_ValueError,
+                      "src_lam and transmission_shifts must be passed "
+                      "together, with a transmission.");
+      return NULL;
+    }
+    if (!PyArray_Check(src_lam_obj) ||
+        !PyArray_Check(transmission_shifts_obj)) {
+      PyErr_SetString(PyExc_TypeError,
+                      "src_lam and transmission_shifts must be NumPy arrays "
+                      "or None.");
+      return NULL;
+    }
+    np_src_lam = (PyArrayObject *)src_lam_obj;
+    np_transmission_shifts = (PyArrayObject *)transmission_shifts_obj;
+    if (PyArray_NDIM(np_src_lam) != 1 ||
+        PyArray_TYPE(np_src_lam) != NPY_FLOAT64 ||
+        !PyArray_ISCARRAY_RO(np_src_lam) ||
+        PyArray_DIMS(np_src_lam)[0] != nsrc ||
+        PyArray_NDIM(np_transmission_shifts) != 1 ||
+        PyArray_TYPE(np_transmission_shifts) != NPY_FLOAT64 ||
+        !PyArray_ISCARRAY_RO(np_transmission_shifts) ||
+        PyArray_DIMS(np_transmission_shifts)[0] != nrows) {
+      PyErr_SetString(PyExc_ValueError,
+                      "src_lam and transmission_shifts must be 1D "
+                      "C-contiguous float64 arrays with shapes (nsrc) and "
+                      "(nrows).");
+      return NULL;
+    }
+  }
+
   /* Resolve output typenum if provided. */
   int out_typenum = -1;
   if (out_dtype_obj != NULL && out_dtype_obj != Py_None) {
@@ -671,6 +783,9 @@ PyObject *compute_fnu_per_row(PyObject *self, PyObject *args) {
           data_ptr<double>(np_tgt), data_ptr<double>(np_shifts),
           data_ptr<double>(np_factors),
           np_transmission ? data_ptr<double>(np_transmission) : nullptr,
+          np_src_lam ? data_ptr<double>(np_src_lam) : nullptr,
+          np_transmission_shifts ? data_ptr<double>(np_transmission_shifts)
+                                 : nullptr,
           nthreads, data_ptr<OutT>(np_fnu_out), nrows, nsrc, ntgt);
     });
   });

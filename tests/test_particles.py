@@ -713,3 +713,106 @@ class TestParticlesRedshift:
             spatial_to_angular_at_z(
                 unyt_array([1.0, 2.0], "kpc"), Planck18, redshifts
             )
+
+
+class TestParticlesLosVelocities:
+    """Tests for the line of sight velocities of particles."""
+
+    @staticmethod
+    def make_parts(velocities):
+        """Create a particle component (Gas) with three particles.
+
+        Args:
+            velocities (unyt_array of float): The velocities to attach (or
+                None).
+
+        Returns:
+            Gas: The particles, at (3, 0, 4), (0, 2, 0) and (1, 1, 1) Mpc.
+        """
+        return Gas(
+            masses=unyt_array(np.ones(3), "Msun"),
+            metallicities=np.full(3, 0.01),
+            redshift=1.0,
+            coordinates=unyt_array(
+                [[3.0, 0.0, 4.0], [0.0, 2.0, 0.0], [1.0, 1.0, 1.0]], "Mpc"
+            ),
+            velocities=velocities,
+            dust_to_metal_ratio=0.3,
+        )
+
+    def test_z_axis_without_an_observer(self):
+        """Test the line of sight defaults to the z axis."""
+        parts = self.make_parts(
+            unyt_array(
+                [[10.0, 0.0, 20.0], [5.0, -7.0, 3.0], [1.0, 2.0, -3.0]],
+                "km/s",
+            )
+        )
+        los = parts.get_los_velocities()
+
+        # The z components, in the units of the velocities, without a copy
+        assert los.units == parts.velocities.units
+        np.testing.assert_array_equal(los.value, [20.0, 3.0, -3.0])
+        assert np.shares_memory(los, parts._velocities)
+
+    def test_radial_from_an_observer(self):
+        """Test the line of sight runs from an observer to each particle."""
+        parts = self.make_parts(
+            unyt_array(
+                [[10.0, 0.0, 20.0], [5.0, -7.0, 3.0], [1.0, 2.0, -3.0]],
+                "km/s",
+            )
+        )
+
+        # From the origin: (10 * 3 + 20 * 4) / 5, -7 along y, and nothing
+        # along the diagonal
+        los = parts.get_los_velocities(observer=unyt_array(np.zeros(3), "Mpc"))
+        assert los.units == parts.velocities.units
+        assert los.shape == (3,)
+        np.testing.assert_allclose(los.value, [22.0, -7.0, 0.0], atol=1e-14)
+
+        # From (3, 0, -1) Mpc, given in other units, the first particle is
+        # along the z axis and the last along (-2, 1, 2) / 3
+        observer = unyt_array([3000.0, 0.0, -1000.0], "kpc")
+        los = parts.get_los_velocities(observer=observer)
+        expected = [
+            20.0,
+            (5.0 * -3.0 + -7.0 * 2.0 + 3.0 * 1.0) / np.sqrt(14.0),
+            (1.0 * -2.0 + 2.0 * 1.0 + -3.0 * 2.0) / 3.0,
+        ]
+        np.testing.assert_allclose(los.value, expected, rtol=1e-14)
+
+        # A receding particle is positive and an approaching one negative
+        away = self.make_parts(parts.coordinates.value * km / s)
+        los = away.get_los_velocities(observer=unyt_array(np.zeros(3), "Mpc"))
+        np.testing.assert_allclose(
+            los.value, np.linalg.norm(parts.coordinates.value, axis=1)
+        )
+        towards = self.make_parts(-parts.coordinates.value * km / s)
+        los = towards.get_los_velocities(
+            observer=unyt_array(np.zeros(3), "Mpc")
+        )
+        assert np.all(los.value < 0)
+
+    def test_undefined_lines_of_sight_raise(self):
+        """Test missing velocities and particles at the observer raise."""
+        velocities = unyt_array(np.ones((3, 3)), "km/s")
+        parts = self.make_parts(velocities)
+
+        # A particle at the observer has no direction
+        with pytest.raises(exceptions.InconsistentArguments):
+            parts.get_los_velocities(
+                observer=unyt_array([0.0, 2.0, 0.0], "Mpc")
+            )
+
+        # The observer is one position, with units
+        with pytest.raises(exceptions.InconsistentArguments):
+            parts.get_los_velocities(observer=unyt_array(np.zeros(2), "Mpc"))
+        with pytest.raises(exceptions.MissingUnits):
+            parts.get_los_velocities(observer=np.zeros(3))
+
+        # No velocities at all
+        parts = self.make_parts(None)
+        for observer in (None, unyt_array(np.zeros(3), "Mpc")):
+            with pytest.raises(exceptions.InconsistentArguments):
+                parts.get_los_velocities(observer=observer)

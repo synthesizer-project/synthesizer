@@ -174,3 +174,43 @@ def test_velocity_shift_flags_spectra(
     with pytest.raises(exceptions.InconsistentArguments):
         shifted.get_fnu(Planck18, 1.0, peculiar_velocity=500 * km / s)
     unshifted.get_fnu(Planck18, 1.0, peculiar_velocity=500 * km / s)
+
+
+def test_velocity_shift_rejects_line_of_sight_velocities_per_particle(
+    random_part_stars,
+    nebular_emission_model,
+):
+    """Per particle vel_shift spectra can't be Doppler shifted again."""
+    nstars = random_part_stars.nparticles
+    redshifts = np.linspace(1.0, 2.0, nstars)
+    velocities = random_part_stars.get_los_velocities()
+    label = nebular_emission_model.label
+
+    # Generate per particle spectra shifted by the particle velocities
+    nebular_emission_model.set_per_particle(True)
+    nebular_emission_model.set_vel_shift(True, set_all=True)
+    random_part_stars.get_spectra(nebular_emission_model)
+    shifted = random_part_stars.particle_spectra[label]
+    random_part_stars.clear_all_emissions()
+
+    # They are flagged, as is their sum
+    assert shifted.vel_shifted
+    assert shifted.sum().vel_shifted
+
+    # So the same velocities can't be applied again at observation, with
+    # one redshift each...
+    with pytest.raises(exceptions.InconsistentArguments):
+        shifted.get_fnu(Planck18, redshifts, peculiar_velocity=velocities)
+
+    # ...while without a velocity they are observed as normal
+    shifted.get_fnu(Planck18, redshifts)
+    assert shifted.fnu.shape[0] == nstars
+
+    # Spectra generated at rest take the velocities at observation
+    nebular_emission_model.set_vel_shift(False, set_all=True)
+    random_part_stars.get_spectra(nebular_emission_model)
+    unshifted = random_part_stars.particle_spectra[label]
+    random_part_stars.clear_all_emissions()
+    assert not unshifted.vel_shifted
+    unshifted.get_fnu(Planck18, redshifts, peculiar_velocity=velocities)
+    assert unshifted.fnu.shape[0] == nstars

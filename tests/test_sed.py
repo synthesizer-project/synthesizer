@@ -1146,10 +1146,6 @@ def test_get_fnu_array_rejects_bad_redshifts():
         with pytest.raises(exceptions.InconsistentArguments):
             sed.get_fnu(Planck18, np.array([1.0, 2.0, bad, 1.0, 1.0]))
 
-    # Peculiar velocities come later
-    with pytest.raises(exceptions.UnimplementedFunctionality):
-        sed.get_fnu(Planck18, np.ones(5), peculiar_velocity=100 * km / s)
-
 
 def _rebinned_scalar_fnu(sed, z, igm):
     """Observe each row at its own single redshift and rebin the result.
@@ -1565,3 +1561,518 @@ def test_compute_fnu_per_row_rejects_inconsistent_arrays():
         )
     with pytest.raises(TypeError):
         compute_fnu_per_row(lnu, list(src), tgt, ones, ones, 1, out)
+
+
+def _rebinned_scalar_velocity_fnu(sed, z, velocity, igm):
+    """Observe each row at its own redshift and velocity and rebin it.
+
+    Args:
+        sed (Sed):
+            Spectra already observed with an array of redshifts, whose
+            shared observed grid the rows are rebinned onto.
+        z (np.ndarray):
+            The cosmological redshift of each row.
+        velocity (np.ndarray):
+            The line of sight peculiar velocity of each row in km/s.
+        igm (IGMBase):
+            The IGM model passed to each single redshift get_fnu call (or
+            None).
+
+    Returns:
+        np.ndarray:
+            The single redshift, single velocity flux of each row, rebinned
+            from its own observed wavelengths onto the shared grid by the
+            dense reference rebin.
+    """
+    lnu = sed._lnu.reshape(-1, sed._lam.size)
+    out = np.empty((lnu.shape[0], sed._obslam.size))
+    for irow in range(lnu.shape[0]):
+        one = Sed(sed.lam, unyt_array(lnu[irow], sed.lnu.units))
+        one.get_fnu(
+            Planck18,
+            float(z[irow]),
+            igm=igm,
+            peculiar_velocity=float(velocity[irow]) * km / s,
+        )
+        out[irow] = _reference_rebin(
+            sed._lam, one._fnu, 1.0 + one.redshift, sed._obslam
+        )
+    return out
+
+
+def test_get_fnu_scalar_redshift_with_velocity_is_unchanged():
+    """A single redshift and velocity should give exactly what they did."""
+    z = 1.7
+    for dtype in (np.float32, np.float64):
+        for velocity in (600.0, -2500.0):
+            sed = _per_row_sed(dtype=dtype)
+            fnu = sed.get_fnu(Planck18, z, peculiar_velocity=velocity * km / s)
+
+            # Repeat the conversion directly with the scaling kernel: the
+            # wavelengths move to the observed redshift, with the distance
+            # at the cosmological one rescaled to it
+            z_obs = (1.0 + z) * (1.0 + velocity / c.to_value(km / s)) - 1.0
+            luminosity_distance_cm = get_luminosity_distance(
+                Planck18, z
+            ).to_value(cm)
+            luminosity_distance_cm *= (1.0 + z_obs) / (1.0 + z)
+            conversion = (
+                (1 * erg / s / Hz).to_value(nJy * cm**2)
+                * (1.0 + z_obs)
+                / (4 * np.pi * luminosity_distance_cm**2)
+            )
+            expected = np.empty_like(sed._lnu)
+            obslam = np.empty_like(sed._lam)
+            obsnu = np.empty_like(sed._nu)
+            compute_fnu(
+                sed._lnu,
+                sed._lam,
+                sed._nu,
+                1.0 + z_obs,
+                conversion,
+                1,
+                expected,
+                obslam,
+                obsnu,
+                dtype,
+            )
+
+            # Everything matches bit for bit and keeps the rest frame shape
+            assert fnu.shape == sed._lnu.shape
+            assert sed._fnu.dtype == dtype
+            assert sed.redshift == z_obs
+            np.testing.assert_array_equal(sed._fnu, expected)
+            np.testing.assert_array_equal(sed._obslam, obslam)
+            np.testing.assert_array_equal(sed._obsnu, obsnu)
+
+    # One velocity per spectrum needs one redshift per spectrum
+    with pytest.raises(exceptions.InconsistentArguments):
+        sed.get_fnu(Planck18, z, peculiar_velocity=np.ones(5) * km / s)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_get_fnu_array_velocity_matches_scalar_calls(dtype):
+    """Each row should match its own single redshift and velocity call.
+
+    Args:
+        dtype (np.dtype):
+            The dtype of the luminosities.
+    """
+    sed = _per_row_sed(nrows=6, dtype=dtype)
+    z = np.array([3.1, 0.4, 5.9, 1.2, 0.4, 5.9])
+    velocity = np.array([3000.0, -3000.0, 450.0, -80.0, 0.0, -3000.0])
+    beta = velocity / c.to_value(km / s)
+    fnu = sed.get_fnu(Planck18, z, peculiar_velocity=velocity * km / s)
+
+    # The flux keeps its precision and the observed redshifts are stored,
+    # as they are for a single redshift
+    assert sed._fnu.dtype == dtype
+    assert fnu.shape == (6, sed._obslam.size)
+    z_obs = (1.0 + z) * (1.0 + beta) - 1.0
+    np.testing.assert_allclose(sed.redshift, z_obs, rtol=1e-14)
+
+    # Each row is the rebin of its own single redshift and velocity call
+    # (to the 1e-6 of the array distances, or single precision)
+    expected = _rebinned_scalar_velocity_fnu(sed, z, velocity, None)
+    scale = expected.max(axis=1, keepdims=True)
+    np.testing.assert_allclose(
+        sed._fnu / scale, expected / scale, rtol=5e-6, atol=1e-12
+    )
+
+    # The frequency integral of each row is conserved to rounding: the
+    # flux is divided by 1 + v / c and the frequencies by the whole shift
+    if dtype == np.float64:
+        factors = _row_flux_factors(z) / (1.0 + beta)
+        for irow in range(6):
+            np.testing.assert_allclose(
+                _bin_integral(sed._obslam, sed._fnu[irow]),
+                _bin_integral(sed._lam, sed._lnu[irow])
+                * factors[irow]
+                / (1.0 + z_obs[irow]),
+                rtol=1e-12,
+            )
+
+    # Receding rows are fainter than they are at rest and approaching rows
+    # brighter, by 1 + v / c in the flux density of a flat spectrum
+    flat = Sed(sed.lam, np.ones((6, sed._lam.size)) * erg / s / Hz)
+    flat.get_fnu(Planck18, z, z_range=(0.3, 6.0))
+    at_rest = flat._fnu[:, 300].copy()
+    flat.get_fnu(
+        Planck18, z, peculiar_velocity=velocity * km / s, z_range=(0.3, 6.0)
+    )
+    np.testing.assert_allclose(
+        flat._fnu[:, 300], at_rest / (1.0 + beta), rtol=1e-12
+    )
+
+    # One velocity for every row is the same as an array of it
+    sed.get_fnu(Planck18, z, peculiar_velocity=np.full(6, 450.0) * km / s)
+    array = sed._fnu.copy()
+    sed.get_fnu(Planck18, z, peculiar_velocity=450.0 * km / s)
+    np.testing.assert_array_equal(sed._fnu, array)
+
+    # Other velocity units are converted
+    sed.get_fnu(Planck18, z, peculiar_velocity=np.full(6, 4.5e5) * m / s)
+    np.testing.assert_allclose(sed._fnu, array, rtol=1e-12)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("with_igm", [False, True])
+def test_get_fnu_array_zero_velocity_is_no_velocity(dtype, with_igm):
+    """Velocities of zero should change nothing at all.
+
+    Args:
+        dtype (np.dtype):
+            The dtype of the luminosities.
+        with_igm (bool):
+            Whether to attenuate the spectra with a tabulated IGM.
+    """
+    sed = _per_row_sed(dtype=dtype)
+    z = np.array([3.1, 0.4, 5.9, 1.2, 4.82])
+    igm = Inoue14().tabulate(sed.lam, z_max=7.0) if with_igm else None
+
+    # Without a velocity
+    sed.get_fnu(Planck18, z, igm=igm)
+    fnu = sed._fnu.copy()
+    obslam = sed._obslam.copy()
+    obsnu = sed._obsnu.copy()
+
+    # With an array of zeros and with a single zero
+    for velocity in (np.zeros(5) * km / s, 0.0 * km / s):
+        sed.get_fnu(Planck18, z, igm=igm, peculiar_velocity=velocity)
+        np.testing.assert_array_equal(sed._fnu, fnu)
+        np.testing.assert_array_equal(sed._obslam, obslam)
+        np.testing.assert_array_equal(sed._obsnu, obsnu)
+        np.testing.assert_array_equal(sed.redshift, z)
+
+
+def test_get_fnu_array_velocity_shifts_the_igm_with_the_spectrum():
+    """The IGM should act at the cosmological redshift of a moving row."""
+    # A grid fine enough for the velocities to move the spectra by several
+    # elements, with flat spectra so only the IGM gives them any shape
+    lam = np.exp(np.arange(np.log(600.0), np.log(3000.0), 1.0 / 1000))
+    nrows = 6
+    sed = Sed(lam * angstrom, np.ones((nrows, lam.size)) * erg / s / Hz)
+    z = np.array([3.1, 3.1, 5.9, 5.9, 2.0, 2.0])
+    velocity = np.array([3000.0, -3000.0, 450.0, -450.0, 3000.0, 0.0])
+    beta = velocity / c.to_value(km / s)
+    igm = Inoue14().tabulate(sed.lam, z_max=7.0)
+    sed.get_fnu(Planck18, z, igm=igm, peculiar_velocity=velocity * km / s)
+    with_igm = sed._fnu.copy()
+    sed.get_fnu(Planck18, z, peculiar_velocity=velocity * km / s)
+    no_igm = sed._fnu.copy()
+
+    # Each row is the rebin of the spectrum attenuated by its transmission
+    # interpolated to the wavelengths it has in the cosmological frame
+    factors = _row_flux_factors(z) / (1.0 + beta)
+    transmission = igm.get_transmission_batch(z, sed.lam)
+    for irow in range(nrows):
+        shifted = np.interp(lam * (1.0 + beta[irow]), lam, transmission[irow])
+        reference = _reference_rebin(
+            lam,
+            shifted * factors[irow],
+            (1.0 + z[irow]) * (1.0 + beta[irow]),
+            sed._obslam,
+        )
+        np.testing.assert_allclose(
+            with_igm[irow],
+            reference,
+            rtol=1e-9,
+            atol=1e-12 * no_igm[irow].max(),
+        )
+
+        # The Lyman alpha edge stays at the cosmological redshift: redward
+        # of it (by more than the elements the interpolation and the rebin
+        # spread it over) the row is untouched...
+        lya = 1215.67 * (1.0 + z[irow])
+        red = (sed._obslam > 1.003 * lya) & (no_igm[irow] > 0)
+        assert red.any()
+        np.testing.assert_array_equal(with_igm[irow][red], no_igm[irow][red])
+
+        # ...and blueward of it the row is absorbed, although the
+        # velocities move the spectra by more than this margin
+        blue = (
+            (sed._obslam < 0.997 * lya)
+            & (sed._obslam > 0.95 * lya)
+            & (no_igm[irow] > 0)
+        )
+        assert blue.any()
+        assert np.all(with_igm[irow][blue] < 0.999 * no_igm[irow][blue])
+
+    # Away from the Lyman series edges, which the interpolation softens by
+    # an element, the rows match their own single redshift and velocity
+    # calls (which compute the transmission exactly at the shifted
+    # wavelengths) to 2e-3 of the unabsorbed flux
+    expected = _rebinned_scalar_velocity_fnu(sed, z, velocity, igm)
+    for irow in range(nrows):
+        rest = sed._obslam / (1.0 + z[irow])
+        smooth = ((rest > 1040.0) & (rest < 1205.0)) | (rest > 1225.0)
+        smooth &= no_igm[irow] > 0
+        assert smooth.sum() > 100
+        np.testing.assert_allclose(
+            with_igm[irow][smooth],
+            expected[irow][smooth],
+            rtol=5e-6,
+            atol=2e-3 * no_igm[irow].max(),
+        )
+
+
+def test_get_fnu_array_velocity_moves_a_line_by_v_over_c():
+    """The centroid of a line should move by 1 + v / c."""
+    # A line in one element of a fine grid with no continuum
+    lam = np.exp(np.arange(np.log(1000.0), np.log(9000.0), 1.0 / 1000))
+    lnu = np.zeros((3, lam.size))
+    lnu[:, 1500] = 1e30
+    sed = Sed(lam * angstrom, lnu * erg / s / Hz)
+    z = np.full(3, 2.0)
+    velocity = np.array([0.0, 3000.0, -3000.0])
+    beta = velocity / c.to_value(km / s)
+    sed.get_fnu(Planck18, z, peculiar_velocity=velocity * km / s)
+
+    # Get the flux weighted wavelength of each row
+    weights = sed._fnu * -np.diff(get_inverse_lam_bin_edges(sed._obslam))
+    centroids = (weights * sed._obslam).sum(axis=1) / weights.sum(axis=1)
+
+    # At rest the line is at its redshifted wavelength, and the velocities
+    # move it by 1 + v / c (to well within the element it is spread over)
+    np.testing.assert_allclose(centroids[0], lam[1500] * 3.0, rtol=5e-4)
+    np.testing.assert_allclose(centroids / centroids[0], 1.0 + beta, rtol=5e-4)
+
+    # Its flux falls by (1 + v / c)^2 integrated over frequency
+    np.testing.assert_allclose(
+        weights.sum(axis=1) / weights[0].sum(),
+        1.0 / (1.0 + beta) ** 2,
+        rtol=1e-12,
+    )
+
+
+def test_get_fnu_array_velocity_widens_the_shared_grid():
+    """The shared grid should hold the observed redshifts and lose nothing."""
+    sed = _per_row_sed(nrows=4)
+    z = np.array([0.5, 0.5, 3.0, 3.0])
+    velocity = np.array([-3000.0, 3000.0, -3000.0, 3000.0])
+    beta = velocity / c.to_value(km / s)
+    z_obs = (1.0 + z) * (1.0 + beta) - 1.0
+    factors = _row_flux_factors(z) / (1.0 + beta)
+
+    def check_nothing_is_lost():
+        """Check each row's frequency integral is all on the grid."""
+        for irow in range(4):
+            np.testing.assert_allclose(
+                _bin_integral(sed._obslam, sed._fnu[irow]),
+                _bin_integral(sed._lam, sed._lnu[irow])
+                * factors[irow]
+                / (1.0 + z_obs[irow]),
+                rtol=1e-12,
+            )
+
+    # By default the grid runs between the bluest and reddest observed
+    # wavelengths, which are beyond those of the cosmological redshifts
+    sed.get_fnu(Planck18, z, peculiar_velocity=velocity * km / s)
+    np.testing.assert_allclose(
+        sed._obslam[0], sed._lam[0] * (1.0 + z_obs[0]), rtol=1e-14
+    )
+    assert sed._obslam[0] < sed._lam[0] * 1.5
+    assert sed._obslam[-1] >= sed._lam[-1] * (1.0 + z_obs[3]) * (1 - 1e-14)
+    assert sed._obslam[-1] > sed._lam[-1] * 4.0
+    check_nothing_is_lost()
+
+    # The end rows reach the ends of the grid (which can step up to an
+    # element past the reddest wavelength)
+    assert sed._fnu[0, 0] > 0
+    assert sed._fnu[3, -2:].max() > 0
+
+    # A z_range is in observed redshifts, so one holding only the
+    # cosmological redshifts is too narrow
+    with pytest.raises(exceptions.InconsistentArguments):
+        sed.get_fnu(
+            Planck18,
+            z,
+            peculiar_velocity=velocity * km / s,
+            z_range=(0.5, 3.0),
+        )
+
+    # One padded for the velocities holds everything, and is the grid any
+    # other call with it gets
+    sed.get_fnu(
+        Planck18, z, peculiar_velocity=velocity * km / s, z_range=(0.4, 3.1)
+    )
+    check_nothing_is_lost()
+    obslam = sed._obslam.copy()
+    sed.get_fnu(Planck18, z, z_range=(0.4, 3.1))
+    np.testing.assert_array_equal(sed._obslam, obslam)
+
+    # A nearby approaching source has a negative observed redshift, which
+    # a z_range starting below zero holds
+    near = _per_row_sed(nrows=2)
+    z_near = np.array([0.001, 0.002])
+    v_near = np.array([-3000.0, -3000.0])
+    near.get_fnu(
+        Planck18,
+        z_near,
+        peculiar_velocity=v_near * km / s,
+        z_range=(-0.02, 0.01),
+    )
+    assert near.redshift.min() < 0
+    np.testing.assert_allclose(
+        near._obslam[0], near._lam[0] * (1.0 - 0.02), rtol=1e-14
+    )
+    assert np.all(np.isfinite(near._fnu)) and near._fnu.max() > 0
+
+
+def test_get_fnu_array_velocity_keeps_order_blocks_and_threads():
+    """The row order, blocks and threads should not change a row."""
+    # More rows than fit in a single block of transmissions
+    nrows = 600
+    rng = np.random.default_rng(7)
+    z = rng.uniform(0.3, 6.0, nrows)
+    velocity = rng.uniform(-3000.0, 3000.0, nrows) * km / s
+    z_range = (0.2, 6.2)
+    for igm in (None, Inoue14().tabulate(_per_row_sed().lam, z_max=6.0)):
+        sed64 = _per_row_sed(nrows=nrows, dtype=np.float64)
+        sed32 = _per_row_sed(nrows=nrows, dtype=np.float32)
+        kwargs = dict(igm=igm, z_range=z_range)
+        sed64.get_fnu(Planck18, z, peculiar_velocity=velocity, **kwargs)
+        sed32.get_fnu(Planck18, z, peculiar_velocity=velocity, **kwargs)
+        fnu = sed64._fnu.copy()
+
+        # Each flux inherits the precision of its luminosity
+        assert sed64._fnu.dtype == np.float64
+        assert sed32._fnu.dtype == np.float32
+        scale = fnu.max(axis=1, keepdims=True)
+        np.testing.assert_allclose(
+            sed32._fnu / scale, fnu / scale, rtol=1e-5, atol=1e-6
+        )
+
+        # Starting part way through moves the block boundaries without
+        # changing any row
+        part = Sed(sed64.lam, sed64.lnu[100:])
+        part.get_fnu(
+            Planck18, z[100:], peculiar_velocity=velocity[100:], **kwargs
+        )
+        np.testing.assert_array_equal(part._fnu, fnu[100:])
+
+        # Sorting the rows by redshift just reorders the result
+        order = np.argsort(z)
+        sorted_sed = Sed(sed64.lam, sed64.lnu[order])
+        sorted_sed.get_fnu(
+            Planck18, z[order], peculiar_velocity=velocity[order], **kwargs
+        )
+        np.testing.assert_array_equal(sorted_sed._fnu, fnu[order])
+
+        # Threads don't change the answer
+        for this_sed in (sed32, sed64):
+            serial = this_sed._fnu.copy()
+            this_sed.get_fnu(
+                Planck18,
+                z,
+                peculiar_velocity=velocity,
+                nthreads=4,
+                **kwargs,
+            )
+            np.testing.assert_array_equal(this_sed._fnu, serial)
+
+        # Extra leading axes are just more rows
+        stacked = Sed(sed64.lam, sed64.lnu[:6].reshape(2, 3, -1))
+        stacked.get_fnu(
+            Planck18,
+            z[:6].reshape(2, 3),
+            peculiar_velocity=velocity[:6].reshape(2, 3),
+            **kwargs,
+        )
+        assert stacked.redshift.shape == (2, 3)
+        np.testing.assert_array_equal(stacked._fnu.reshape(6, -1), fnu[:6])
+
+
+def test_get_fnu_array_velocity_rejects_bad_velocities():
+    """Velocities which can't be applied should raise."""
+    sed = _per_row_sed()
+    z = np.array([3.1, 0.4, 5.9, 1.2, 4.82])
+    velocity = np.full(5, 300.0) * km / s
+
+    # The wrong number of velocities
+    with pytest.raises(exceptions.InconsistentArguments):
+        sed.get_fnu(Planck18, z, peculiar_velocity=velocity[:3])
+
+    # Velocities must be finite and above -c
+    for bad in (np.nan, np.inf, -3.0e5):
+        this_velocity = velocity.copy()
+        this_velocity[2] = bad * km / s
+        with pytest.raises(exceptions.InconsistentArguments):
+            sed.get_fnu(Planck18, z, peculiar_velocity=this_velocity)
+
+    # They need units
+    with pytest.raises(exceptions.MissingUnits):
+        sed.get_fnu(Planck18, z, peculiar_velocity=np.full(5, 300.0))
+
+    # Spectra which were Doppler shifted when they were generated can't be
+    # shifted again, with one velocity or many...
+    sed.vel_shifted = True
+    for this_velocity in (velocity, velocity[0]):
+        with pytest.raises(exceptions.InconsistentArguments):
+            sed.get_fnu(Planck18, z, peculiar_velocity=this_velocity)
+
+    # ...nor can anything made from them
+    for derived in (sed + sed, sed.concat(sed), Sed(sed.lam, sed.lnu) + sed):
+        assert derived.vel_shifted
+        with pytest.raises(exceptions.InconsistentArguments):
+            derived.get_fnu(
+                Planck18,
+                np.full(derived.lnu.shape[0], 2.0),
+                peculiar_velocity=velocity[0],
+            )
+
+    # Without a velocity they are observed as normal
+    sed.get_fnu(Planck18, z)
+
+
+def test_compute_fnu_per_row_transmission_shifts():
+    """The kernel should interpolate each row's transmission when shifted."""
+    lam = np.geomspace(500.0, 5e4, 40)
+    obslam = get_shared_observed_lam(lam, 1.0, 2.0)
+    src = get_inverse_lam_bin_edges(lam)
+    tgt = get_inverse_lam_bin_edges(obslam)
+    lnu = np.random.default_rng(1).uniform(1.0, 2.0, (4, lam.size))
+    transmission = np.random.default_rng(2).uniform(0.0, 1.0, lnu.shape)
+    shifts = np.array([2.0, 2.5, 3.0, 2.2])
+    ones = np.ones(4)
+    args = (lnu, src, tgt, shifts, ones, 1)
+
+    # Shifts of 1 leave the transmission where it is
+    plain = np.empty((4, obslam.size))
+    compute_fnu_per_row(*args, plain, None, transmission)
+    out = np.empty((4, obslam.size))
+    compute_fnu_per_row(*args, out, None, transmission, lam, ones)
+    np.testing.assert_array_equal(out, plain)
+
+    # Any other moves it, by several elements either way and off both ends
+    # (where the end values are held, as np.interp holds them)
+    tshifts = np.array([1.3, 0.7, 1.001, 200.0])
+    compute_fnu_per_row(*args, out, None, transmission, lam, tshifts)
+    shifted = np.empty_like(transmission)
+    for irow in range(4):
+        shifted[irow] = np.interp(lam * tshifts[irow], lam, transmission[irow])
+    expected = np.empty((4, obslam.size))
+    compute_fnu_per_row(lnu * shifted, *args[1:], expected)
+    np.testing.assert_allclose(out, expected, rtol=1e-12)
+
+    # The shifts need a transmission, the wavelengths and each other
+    with pytest.raises(ValueError):
+        compute_fnu_per_row(*args, out, None, None, lam, tshifts)
+    with pytest.raises(ValueError):
+        compute_fnu_per_row(*args, out, None, transmission, lam)
+    with pytest.raises(ValueError):
+        compute_fnu_per_row(*args, out, None, transmission, None, tshifts)
+
+    # The wrong shape, dtype or type
+    with pytest.raises(ValueError):
+        compute_fnu_per_row(*args, out, None, transmission, lam[:-1], tshifts)
+    with pytest.raises(ValueError):
+        compute_fnu_per_row(*args, out, None, transmission, lam, tshifts[:2])
+    with pytest.raises(ValueError):
+        compute_fnu_per_row(
+            *args, out, None, transmission, lam.astype(np.float32), tshifts
+        )
+    with pytest.raises(TypeError):
+        compute_fnu_per_row(
+            *args, out, None, transmission, lam, tshifts.tolist()
+        )
