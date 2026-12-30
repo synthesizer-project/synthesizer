@@ -237,6 +237,19 @@ inline double pixel_kernel_weight(const particle<GeomReal> *part, int iii,
     return 1.0; /* Entire kernel mass inside this pixel */
   }
 
+  /* Pixels the kernel doesn't reach get nothing (exactly nothing, rounding
+   * in the integral below would otherwise leave them a stray weight to
+   * carry around). */
+  const double dx_min =
+      std::max(pix_x_min, std::min((double)part->pos[0], pix_x_max)) -
+      part->pos[0];
+  const double dy_min =
+      std::max(pix_y_min, std::min((double)part->pos[1], pix_y_max)) -
+      part->pos[1];
+  if (dx_min * dx_min + dy_min * dy_min >= kernel_radius * kernel_radius) {
+    return 0.0;
+  }
+
   /* Get the pixel's edges relative to the particle (in smoothing
    * lengths). */
   const double x_lo = (pix_x_min - part->pos[0]) / part->sml;
@@ -244,11 +257,12 @@ inline double pixel_kernel_weight(const particle<GeomReal> *part, int iii,
   const double y_lo = (pix_y_min - part->pos[1]) / part->sml;
   const double y_hi = (pix_y_max - part->pos[1]) / part->sml;
 
-  /* Integrate the kernel over the pixel. */
-  return kernel_integral(table, x_hi, y_hi, threshold) -
-         kernel_integral(table, x_lo, y_hi, threshold) -
-         kernel_integral(table, x_hi, y_lo, threshold) +
-         kernel_integral(table, x_lo, y_lo, threshold);
+  /* Integrate the kernel over the pixel (rounding can take a pixel on the
+   * kernel's very edge a hair below nothing). */
+  return std::max(0.0, kernel_integral(table, x_hi, y_hi, threshold) -
+                           kernel_integral(table, x_lo, y_hi, threshold) -
+                           kernel_integral(table, x_hi, y_lo, threshold) +
+                           kernel_integral(table, x_lo, y_lo, threshold));
 }
 
 #endif /* KERNEL_SMOOTHING_FUNCS_H */
