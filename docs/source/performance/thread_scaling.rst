@@ -55,14 +55,14 @@ Computing LOS column densities for 1,000,000 star and 1,000,000 gas particles wi
 Smoothed Imaging Scaling
 -------------------------
 
-Generating smoothed images from 10,000 stellar particles with varying thread counts.
+Generating smoothed images from 1,000,000 stellar particles with varying thread counts.
 
 .. code-block:: bash
 
-    python strong_scaling_images.py --basename exclusive_docs --nstars 10000 \
+    python strong_scaling_images.py --basename exclusive_docs --nstars 1000000 \
         --max_threads=32 --average_over 10 --low_thresh 0.01
 
-.. image:: https://raw.githubusercontent.com/synthesizer-project/synventory/main/profiling/thread_scaling/exclusive_docs_images_totThreads32_nstars10000.png
+.. image:: https://raw.githubusercontent.com/synthesizer-project/synventory/main/profiling/thread_scaling/exclusive_docs_images_totThreads32_nstars1000000.png
    :width: 75%
    :align: center
 
@@ -93,7 +93,7 @@ Considerations
   
   - Spectra generation: Excellent scaling (compute-bound, minimal communication)
   - LOS column density: Good scaling (some spatial dependency)
-  - Imaging: Good scaling (the image is cut into tiles so threads never share pixels; for small images the serial setup limits the total)
+  - Imaging: Good scaling (the image is cut into tiles so threads never share pixels; with few particles the fixed cost of a call limits the total)
   - Spectral data cubes: Good scaling with the NUMA interleave policy enabled, moderate without it (memory-bound, the particle spectra and the cube are each far bigger than the caches)
 
 - **Memory bandwidth**: Very high thread counts may be limited by memory bandwidth rather than compute
