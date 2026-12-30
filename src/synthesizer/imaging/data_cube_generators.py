@@ -56,9 +56,22 @@ def _resample_sed_onto_ifu(sed, ifu, quantity):
 
     Returns:
         Sed:
-            The resampled Sed.
+            The resampled Sed (the Sed itself if it is already on the IFU
+            wavelengths).
     """
-    if quantity in _OBSERVER_FRAME_QUANTITIES:
+    # Which wavelengths is the Sed on in the quantity's frame?
+    observed = quantity in _OBSERVER_FRAME_QUANTITIES
+    lam = sed.obslam if observed else sed.lam
+
+    # Already on the IFU's wavelengths? Then there's nothing to resample
+    if (
+        lam is not None
+        and lam.shape == ifu.lam.shape
+        and np.all(lam == ifu.lam)
+    ):
+        return sed
+
+    if observed:
         return sed.get_resampled_observed_sed(ifu.lam)
     return sed.get_resampled_sed(new_lam=ifu.lam)
 
