@@ -11,7 +11,7 @@ from synthesizer.cosmology import (
     get_angular_diameter_distance,
     get_luminosity_distance,
 )
-from synthesizer.emissions import LineCollection, Sed
+from synthesizer.emissions import LineCollection
 from synthesizer.particle.gas import Gas
 from synthesizer.particle.particles import CoordinateGenerator, Particles
 from synthesizer.units import Quantity
@@ -693,18 +693,10 @@ class TestParticlesRedshift:
     def test_observed_frame_rejects_array_redshifts(self):
         """Test the observer frame methods refuse an array of redshifts.
 
-        These don't support one redshift per spectrum or line yet, and must
-        say so rather than fail obscurely or compute something wrong.
+        These don't support one redshift per line or coordinate yet, and
+        must say so rather than fail obscurely or compute something wrong.
         """
         redshifts = np.array([1.0, 2.0])
-
-        # Observed spectra
-        sed = Sed(
-            lam=unyt_array(np.linspace(1000, 9000, 50), "angstrom"),
-            lnu=unyt_array(np.ones((2, 50)), "erg/s/Hz"),
-        )
-        with pytest.raises(exceptions.UnimplementedFunctionality):
-            sed.get_fnu(Planck18, redshifts)
 
         # Observed lines
         lines = LineCollection(

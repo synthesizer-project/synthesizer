@@ -2706,3 +2706,33 @@ def test_set_lsfs_on_an_existing_instrument():
     # And None removes them
     instrument.set_lsfs(None)
     assert not instrument.can_do_lsf_spectroscopy
+
+
+def test_instrument_rejects_spectra_on_a_shared_observed_grid():
+    """Spectra with one redshift each can't use single redshift methods."""
+    # Three spectra, each observed at its own redshift
+    lam = np.geomspace(1000.0, 20000.0, 400) * angstrom
+    sed = Sed(lam, np.full((3, lam.size), 1e28) * erg / s / Hz)
+    sed.get_fnu(Planck18, np.array([0.5, 1.0, 1.5]))
+
+    # The LSF relates the two frames with one redshift in either frame
+    instrument = _lsf_instrument(np.array([0.25, 0.5, 0.25]))
+    for frame in ("rest", "observer"):
+        with pytest.raises(exceptions.InconsistentArguments):
+            instrument.apply_lsf(sed, frame)
+
+    # So does resampling onto the instrument wavelengths
+    with pytest.raises(exceptions.InconsistentArguments):
+        instrument.apply_lam_array_fnu(sed)
+    with pytest.raises(exceptions.InconsistentArguments):
+        instrument.apply_lam_array_lnu(sed)
+
+    # And noisy spectroscopy
+    instrument = SpectroscopicInstrument(
+        label="spec",
+        lam=np.arange(9000.0, 13001.0, 10.0) * angstrom,
+        depth=100 * nJy,
+        snrs=5.0,
+    )
+    with pytest.raises(exceptions.InconsistentArguments):
+        instrument.apply_noise(sed)

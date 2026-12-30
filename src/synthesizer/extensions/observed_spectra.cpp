@@ -8,8 +8,11 @@
  * **************************************************************************
  */
 /* Standard includes */
+#include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
+#include <new>
 
 /* Python includes */
 #include <Python.h>
@@ -318,10 +321,341 @@ PyObject *compute_fnu(PyObject *self, PyObject *args) {
   Py_RETURN_NONE;
 }
 
+/**
+ * @brief Redshift one rest-frame spectrum onto the shared observed grid.
+ *
+ * This is the row routine shared by every per-spectrum redshift kernel. It
+ * shifts the rest-frame bins by the row's shift factor, applies the row's
+ * flux factor and averages the result over the bins of the observed grid, all
+ * in one merge pass over the two sorted sets of bin edges.
+ *
+ * Bins are described by their edges in inverse wavelength, which are
+ * proportional to frequency and so decrease along each array. Each observed
+ * bin holds the frequency-weighted average of the shifted rest-frame bins
+ * overlapping it, so the frequency integral of the binned spectrum (the sum
+ * of value times bin width) is conserved wherever the observed bins cover
+ * the shifted spectrum. Observed bins the shifted spectrum does not reach are
+ * set to zero. Any contiguous run of observed bins can be passed, the
+ * rest-frame bins outside it are skipped.
+ *
+ * Rather than shifting every rest-frame edge, the observed edges are moved
+ * into the rest frame (one multiplication per observed bin) and the overlaps
+ * are measured there. The observed bins the row reaches are found by
+ * bisection, so the merge only walks the part of the observed grid the row
+ * covers.
+ *
+ * The sum is accumulated in double precision and stored in the output type.
+ *
+ * @tparam Real The floating-point type of the rest-frame spectrum.
+ * @tparam OutT The floating-point type stored in the output.
+ *
+ * @param lnu_row: The rest-frame spectrum, shape (nsrc).
+ * @param src_inv_edges: The rest-frame bin edges in inverse wavelength,
+ *     strictly decreasing, shape (nsrc + 1).
+ * @param nsrc: The number of rest-frame bins.
+ * @param tgt_inv_edges: The observed bin edges in inverse wavelength,
+ *     strictly decreasing, shape (ntgt + 1).
+ * @param tgt_inv_widths: One over the width of each observed bin in inverse
+ *     wavelength, shape (ntgt).
+ * @param ntgt: The number of observed bins.
+ * @param shift: The factor multiplying this row's wavelengths (1 + z).
+ * @param factor: The factor converting this row's luminosity density into
+ *     flux density.
+ * @param out_row: The output observed spectrum, shape (ntgt).
+ */
+template <typename Real, typename OutT>
+static inline void rebin_shifted_row(
+    const Real *lnu_row, const double *src_inv_edges, npy_intp nsrc,
+    const double *tgt_inv_edges, const double *tgt_inv_widths, npy_intp ntgt,
+    double shift, double factor, OutT *out_row) {
+  /* The blue and red ends of the rest-frame bins. */
+  const double src_blue = src_inv_edges[0];
+  const double src_red = src_inv_edges[nsrc];
+
+  /* An observed edge at inverse wavelength u sits at u * shift in the rest
+   * frame. Find the first observed bin whose red edge is redward of the
+   * spectrum's blue end... */
+  npy_intp first =
+      std::upper_bound(tgt_inv_edges, tgt_inv_edges + ntgt + 1, src_blue,
+                       [shift](double value, double edge) {
+                         return value > edge * shift;
+                       }) -
+      tgt_inv_edges;
+  first = first > 0 ? first - 1 : 0;
+
+  /* ...and the first observed bin whose blue edge is at or redward of the
+   * spectrum's red end. */
+  npy_intp last =
+      std::lower_bound(tgt_inv_edges, tgt_inv_edges + ntgt + 1, src_red,
+                       [shift](double edge, double value) {
+                         return edge * shift > value;
+                       }) -
+      tgt_inv_edges;
+  last = last < ntgt ? last : ntgt;
+
+  /* The spectrum may not reach these observed bins at all. */
+  if (first >= last) {
+    std::fill(out_row, out_row + ntgt, static_cast<OutT>(0));
+    return;
+  }
+
+  /* Nothing lands in the observed bins either side of the spectrum. */
+  std::fill(out_row, out_row + first, static_cast<OutT>(0));
+  std::fill(out_row + last, out_row + ntgt, static_cast<OutT>(0));
+
+  /* The overlaps are measured in the rest frame, so they need shifting back
+   * along with the flux conversion. */
+  const double scale = factor / shift;
+
+  /* Start from the blue edge of the first observed bin (or of the spectrum
+   * if that is redder) and find the rest-frame bin holding it. */
+  double blue = tgt_inv_edges[first] * shift;
+  blue = blue < src_blue ? blue : src_blue;
+  npy_intp isrc = std::upper_bound(src_inv_edges, src_inv_edges + nsrc + 1,
+                                   blue, std::greater<double>()) -
+                  src_inv_edges - 1;
+  isrc = isrc < nsrc - 1 ? isrc : nsrc - 1;
+
+  /* Walk the observed bins, consuming the rest-frame bins as we pass them. */
+  for (npy_intp itgt = first; itgt < last; itgt++) {
+
+    /* The red edge of this observed bin (or of the spectrum if that is
+     * bluer). */
+    double red = tgt_inv_edges[itgt + 1] * shift;
+    red = red > src_red ? red : src_red;
+
+    /* Add every rest-frame bin ending inside this observed bin, weighted by
+     * the width of the overlap. */
+    double sum = 0.0;
+    while (src_inv_edges[isrc + 1] > red) {
+      sum += static_cast<double>(lnu_row[isrc]) *
+             (blue - src_inv_edges[isrc + 1]);
+      blue = src_inv_edges[isrc + 1];
+      isrc++;
+    }
+
+    /* The rest-frame bin running past the red edge is shared with the next
+     * observed bin. */
+    sum += static_cast<double>(lnu_row[isrc]) * (blue - red);
+
+    /* Average over the observed bin and convert to a flux. */
+    out_row[itgt] = static_cast<OutT>(sum * (scale * tgt_inv_widths[itgt]));
+
+    /* The next observed bin starts where this one ended. */
+    blue = red;
+  }
+}
+
+/**
+ * @brief Redshift every spectrum onto the shared observed grid.
+ *
+ * Each row has its own shift and flux factor and is written to the matching
+ * row of the output by rebin_shifted_row.
+ *
+ * @tparam Real The floating-point type of the rest-frame spectra.
+ * @tparam OutT The floating-point type stored in the output.
+ *
+ * @param lnu: The rest-frame spectra, shape (nrows, nsrc).
+ * @param src_inv_edges: The rest-frame bin edges in inverse wavelength,
+ *     strictly decreasing, shape (nsrc + 1).
+ * @param tgt_inv_edges: The observed bin edges in inverse wavelength,
+ *     strictly decreasing, shape (ntgt + 1).
+ * @param shifts: The wavelength shift factor of each row, shape (nrows).
+ * @param factors: The luminosity to flux factor of each row, shape (nrows).
+ * @param nthreads: The number of threads to use. If less than 2 the rows
+ *     are done in a single thread.
+ * @param fnu_out: The preallocated output observed spectra, shape (nrows,
+ *     ntgt).
+ * @param nrows: The number of spectra.
+ * @param nsrc: The number of rest-frame bins.
+ * @param ntgt: The number of observed bins.
+ *
+ * @return True on success, false if the scratch array could not be
+ *     allocated.
+ */
+template <typename Real, typename OutT>
+static bool compute_fnu_per_row_kernel(
+    const Real *lnu, const double *src_inv_edges, const double *tgt_inv_edges,
+    const double *shifts, const double *factors, int nthreads, OutT *fnu_out,
+    npy_intp nrows, npy_intp nsrc, npy_intp ntgt) {
+
+  /* The widths of the observed bins are the same for every row, so invert
+   * them once to keep the division out of the row routine. */
+  std::unique_ptr<double[]> tgt_inv_widths(
+      new (std::nothrow) double[(size_t)ntgt]);
+  if (tgt_inv_widths == nullptr) {
+    return false;
+  }
+  for (npy_intp itgt = 0; itgt < ntgt; itgt++) {
+    tgt_inv_widths[itgt] =
+        1.0 / (tgt_inv_edges[itgt] - tgt_inv_edges[itgt + 1]);
+  }
+
+#ifdef WITH_OPENMP
+#pragma omp parallel for if (nthreads > 1) num_threads(nthreads) \
+    schedule(static)
+#endif
+  for (npy_intp irow = 0; irow < nrows; irow++) {
+    rebin_shifted_row<Real, OutT>(lnu + irow * nsrc, src_inv_edges, nsrc,
+                                  tgt_inv_edges, tgt_inv_widths.get(), ntgt,
+                                  shifts[irow], factors[irow],
+                                  fnu_out + irow * ntgt);
+  }
+
+  return true;
+}
+
+/*
+ * @brief Python wrapper for compute_fnu_per_row_kernel with dtype dispatch
+ * and validation.
+ *
+ * This parses the Python-level inputs, validates them, and dispatches to the
+ * correct typed kernel based on the input/output dtypes. The output array
+ * must already be allocated by the caller and have the correct shape and
+ * memory layout; no copying or allocation is done here.
+ */
+PyObject *compute_fnu_per_row(PyObject *self, PyObject *args) {
+  /* We do not need the module instance argument. */
+  (void)self;
+
+  /* Declare the Python-level inputs. The caller owns the output buffer and we
+   * fill it in place. */
+  PyObject *lnu_obj;
+  PyObject *src_inv_edges_obj;
+  PyObject *tgt_inv_edges_obj;
+  PyObject *shifts_obj;
+  PyObject *factors_obj;
+  int nthreads;
+  PyObject *fnu_out_obj;
+  PyObject *out_dtype_obj = NULL;
+
+  /* Parse the Python arguments. The expected signature is
+   * compute_fnu_per_row(lnu, src_inv_edges, tgt_inv_edges, shifts, factors,
+   *                     nthreads, fnu_out[, out_dtype]). */
+  if (!PyArg_ParseTuple(args, "OOOOOiO|O", &lnu_obj, &src_inv_edges_obj,
+                        &tgt_inv_edges_obj, &shifts_obj, &factors_obj,
+                        &nthreads, &fnu_out_obj, &out_dtype_obj)) {
+    return NULL;
+  }
+
+  /* Every input must already be a NumPy array, nothing is coerced or
+   * copied. */
+  if (!PyArray_Check(lnu_obj) || !PyArray_Check(src_inv_edges_obj) ||
+      !PyArray_Check(tgt_inv_edges_obj) || !PyArray_Check(shifts_obj) ||
+      !PyArray_Check(factors_obj) || !PyArray_Check(fnu_out_obj)) {
+    PyErr_SetString(PyExc_TypeError,
+                    "lnu, src_inv_edges, tgt_inv_edges, shifts, factors and "
+                    "fnu_out must be NumPy arrays.");
+    return NULL;
+  }
+  PyArrayObject *np_lnu = (PyArrayObject *)lnu_obj;
+  PyArrayObject *np_src = (PyArrayObject *)src_inv_edges_obj;
+  PyArrayObject *np_tgt = (PyArrayObject *)tgt_inv_edges_obj;
+  PyArrayObject *np_shifts = (PyArrayObject *)shifts_obj;
+  PyArrayObject *np_factors = (PyArrayObject *)factors_obj;
+  PyArrayObject *np_fnu_out = (PyArrayObject *)fnu_out_obj;
+
+  /* The edges and the per row factors are always double precision. */
+  PyArrayObject *double_arrays[4] = {np_src, np_tgt, np_shifts, np_factors};
+  for (int iarr = 0; iarr < 4; iarr++) {
+    if (PyArray_NDIM(double_arrays[iarr]) != 1 ||
+        PyArray_TYPE(double_arrays[iarr]) != NPY_FLOAT64 ||
+        !PyArray_ISCARRAY_RO(double_arrays[iarr])) {
+      PyErr_SetString(PyExc_ValueError,
+                      "src_inv_edges, tgt_inv_edges, shifts and factors must "
+                      "be 1D C-contiguous float64 arrays.");
+      return NULL;
+    }
+  }
+
+  /* The spectra are two-dimensional, one row per shift and factor. */
+  if (PyArray_NDIM(np_lnu) != 2 || PyArray_NDIM(np_fnu_out) != 2) {
+    PyErr_SetString(PyExc_ValueError, "lnu and fnu_out must be 2D.");
+    return NULL;
+  }
+
+  /* Unpack the sizes. */
+  const npy_intp nrows = PyArray_DIMS(np_lnu)[0];
+  const npy_intp nsrc = PyArray_DIMS(np_lnu)[1];
+  const npy_intp ntgt = PyArray_DIMS(np_fnu_out)[1];
+
+  /* Every array must agree with those sizes. */
+  if (PyArray_DIMS(np_fnu_out)[0] != nrows ||
+      PyArray_DIMS(np_shifts)[0] != nrows ||
+      PyArray_DIMS(np_factors)[0] != nrows ||
+      PyArray_DIMS(np_src)[0] != nsrc + 1 ||
+      PyArray_DIMS(np_tgt)[0] != ntgt + 1) {
+    PyErr_SetString(PyExc_ValueError,
+                    "Inconsistent shapes: lnu is (nrows, nsrc), fnu_out is "
+                    "(nrows, ntgt), shifts and factors are (nrows), "
+                    "src_inv_edges is (nsrc + 1) and tgt_inv_edges is "
+                    "(ntgt + 1).");
+    return NULL;
+  }
+
+  /* Resolve output typenum if provided. */
+  int out_typenum = -1;
+  if (out_dtype_obj != NULL && out_dtype_obj != Py_None) {
+    out_typenum = resolve_output_typenum(out_dtype_obj, "out_dtype");
+    if (out_typenum < 0) {
+      return NULL;
+    }
+  }
+
+  /* Validate that the spectra array is contiguous float32 or float64. */
+  PyArrayObject *spectra_arrays[1] = {np_lnu};
+  const char *spectra_names[1] = {"lnu"};
+  int input_typenum = -1;
+  if (!is_matching_float_dtypes(spectra_arrays, spectra_names, 1,
+                                &input_typenum)) {
+    return NULL;
+  }
+
+  if (out_typenum < 0) out_typenum = input_typenum;
+
+  /* Ensure the provided output matches the requested dtype and memory layout
+   * so the typed kernels can use raw pointer arithmetic safely. */
+  if (PyArray_TYPE(np_fnu_out) != out_typenum ||
+      !PyArray_ISCARRAY(np_fnu_out)) {
+    PyErr_SetString(
+        PyExc_ValueError,
+        "fnu_out must be a C-contiguous array with requested out_dtype.");
+    return NULL;
+  }
+
+  tic("compute_fnu_per_row");
+
+  /* Dispatch: call the matching typed kernel for the lnu/output dtypes. */
+  const bool success = dispatch_float(input_typenum, [&](auto in) {
+    return dispatch_float(out_typenum, [&](auto o) {
+      using LnuReal = decltype(in);
+      using OutT = decltype(o);
+      return compute_fnu_per_row_kernel<LnuReal, OutT>(
+          data_ptr<LnuReal>(np_lnu), data_ptr<double>(np_src),
+          data_ptr<double>(np_tgt), data_ptr<double>(np_shifts),
+          data_ptr<double>(np_factors), nthreads, data_ptr<OutT>(np_fnu_out),
+          nrows, nsrc, ntgt);
+    });
+  });
+
+  toc("compute_fnu_per_row");
+
+  /* The only failure is running out of memory for the scratch array. */
+  if (!success) {
+    PyErr_SetString(PyExc_MemoryError,
+                    "Failed to allocate the observed bin widths.");
+    return NULL;
+  }
+
+  Py_RETURN_NONE;
+}
+
 /* Below is all the gubbins needed to make the module importable in Python. */
 static PyMethodDef ObservedSpectraMethods[] = {
     {"compute_fnu", (PyCFunction)compute_fnu, METH_VARARGS,
      "Populate observer-frame wavelength, frequency, and flux arrays."},
+    {"compute_fnu_per_row", (PyCFunction)compute_fnu_per_row, METH_VARARGS,
+     "Redshift every spectrum onto a shared observed wavelength grid."},
     {NULL, NULL, 0, NULL}};
 
 /* Make this importable. */

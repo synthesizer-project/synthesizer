@@ -5,7 +5,10 @@ import copy
 import numpy as np
 import pytest
 from astropy.cosmology import Planck18
-from synthesizer.extensions.observed_spectra import compute_fnu
+from synthesizer.extensions.observed_spectra import (
+    compute_fnu,
+    compute_fnu_per_row,
+)
 from synthesizer.extensions.reductions import (
     combine_spectra_2d,
     reduce_particle_spectra,
@@ -30,6 +33,11 @@ from synthesizer.cosmology import get_luminosity_distance
 from synthesizer.emission_models.attenuation import PowerLaw
 from synthesizer.emissions import Sed
 from synthesizer.emissions.sed import Sed
+from synthesizer.emissions.utils import (
+    get_inverse_lam_bin_edges,
+    get_shared_observed_lam,
+)
+from synthesizer.instruments import FilterCollection
 
 
 def test_sed_empty(empty_sed):
@@ -640,3 +648,611 @@ def test_get_resampled_observed_sed_requires_fnu():
 
     with pytest.raises(exceptions.MissingSpectraType):
         sed.get_resampled_observed_sed(lam)
+
+
+def _uneven_rest_lam():
+    """Build rest frame wavelengths with a fine window in a coarse grid.
+
+    Returns:
+        np.ndarray:
+            Wavelengths at a resolving power of 100 between 500 and 50000
+            Angstrom, with one of 1000 between 3000 and 3300 Angstrom.
+    """
+    coarse = np.exp(np.arange(np.log(500.0), np.log(5e4), 1.0 / 100))
+    fine = np.exp(np.arange(np.log(3000.0), np.log(3300.0), 1.0 / 1000))
+    outside = (coarse < 3000.0) | (coarse > 3300.0)
+    return np.unique(np.concatenate((coarse[outside], fine)))
+
+
+def _per_row_sed(nrows=5, dtype=np.float64, lam=None):
+    """Build smooth spectra, one row per redshift.
+
+    Args:
+        nrows (int):
+            The number of spectra.
+        dtype (np.dtype):
+            The dtype of the luminosities.
+        lam (np.ndarray):
+            The rest frame wavelengths in Angstrom. Defaults to 600
+            logarithmically spaced wavelengths from 500 to 50000 Angstrom.
+
+    Returns:
+        Sed:
+            Power law spectra with a different normalisation and slope on
+            each row.
+    """
+    if lam is None:
+        lam = np.geomspace(500.0, 5e4, 600)
+    slopes = np.linspace(-1.0, 1.5, nrows)[:, None]
+    norms = np.linspace(1.0, 3.0, nrows)[:, None] * 1e28
+    lnu = (norms * (lam[None, :] / 5000.0) ** slopes).astype(dtype)
+    return Sed(lam * angstrom, lnu * erg / s / Hz)
+
+
+def _reference_rebin(lam, lnu, shift, obslam):
+    """Rebin one spectrum in frequency with a dense overlap matrix.
+
+    Args:
+        lam (np.ndarray):
+            The rest frame wavelengths.
+        lnu (np.ndarray):
+            The spectrum on lam.
+        shift (float):
+            The factor multiplying the wavelengths.
+        obslam (np.ndarray):
+            The observed wavelengths to rebin onto.
+
+    Returns:
+        np.ndarray:
+            The average of the shifted spectrum over each observed bin.
+    """
+    src = get_inverse_lam_bin_edges(lam) / shift
+    tgt = get_inverse_lam_bin_edges(obslam)
+    overlap = np.minimum(src[None, :-1], tgt[:-1, None]) - np.maximum(
+        src[None, 1:], tgt[1:, None]
+    )
+    return (np.clip(overlap, 0, None) @ lnu) / (tgt[:-1] - tgt[1:])
+
+
+def _bin_integral(lam, spectrum):
+    """Integrate a spectrum over inverse wavelength as the rebin sees it.
+
+    Args:
+        lam (np.ndarray):
+            The wavelengths of the samples.
+        spectrum (np.ndarray):
+            The spectrum on lam.
+
+    Returns:
+        float:
+            The sum of each sample times the width of its bin in inverse
+            wavelength (the trapezium rule integral over inverse wavelength,
+            which is proportional to frequency).
+    """
+    return np.sum(spectrum * -np.diff(get_inverse_lam_bin_edges(lam)))
+
+
+def _row_flux_factors(z):
+    """Get the factor converting each row's luminosity to a flux.
+
+    Args:
+        z (np.ndarray):
+            The redshift of each row.
+
+    Returns:
+        np.ndarray:
+            The factors taking erg/s/Hz to nJy at each redshift, from the
+            array luminosity distances (which get_fnu uses for an array of
+            redshifts, and which are within 1e-6 of the scalar distances).
+    """
+    luminosity_distance_cm = get_luminosity_distance(Planck18, z).to_value(cm)
+    return (
+        (1 * erg / s / Hz).to_value(nJy * cm**2)
+        * (1.0 + z)
+        / (4 * np.pi * luminosity_distance_cm**2)
+    )
+
+
+def test_shared_observed_lam_single_redshift_is_shifted_rest_grid():
+    """One redshift on a log spaced grid should give the shifted grid."""
+    lam = np.geomspace(100.0, 2e5, 3000)
+
+    obslam = get_shared_observed_lam(lam, 2.0, 2.0)
+
+    assert obslam.size == lam.size
+    np.testing.assert_allclose(obslam, lam * 3.0, rtol=1e-10)
+
+    # A range of redshifts extends the grid by the shift between its ends
+    obslam = get_shared_observed_lam(lam, 0.0, 3.0)
+    expected = lam.size + np.log(4.0) / np.log(lam[1] / lam[0])
+    assert abs(obslam.size - expected) <= 1
+    assert obslam[0] == lam[0]
+    assert obslam[-1] >= lam[-1] * 4.0
+
+
+@pytest.mark.parametrize("z_range", [(1.0, 1.0), (0.5, 0.6), (0.0, 6.0)])
+def test_shared_observed_lam_never_undersamples(z_range):
+    """No step should exceed the finest rest frame step that can reach it.
+
+    Args:
+        z_range (tuple of float):
+            The redshift range of the grid.
+    """
+    lam = _uneven_rest_lam()
+    obslam = get_shared_observed_lam(lam, *z_range)
+
+    # The sampling step of each rest frame element
+    steps = np.diff(np.log(lam))
+    elem_steps = np.minimum(
+        np.concatenate((steps[:1], steps)), np.concatenate((steps, steps[-1:]))
+    )
+
+    # Brute force the finest step in each observed wavelength's window
+    for this_lam, step in zip(obslam[:-1], np.diff(np.log(obslam))):
+        in_window = np.nonzero(
+            (lam >= this_lam / (1.0 + z_range[1]))
+            & (lam <= this_lam / (1.0 + z_range[0]))
+        )[0]
+        low = np.searchsorted(lam, this_lam / (1.0 + z_range[1])) - 1
+        high = np.searchsorted(
+            lam, this_lam / (1.0 + z_range[0]), side="right"
+        )
+        window = np.arange(max(low, 0), min(high, lam.size - 1) + 1)
+        assert np.all(np.isin(in_window, window))
+        assert step <= elem_steps[window].min() * (1 + 1e-9)
+
+    # The grid spans every redshifted copy of the rest frame grid
+    assert obslam[0] == lam[0] * (1.0 + z_range[0])
+    assert obslam[-1] >= lam[-1] * (1.0 + z_range[1])
+
+    # The fine window makes the grid finer, but only where it can land
+    assert obslam.size > lam.size
+    assert np.diff(np.log(obslam)).max() <= steps.max() * (1 + 1e-9)
+
+
+def test_shared_observed_lam_rejects_bad_inputs():
+    """Unordered wavelengths or redshifts should raise."""
+    with pytest.raises(exceptions.InconsistentArguments):
+        get_shared_observed_lam(np.array([1000.0]), 0.0, 1.0)
+    with pytest.raises(exceptions.InconsistentArguments):
+        get_shared_observed_lam(np.array([1000.0, 900.0, 1100.0]), 0.0, 1.0)
+    with pytest.raises(exceptions.InconsistentArguments):
+        get_shared_observed_lam(np.geomspace(100.0, 1e4, 50), 2.0, 1.0)
+
+
+def test_get_fnu_scalar_redshift_is_unchanged():
+    """A single redshift should give exactly what compute_fnu gives."""
+    for dtype in (np.float32, np.float64):
+        sed = _per_row_sed(dtype=dtype)
+        z = 1.7
+        fnu = sed.get_fnu(Planck18, z)
+
+        # Repeat the conversion directly with the scaling kernel
+        luminosity_distance_cm = get_luminosity_distance(Planck18, z).to_value(
+            cm
+        )
+        luminosity_distance_cm *= (1.0 + z) / (1.0 + float(z))
+        conversion = (
+            (1 * erg / s / Hz).to_value(nJy * cm**2)
+            * (1.0 + z)
+            / (4 * np.pi * luminosity_distance_cm**2)
+        )
+        expected = np.empty_like(sed._lnu)
+        obslam = np.empty_like(sed._lam)
+        obsnu = np.empty_like(sed._nu)
+        compute_fnu(
+            sed._lnu,
+            sed._lam,
+            sed._nu,
+            1.0 + z,
+            conversion,
+            1,
+            expected,
+            obslam,
+            obsnu,
+            dtype,
+        )
+
+        # Everything matches bit for bit and keeps the rest frame shape
+        assert fnu.shape == sed._lnu.shape
+        assert sed._fnu.dtype == dtype
+        assert sed.redshift == z
+        np.testing.assert_array_equal(sed._fnu, expected)
+        np.testing.assert_array_equal(sed._obslam, obslam)
+        np.testing.assert_array_equal(sed._obsnu, obsnu)
+
+    # A shared grid makes no sense for a single redshift
+    with pytest.raises(exceptions.InconsistentArguments):
+        sed.get_fnu(Planck18, 1.7, z_range=(1.0, 2.0))
+
+
+def test_get_fnu_array_of_one_redshift_is_the_shifted_rest_grid():
+    """Equal redshifts on a log spaced grid should match a single redshift."""
+    sed = _per_row_sed()
+    z = 2.0
+    fnu = sed.get_fnu(Planck18, np.full(5, z))
+    obslam = sed._obslam.copy()
+    obsnu = sed._obsnu.copy()
+    fnu = sed._fnu.copy()
+
+    # The redshifts are stored as an array
+    assert sed.redshift.shape == (5,)
+
+    # The shared grid is the shifted rest frame grid, so nothing is rebinned
+    # and only the distances differ (the array distances are interpolated to
+    # 1e-6, which enters the flux squared)
+    sed.get_fnu(Planck18, z)
+    assert fnu.shape == sed._fnu.shape
+    np.testing.assert_allclose(obslam, sed._obslam, rtol=1e-10)
+    np.testing.assert_allclose(obsnu, sed._obsnu, rtol=1e-10)
+    np.testing.assert_allclose(fnu, sed._fnu, rtol=5e-6)
+
+
+def test_get_fnu_array_matches_scalar_calls():
+    """Each row should match its own single redshift call on a continuum."""
+    sed = _per_row_sed()
+    z = np.array([3.1, 0.4, 5.9, 1.2, 0.4])
+    fnu = sed.get_fnu(Planck18, z)
+
+    # One shared 1D observed grid, which is not the shape of lnu
+    assert sed._obslam.ndim == 1 and sed._obsnu.ndim == 1
+    assert fnu.shape == (5, sed._obslam.size)
+    assert sed._obslam.size > sed._lam.size
+    assert fnu.units.same_dimensions_as(nJy)
+    np.testing.assert_allclose(
+        sed._obsnu, c.to_value("angstrom*Hz") / sed._obslam
+    )
+    assert sed.redshift is z
+
+    factors = _row_flux_factors(z)
+    for irow in range(5):
+        one = Sed(sed.lam, sed.lnu[irow])
+        one.get_fnu(Planck18, float(z[irow]))
+
+        # The frequency integral over the bins is conserved to rounding
+        # (the observed frequencies are the rest frame ones over 1 + z)
+        np.testing.assert_allclose(
+            _bin_integral(sed._obslam, sed._fnu[irow]),
+            _bin_integral(sed._lam, sed._lnu[irow])
+            * factors[irow]
+            / (1.0 + z[irow]),
+            rtol=1e-12,
+        )
+
+        # That is the trapezium integral photometry uses, so it matches
+        # the single redshift spectrum's (to the 1e-6 of the distances)
+        np.testing.assert_allclose(
+            np.trapezoid(sed._fnu[irow], sed._obsnu),
+            np.trapezoid(one._fnu, one._obsnu),
+            rtol=5e-6,
+        )
+
+        # The row is the frequency weighted rebin of the shifted spectrum
+        reference = _reference_rebin(
+            sed._lam,
+            sed._lnu[irow] * factors[irow],
+            1.0 + z[irow],
+            sed._obslam,
+        )
+        np.testing.assert_allclose(sed._fnu[irow], reference, rtol=1e-10)
+
+        # Nothing lands more than a bin outside the redshifted rest frame
+        # grid
+        outside = (sed._obslam < one._obslam[0] * 0.98) | (
+            sed._obslam > one._obslam[-1] * 1.02
+        )
+        assert outside.any()
+        assert np.all(sed._fnu[irow][outside] == 0)
+
+        # Away from the ends a smooth continuum agrees with the single
+        # redshift spectrum to 1e-4 (bin averages against point samples)
+        inside = (sed._obslam > one._obslam[2]) & (
+            sed._obslam < one._obslam[-3]
+        )
+        np.testing.assert_allclose(
+            sed._fnu[irow][inside],
+            np.interp(sed._obslam[inside], one._obslam, one._fnu),
+            rtol=1e-4,
+        )
+
+
+def test_get_fnu_array_conserves_a_line_but_spreads_it():
+    """A line in one element keeps its flux but not its peak."""
+    lam = np.geomspace(500.0, 5e4, 600)
+    lnu = np.zeros((2, lam.size))
+    lnu[:, 300] = 1e30
+    sed = Sed(lam * angstrom, lnu * erg / s / Hz)
+    z = np.array([1.03, 2.57])
+    sed.get_fnu(Planck18, z)
+
+    factors = _row_flux_factors(z)
+    for irow in range(2):
+        # The line flux is conserved, over no more than two elements, so
+        # its peak is lower than the single element it started in
+        np.testing.assert_allclose(
+            _bin_integral(sed._obslam, sed._fnu[irow]),
+            _bin_integral(sed._lam, sed._lnu[irow])
+            * factors[irow]
+            / (1.0 + z[irow]),
+            rtol=1e-12,
+        )
+        peak = 1e30 * factors[irow]
+        assert np.count_nonzero(sed._fnu[irow]) == 2
+        assert 0.5 * peak <= sed._fnu[irow].max() < peak
+
+
+def test_get_fnu_array_handles_a_coarse_rest_grid():
+    """Widely spaced wavelengths should still give finite, conserved flux."""
+    # Each wavelength is ten times the last, so an edge extrapolated half a
+    # step in wavelength beyond the first sample would be negative
+    lam = np.array([1.0, 10.0, 100.0, 1e3, 1e4])
+    edges = get_inverse_lam_bin_edges(lam)
+    assert np.all(np.isfinite(edges)) and np.all(edges > 0)
+    assert np.all(np.diff(edges) < 0)
+    assert edges[0] == 1.0 / lam[0] and edges[-1] == 1.0 / lam[-1]
+    np.testing.assert_allclose(
+        edges[1:-1], 0.5 * (1.0 / lam[:-1] + 1.0 / lam[1:])
+    )
+
+    # The bin widths sum to the trapezium rule over inverse wavelength
+    np.testing.assert_allclose(
+        _bin_integral(lam, lam), -np.trapezoid(lam, 1.0 / lam), rtol=1e-12
+    )
+
+    # The rebin on this grid is finite, positive and conserves the flux
+    lnu = np.array([[1.0, 2.0, 3.0, 2.0, 1.0], [5.0, 4.0, 3.0, 2.0, 1.0]])
+    sed = Sed(lam * angstrom, lnu * 1e28 * erg / s / Hz)
+    z = np.array([0.5, 2.0])
+    sed.get_fnu(Planck18, z)
+    factors = _row_flux_factors(z)
+    assert np.all(np.isfinite(sed._fnu)) and np.all(sed._fnu >= 0)
+    for irow in range(2):
+        np.testing.assert_allclose(
+            _bin_integral(sed._obslam, sed._fnu[irow]),
+            _bin_integral(sed._lam, sed._lnu[irow])
+            * factors[irow]
+            / (1.0 + z[irow]),
+            rtol=1e-12,
+        )
+
+
+def test_get_fnu_array_shares_one_axis_with_z_range():
+    """Calls with the same z_range should share their observed grid."""
+    sed = _per_row_sed()
+    z = np.array([3.1, 0.4, 5.9, 1.2, 0.4])
+    sed.get_fnu(Planck18, z, z_range=(0.0, 8.0))
+    obslam = sed._obslam.copy()
+    fnu = sed._fnu.copy()
+
+    # The grid is wider than the one the redshifts alone would give
+    assert obslam[0] == sed._lam[0]
+    assert obslam[-1] >= sed._lam[-1] * 9.0
+
+    # Two chunks of the rows land on the same grid with the same values
+    for rows in (slice(0, 2), slice(2, 5)):
+        chunk = Sed(sed.lam, sed.lnu[rows])
+        chunk.get_fnu(Planck18, z[rows], z_range=(0.0, 8.0))
+        np.testing.assert_array_equal(chunk._obslam, obslam)
+        np.testing.assert_array_equal(chunk._fnu, fnu[rows])
+
+    # Without z_range the chunk gets its own narrower grid
+    chunk.get_fnu(Planck18, z[2:])
+    assert chunk._obslam.size < obslam.size
+
+    # Redshifts outside the range can't be held by the grid
+    with pytest.raises(exceptions.InconsistentArguments):
+        sed.get_fnu(Planck18, z, z_range=(1.0, 8.0))
+    with pytest.raises(exceptions.InconsistentArguments):
+        sed.get_fnu(Planck18, z, z_range=(0.0, 5.0))
+
+
+def test_get_fnu_array_handles_unsorted_and_float32_redshifts():
+    """Row order and the redshift dtype should not matter."""
+    sed = _per_row_sed()
+    z = np.array([3.1, 0.4, 5.9, 1.2, 0.4], dtype=np.float32)
+    sed.get_fnu(Planck18, z)
+    fnu = sed._fnu.copy()
+    obslam = sed._obslam.copy()
+
+    # The float32 redshifts are kept as given
+    assert sed.redshift is z
+
+    # The same redshifts in double precision give the same result
+    sed.get_fnu(Planck18, z.astype(np.float64))
+    np.testing.assert_array_equal(sed._obslam, obslam)
+    np.testing.assert_array_equal(sed._fnu, fnu)
+
+    # Sorting the rows by redshift just reorders the result
+    order = np.argsort(z)
+    sorted_sed = Sed(sed.lam, sed.lnu[order])
+    sorted_sed.get_fnu(Planck18, z[order])
+    np.testing.assert_array_equal(sorted_sed._obslam, obslam)
+    np.testing.assert_array_equal(sorted_sed._fnu, fnu[order])
+
+
+def test_get_fnu_array_keeps_precision_and_thread_invariance():
+    """The flux should keep the lnu dtype whatever the thread count."""
+    z = np.array([3.1, 0.4, 5.9, 1.2, 0.4])
+    sed64 = _per_row_sed(dtype=np.float64)
+    sed32 = _per_row_sed(dtype=np.float32)
+    sed64.get_fnu(Planck18, z)
+    sed32.get_fnu(Planck18, z)
+
+    # Each flux inherits the precision of its luminosity
+    assert sed64._fnu.dtype == np.float64
+    assert sed32._fnu.dtype == np.float32
+    np.testing.assert_allclose(sed32._fnu, sed64._fnu, rtol=1e-5)
+
+    # Float32 wavelengths give float32 observed axes
+    lam32 = Sed(unyt_array(sed32._lam.astype(np.float32), angstrom), sed32.lnu)
+    lam32.get_fnu(Planck18, z)
+    assert lam32._obslam.dtype == np.float32
+    assert lam32._obsnu.dtype == np.float32
+
+    # Rounding the wavelengths moves the grid by a fraction of a step, so
+    # compare the frequency integrals rather than the elements
+    np.testing.assert_allclose(
+        [_bin_integral(lam32._obslam, row) for row in lam32._fnu],
+        [_bin_integral(sed64._obslam, row) for row in sed64._fnu],
+        rtol=1e-5,
+    )
+
+    # The output dtype can be overridden
+    serial = sed32._fnu.copy()
+    sed32.get_fnu(Planck18, z, out_dtype=np.float64)
+    assert sed32._fnu.dtype == np.float64
+    np.testing.assert_allclose(sed32._fnu, sed64._fnu, rtol=1e-5)
+
+    # Threads don't change the answer and the buffer is reused
+    sed32.get_fnu(Planck18, z)
+    buffer = sed32._fnu
+    sed32.get_fnu(Planck18, z, nthreads=4)
+    assert np.shares_memory(sed32._fnu, buffer)
+    np.testing.assert_array_equal(sed32._fnu, serial)
+
+
+def test_get_fnu_array_handles_extra_leading_axes():
+    """Redshifts should match all the leading axes of lnu."""
+    sed = _per_row_sed(nrows=6)
+    z = np.linspace(0.5, 3.0, 6)
+    sed.get_fnu(Planck18, z)
+
+    # The same spectra stacked as (2, 3, nlam) with (2, 3) redshifts
+    stacked = Sed(sed.lam, sed.lnu.reshape(2, 3, -1))
+    fnu = stacked.get_fnu(Planck18, z.reshape(2, 3))
+    assert fnu.shape == (2, 3, sed._obslam.size)
+    np.testing.assert_array_equal(stacked._fnu.reshape(6, -1), sed._fnu)
+
+
+def test_get_fnu_array_rejects_bad_redshifts():
+    """Redshifts which don't fit the spectra should raise."""
+    sed = _per_row_sed()
+
+    # An integrated spectrum has no rows
+    with pytest.raises(exceptions.InconsistentArguments):
+        sed.sum().get_fnu(Planck18, np.array([1.0, 2.0]))
+
+    # The wrong number of redshifts
+    with pytest.raises(exceptions.InconsistentArguments):
+        sed.get_fnu(Planck18, np.array([1.0, 2.0]))
+
+    # Redshifts must be positive and finite
+    for bad in (0.0, -0.5, np.nan, np.inf):
+        with pytest.raises(exceptions.InconsistentArguments):
+            sed.get_fnu(Planck18, np.array([1.0, 2.0, bad, 1.0, 1.0]))
+
+    # The IGM and peculiar velocities come later
+    with pytest.raises(exceptions.UnimplementedFunctionality):
+        sed.get_fnu(Planck18, np.ones(5), igm=object())
+    with pytest.raises(exceptions.UnimplementedFunctionality):
+        sed.get_fnu(Planck18, np.ones(5), peculiar_velocity=100 * km / s)
+
+
+def test_get_fnu_scalar_after_array_restores_rest_frame_shape():
+    """A single redshift after an array should go back to the old shapes."""
+    sed = _per_row_sed()
+    sed.get_fnu(Planck18, np.linspace(0.5, 3.0, 5))
+    sed.get_fnu(Planck18, 1.0)
+
+    assert sed._fnu.shape == sed._lnu.shape
+    assert sed.redshift == 1.0
+    np.testing.assert_allclose(sed._obslam, sed._lam * 2.0)
+
+    # And at 10 pc
+    sed.get_fnu(Planck18, np.linspace(0.5, 3.0, 5))
+    sed.get_fnu0()
+    assert sed._fnu.shape == sed._lnu.shape
+
+
+def test_sum_and_arithmetic_on_the_shared_observed_grid():
+    """Summing and adding should work on the shared observed grid."""
+    sed = _per_row_sed()
+    z = np.array([3.1, 0.4, 5.9, 1.2, 0.4])
+    sed.get_fnu(Planck18, z)
+
+    # The sum is the sum of the rows, with no single redshift
+    total = sed.sum()
+    np.testing.assert_allclose(total._fnu, sed._fnu.sum(axis=0), rtol=1e-12)
+    np.testing.assert_array_equal(total._obslam, sed._obslam)
+    np.testing.assert_array_equal(total._obsnu, sed._obsnu)
+    assert total.redshift is None
+
+    # Sums add and subtract on the shared grid
+    double = total + total
+    np.testing.assert_allclose(double._fnu, 2 * total._fnu)
+    np.testing.assert_array_equal(double._obslam, sed._obslam)
+    assert double.redshift is None
+    np.testing.assert_allclose((double - total)._fnu, total._fnu)
+
+    # So do the rows themselves
+    double = sed + sed
+    np.testing.assert_allclose(double._fnu, 2 * sed._fnu)
+    assert double.redshift is z
+
+    # Spectra on different observed grids can't be combined
+    other = _per_row_sed()
+    other.get_fnu(Planck18, z, z_range=(0.0, 8.0))
+    with pytest.raises(exceptions.InconsistentAddition):
+        sed + other
+    with pytest.raises(exceptions.InconsistentAddition):
+        sed - other
+
+    # Photometry works on the shared grid as it is
+    filters = FilterCollection(
+        tophat_dict={
+            "band": {
+                "lam_min": 1.0e4 * angstrom,
+                "lam_max": 1.5e4 * angstrom,
+            }
+        },
+        new_lam=sed.obslam,
+    )
+    photometry = sed.get_photo_fnu(filters)
+    assert photometry["band"].shape == (5,)
+    np.testing.assert_allclose(
+        total.get_photo_fnu(filters)["band"],
+        photometry["band"].sum(),
+        rtol=1e-10,
+    )
+
+
+def test_single_redshift_resampling_rejects_a_shared_grid():
+    """Methods relating the frames by one redshift should raise."""
+    sed = _per_row_sed()
+    sed.get_fnu(Planck18, np.linspace(0.5, 3.0, 5))
+    new_lam = np.geomspace(1000.0, 2e4, 100) * angstrom
+
+    for this_sed in (sed, sed.sum()):
+        with pytest.raises(exceptions.InconsistentArguments):
+            this_sed.get_resampled_sed(new_lam=new_lam)
+        with pytest.raises(exceptions.InconsistentArguments):
+            this_sed.get_resampled_observed_sed(new_lam)
+
+
+def test_compute_fnu_per_row_rejects_inconsistent_arrays():
+    """The kernel should reject arrays which don't fit together."""
+    lam = np.geomspace(500.0, 5e4, 20)
+    obslam = get_shared_observed_lam(lam, 1.0, 2.0)
+    src = get_inverse_lam_bin_edges(lam)
+    tgt = get_inverse_lam_bin_edges(obslam)
+    lnu = np.ones((3, lam.size))
+    ones = np.ones(3)
+    out = np.empty((3, obslam.size))
+
+    # The edges decrease, with one more than the samples
+    assert src.shape == (lam.size + 1,)
+    assert np.all(np.diff(src) < 0)
+
+    # The wrong number of edges, rows or the wrong output dtype
+    with pytest.raises(ValueError):
+        compute_fnu_per_row(lnu, src[:-1], tgt, ones, ones, 1, out)
+    with pytest.raises(ValueError):
+        compute_fnu_per_row(lnu, src, tgt, ones[:2], ones, 1, out)
+    with pytest.raises(ValueError):
+        compute_fnu_per_row(lnu, src, tgt, ones, ones, 1, out, np.float32)
+    with pytest.raises(ValueError):
+        compute_fnu_per_row(
+            lnu, src, tgt, ones.astype(np.float32), ones, 1, out
+        )
+    with pytest.raises(TypeError):
+        compute_fnu_per_row(lnu, list(src), tgt, ones, ones, 1, out)

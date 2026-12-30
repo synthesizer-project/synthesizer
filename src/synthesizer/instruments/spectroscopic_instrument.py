@@ -615,7 +615,8 @@ class SpectroscopicInstrument(InstrumentBase):
 
         Raises:
             MissingArgument: If the instrument has no LSFs configured.
-            InconsistentArguments: If frame is not recognised.
+            InconsistentArguments: If frame is not recognised, or the fluxes
+                are on a shared observed grid (one redshift per spectrum).
             MissingSpectraType: If frame is "observer" and the fluxes have
                 not been computed.
         """
@@ -641,6 +642,11 @@ class SpectroscopicInstrument(InstrumentBase):
             raise exceptions.MissingSpectraType(
                 "Observer frame spectroscopy needs fluxes, call get_fnu first."
             )
+
+        # One matrix can only serve the luminosities and the fluxes if they
+        # are related by a single redshift
+        if sed.fnu is not None:
+            sed._check_single_redshift("Applying an LSF")
 
         # Get the matrix that applies the LSF to spectra on the SED's
         # wavelengths, in the frame the instrument wavelengths are in
@@ -1139,7 +1145,9 @@ class SpectroscopicInstrument(InstrumentBase):
                 not been computed.
             MissingArgument: If there is no noise model to apply.
             InconsistentArguments: If the noise units are neither fnu nor
-                lnu, or the noise maps don't match the wavelengths.
+                lnu, the noise maps don't match the wavelengths, or the
+                fluxes are on a shared observed grid (one redshift per
+                spectrum).
         """
         # Choose the spectrum to add noise to: the one sharing the units of
         # the noise maps or depth, or for SimSpin noise the fluxes if there
@@ -1168,6 +1176,10 @@ class SpectroscopicInstrument(InstrumentBase):
         units = get_quantity_unit(sed, quantity)
         spectra = getattr(sed, f"_{quantity}")
         lam = sed.obslam if quantity == "fnu" else sed.lam
+
+        # The new SED relates its two frames with a single redshift
+        if sed.fnu is not None:
+            sed._check_single_redshift("Applying noise")
 
         # Generate the noise, with the noise level the depth defines for a
         # point source

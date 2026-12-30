@@ -49,9 +49,14 @@ from synthesizer.emissions.scaling import (
 )
 from synthesizer.emissions.utils import (
     evaluate_dust_curve_at_dtype,
+    get_inverse_lam_bin_edges,
+    get_shared_observed_lam,
     nansum_leading_axes,
 )
-from synthesizer.extensions.observed_spectra import compute_fnu
+from synthesizer.extensions.observed_spectra import (
+    compute_fnu,
+    compute_fnu_per_row,
+)
 from synthesizer.extensions.spectra_operations import (
     apply_separable_attenuation_2d,
     multiply_array_by_vector_1d,
@@ -99,9 +104,11 @@ class Sed:
             The observed frequency array.
         description (str):
             An optional descriptive string defining the Sed.
-        redshift (float):
+        redshift (float/np.ndarray of float):
             The redshift of the Sed's observer frame arrays (including any
-            peculiar velocity shift).
+            peculiar velocity shift). This is an array when each spectrum
+            has its own redshift (see get_fnu), and None on the sum of such
+            spectra.
         vel_shifted (bool):
             Whether the spectra include particle velocity shifts (from
             vel_shift=True on an EmissionModel).
@@ -356,6 +363,11 @@ class Sed:
                 new_sed.obslam = self.obslam
                 new_sed.redshift = self.redshift
 
+                # The sum of spectra at different redshifts has no single
+                # redshift
+                if np.ndim(self.redshift) != 0:
+                    new_sed.redshift = None
+
             return new_sed
         else:
             # If 1D, just return the original array
@@ -471,6 +483,12 @@ class Sed:
         # If fnu exists on both then we need to subtract the second from the
         # original too
         if (self.fnu is not None) and (second_sed.fnu is not None):
+            # The fluxes must be on the same observed wavelengths
+            if self._fnu.shape != second_sed._fnu.shape:
+                raise exceptions.InconsistentAddition(
+                    "Observed spectra must have the same shape "
+                    f"({self._fnu.shape} != {second_sed._fnu.shape})"
+                )
             new_sed.fnu = self.fnu - second_sed.fnu
             new_sed.obsnu = self.obsnu
             new_sed.obslam = self.obslam
@@ -525,6 +543,12 @@ class Sed:
 
         # If fnu exists on both then we need to add those too
         if (self.fnu is not None) and (second_sed.fnu is not None):
+            # The fluxes must be on the same observed wavelengths
+            if self._fnu.shape != second_sed._fnu.shape:
+                raise exceptions.InconsistentAddition(
+                    "Observed spectra must have the same shape "
+                    f"({self._fnu.shape} != {second_sed._fnu.shape})"
+                )
             new_sed.fnu = self.fnu + second_sed.fnu
             new_sed.obsnu = self.obsnu
             new_sed.obslam = self.obslam
@@ -1367,6 +1391,149 @@ class Sed:
         # Return the fnu with units, without making a copy
         return self.fnu
 
+    def _check_single_redshift(self, operation):
+        """Ensure the observed arrays are at a single redshift.
+
+        Spectra observed with one redshift each sit on a shared observed
+        wavelength grid (see get_fnu), which is not the rest frame grid
+        shifted by a single 1 + z. Operations relying on that relation call
+        this first.
+
+        Args:
+            operation (str):
+                A description of the operation, for the error message.
+
+        Raises:
+            InconsistentArguments
+                If the redshift is an array, or None (the sum of spectra at
+                different redshifts).
+        """
+        # An array of redshifts, or the sum of spectra observed with one,
+        # is on a shared grid
+        if self.redshift is None or np.ndim(self.redshift) != 0:
+            raise exceptions.InconsistentArguments(
+                f"{operation} needs observed spectra at a single redshift, "
+                "but these spectra were observed with one redshift each "
+                "and are on a shared observed wavelength grid."
+            )
+
+    def _get_fnu_per_row(self, cosmo, z, nthreads, out_dtype, z_range):
+        """Calculate the observed spectra with one redshift per spectrum.
+
+        Every spectrum is redshifted and rebinned onto one shared observed
+        wavelength grid derived from the rest frame grid and the redshift
+        range (see get_shared_observed_lam), so obslam and obsnu stay one
+        dimensional. Each sample is taken as the average over a bin whose
+        edges lie midway to its neighbours in frequency (see
+        get_inverse_lam_bin_edges), so the rebin conserves the trapezium
+        rule integral of each spectrum over frequency.
+
+        Args:
+            cosmo (astropy.cosmology):
+                astropy cosmology instance.
+            z (np.ndarray of float):
+                The redshift of each spectrum, with the shape of the leading
+                axes of lnu.
+            nthreads (int):
+                The number of threads to use.
+            out_dtype (np.dtype):
+                Requested floating-point dtype for the flux array. If None
+                the flux inherits the luminosity's dtype.
+            z_range (tuple of float):
+                The (lowest, highest) redshift the shared grid should hold.
+                If None the range of z is used.
+
+        Returns:
+            fnu (unyt_array)
+                Spectral flux density in the observer frame, shape
+                (..., obslam.size).
+
+        Raises:
+            InconsistentArguments
+                If the redshifts don't match the spectra, aren't all
+                positive and finite, or fall outside z_range.
+        """
+        # We need one redshift per spectrum
+        z = np.asarray(z)
+        if self._lnu.ndim < 2 or z.shape != self._lnu.shape[:-1]:
+            raise exceptions.InconsistentArguments(
+                "An array of redshifts needs one redshift per spectrum "
+                f"(got redshifts with shape {z.shape} for spectra with "
+                f"shape {self._lnu.shape})."
+            )
+
+        # Zero is at 10 pc (see get_fnu0) and can't be mixed with distances
+        z_min = z.min()
+        z_max = z.max()
+        if not (z_min > 0 and np.isfinite(z_max)):
+            raise exceptions.InconsistentArguments(
+                "An array of redshifts must be finite and greater than 0."
+            )
+
+        # Get the redshift range the shared grid covers
+        if z_range is None:
+            z_range = (z_min, z_max)
+        elif not (0 <= z_range[0] <= z_min and z_max <= z_range[1]):
+            raise exceptions.InconsistentArguments(
+                f"The redshifts ({z_min} -> {z_max}) fall outside z_range "
+                f"({z_range[0]} -> {z_range[1]})."
+            )
+
+        # Store the redshifts for later use
+        self.redshift = z
+
+        # Resolve the output dtype (inherit the luminosity dtype by default)
+        fnu_dtype = (
+            self._lnu.dtype if out_dtype is None else np.dtype(out_dtype)
+        )
+
+        # Derive the shared observed wavelengths and their frequencies
+        # (stored with the dtypes of their rest frame counterparts)
+        self._obslam = get_shared_observed_lam(self._lam, *z_range).astype(
+            self._lam.dtype, copy=False
+        )
+        obsnu = np.empty(self._obslam.shape, dtype=self._nu.dtype)
+        np.divide(Sed._c_lam_nu, self._obslam, out=obsnu)
+        self._obsnu = obsnu
+
+        # Get the wavelength shift of each spectrum
+        shifts = np.add(z.reshape(-1), 1.0, dtype=np.float64)
+
+        # Get the luminosity to flux factor of each spectrum, converting
+        # the distances in place
+        dist = get_luminosity_distance(cosmo, z)
+        factors = dist.ndview.reshape(-1)
+        np.multiply(factors, factors, out=factors)
+        np.divide(shifts, factors, out=factors)
+        factors *= get_attr_unit_conversion(
+            self.__class__.__dict__["lnu"].unit,
+            self.__class__.__dict__["fnu"].unit * cm**2,
+        ) / (4 * np.pi * get_attr_unit_conversion(dist.units, cm) ** 2)
+
+        # Get the flux buffer, reusing it if it already fits
+        fnu_shape = self._lnu.shape[:-1] + self._obslam.shape
+        if (
+            self._fnu is None
+            or self._fnu.shape != fnu_shape
+            or self._fnu.dtype != fnu_dtype
+        ):
+            self._fnu = np.empty(fnu_shape, dtype=fnu_dtype)
+
+        # Call the threaded C++ function to redshift and rebin each spectrum
+        compute_fnu_per_row(
+            self._lnu.reshape(-1, self._lam.size),
+            get_inverse_lam_bin_edges(self._lam),
+            get_inverse_lam_bin_edges(self._obslam),
+            shifts,
+            factors,
+            nthreads,
+            self._fnu.reshape(-1, self._obslam.size),
+            fnu_dtype,
+        )
+
+        # Return the fnu with units, without making a copy
+        return self.fnu
+
     @accepts(peculiar_velocity=km / s)
     @timed("Sed.get_fnu")
     def get_fnu(
@@ -1378,11 +1545,25 @@ class Sed:
         out_dtype=None,
         peculiar_velocity=None,
         emitter=None,
+        z_range=None,
     ):
         """Calculate the observed frame spectral energy distribution.
 
         This will also populate the observed wavelength and frequency arrays
         with the observer frame values.
+
+        If an array of redshifts is passed (one per spectrum) every spectrum
+        is rebinned onto one shared observed wavelength grid, so obslam and
+        obsnu stay one dimensional and fnu has shape (..., obslam.size)
+        rather than the shape of lnu. The grid follows the resolving power
+        of the rest frame grid over the redshift range (see
+        synthesizer.emissions.utils.get_shared_observed_lam). The rebin
+        treats each sample as the average over a bin whose edges lie midway
+        to its neighbours in frequency, and conserves the trapezium rule
+        integral of each spectrum over frequency. An array of equal
+        redshifts therefore does not exactly reproduce the result for a
+        single redshift: sharp features (e.g. emission lines stored in one
+        element) are spread over up to two elements.
 
         NOTE: if a redshift of 0 is passed the flux return will be calculated
         assuming a distance of 10 pc omitting IGM (and any peculiar velocity)
@@ -1391,9 +1572,11 @@ class Sed:
         Args:
             cosmo (astropy.cosmology):
                 astropy cosmology instance.
-            z (float):
+            z (float/np.ndarray of float):
                 The cosmological redshift of the spectra (sets luminosity
-                distance and IGM).
+                distance and IGM). Either a single redshift or one for each
+                spectrum (matching the leading axes of lnu), which must all
+                be greater than 0.
             igm (igm):
                 The IGM class. e.g. `synthesizer.igm.Inoue14`.
                 Defaults to None.
@@ -1409,6 +1592,11 @@ class Sed:
             emitter (Galaxy/Stars/BlackHoles, optional):
                 The emitter of the spectra. The IGM looks for its parameters
                 on this before falling back to its own. Defaults to None.
+            z_range (tuple of float, optional):
+                The (lowest, highest) redshift the shared observed wavelength
+                grid should hold, for an array of redshifts only. Calls with
+                the same z_range (and rest frame wavelengths) share the same
+                observed wavelengths. Defaults to the range of z.
 
         Returns:
             fnu (ndarray)
@@ -1417,15 +1605,32 @@ class Sed:
         Raises:
             InconsistentArguments
                 If a peculiar_velocity is passed for spectra that already
-                include particle velocity shifts (vel_shift=True).
+                include particle velocity shifts (vel_shift=True), if an
+                array of redshifts doesn't match the spectra, isn't all
+                positive or falls outside z_range, or if z_range is passed
+                with a single redshift.
             UnimplementedFunctionality
-                If an array of redshifts is passed.
+                If an array of redshifts is passed with an IGM model or a
+                peculiar velocity.
         """
-        # TODO: One redshift per spectrum needs a shared observed grid
+        # With one redshift per spectrum everything is rebinned onto a
+        # shared observed wavelength grid
         if np.ndim(z) != 0:
-            raise exceptions.UnimplementedFunctionality(
-                "Observed spectra are not yet supported for an array of "
-                "redshifts."
+            # TODO: The IGM and peculiar velocities need applying per
+            # spectrum
+            if igm is not None or peculiar_velocity is not None:
+                raise exceptions.UnimplementedFunctionality(
+                    "An IGM model and peculiar velocities are not yet "
+                    "supported for an array of redshifts."
+                )
+            return self._get_fnu_per_row(
+                cosmo, z, nthreads, out_dtype, z_range
+            )
+
+        # A single redshift has no need of a shared grid
+        if z_range is not None:
+            raise exceptions.InconsistentArguments(
+                "z_range can only be used with an array of redshifts."
             )
 
         # Store the redshift for later use
@@ -1784,7 +1989,9 @@ class Sed:
         Raises:
             InconsistentArgument
                 Either resample factor or new_lam must be supplied. If neither
-                or both are passed an error is raised.
+                or both are passed an error is raised. Also raised if the
+                fluxes are on a shared observed grid (one redshift per
+                spectrum).
         """
         # Ensure we have what we need
         if resample_factor is None and new_lam is None:
@@ -1821,6 +2028,7 @@ class Sed:
         # If self also has fnu we should resample those too and store the
         # shifted wavelengths and frequencies
         if self.fnu is not None:
+            self._check_single_redshift("Resampling the observed spectra")
             sed.obslam = sed.lam * (1.0 + self.redshift)
             sed.obsnu = sed.nu / (1.0 + self.redshift)
             sed.fnu = spectres(
@@ -1869,12 +2077,18 @@ class Sed:
         Raises:
             MissingSpectraType
                 If the observer frame fluxes have not been computed.
+            InconsistentArguments
+                If the fluxes are on a shared observed grid (one redshift
+                per spectrum).
         """
         # We can only resample in the observer frame if we have fluxes
         if self.fnu is None:
             raise exceptions.MissingSpectraType(
                 "Observer frame resampling needs fluxes, call get_fnu first."
             )
+
+        # The rest frame wavelengths are found with a single redshift
+        self._check_single_redshift("Observer frame resampling")
 
         # Resample the fluxes directly onto the observer frame wavelengths
         # (spectres always returns float64, so restore the input precision)
@@ -3029,6 +3243,12 @@ def plot_observed_spectra(
 
     # Are we including photometry and filters?
     if filters is not None:
+        # The filters are placed with a single redshift
+        if redshift is None or np.ndim(redshift) != 0:
+            raise exceptions.InconsistentArguments(
+                "Filters can only be plotted for a single redshift."
+            )
+
         # Add a filter axis
         filter_ax = ax.twinx()
         filter_ax.set_ylim(0, None)

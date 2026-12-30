@@ -43,6 +43,7 @@ Example usage::
 """
 
 import os
+from collections import deque
 from functools import lru_cache
 from types import MappingProxyType
 
@@ -711,3 +712,167 @@ def nansum_leading_axes(arr, nthreads=1):
     # freshly built array.
     arr = as_contiguous(arr)
     return reduce_particle_spectra(arr, nthreads, arr.dtype)
+
+
+def get_shared_observed_lam(lam, z_min, z_max):
+    """Derive one observed wavelength grid for a range of redshifts.
+
+    Spectra on a single rest frame grid but at different redshifts land on
+    different observed wavelengths. This returns one observed grid which can
+    hold every one of them without undersampling any, by following the
+    resolving power of the rest frame grid.
+
+    Each rest frame element has a sampling step, the smaller of the
+    logarithmic steps to its two neighbours. Redshift moves an element in
+    wavelength without changing this step. At an observed wavelength the grid
+    takes the finest step among the rest frame elements that can be
+    redshifted there by a redshift in the range (plus the element either side
+    of them, so that a window falling between two elements still sees their
+    spacing). The grid starts at ``lam[0] * (1 + z_min)`` and steps in log
+    wavelength by this local step until it reaches
+    ``lam[-1] * (1 + z_max)``.
+
+    For a single redshift on a logarithmically spaced rest frame grid this is
+    the rest frame grid shifted by ``1 + z``. On an irregular grid it can be
+    slightly finer than the shifted grid where the spacing changes.
+
+    Args:
+        lam (np.ndarray of float):
+            The rest frame wavelengths (unitless), strictly increasing.
+        z_min (float):
+            The lowest redshift the grid must hold.
+        z_max (float):
+            The highest redshift the grid must hold.
+
+    Returns:
+        np.ndarray of float:
+            The observed wavelengths (double precision), in the units of lam.
+
+    Raises:
+        InconsistentArguments
+            If lam has fewer than two elements or is not strictly increasing,
+            or if the redshift range is not ordered.
+    """
+    # We need at least one step and an ordered redshift range
+    if lam.ndim != 1 or lam.size < 2:
+        raise exceptions.InconsistentArguments(
+            "A shared observed wavelength grid needs a 1D rest frame "
+            f"wavelength array with at least 2 elements (got {lam.shape})."
+        )
+    if not -1 < z_min <= z_max:
+        raise exceptions.InconsistentArguments(
+            f"The redshift range must be ordered (got {z_min} -> {z_max})."
+        )
+
+    # Work with Python floats whatever the redshifts came as
+    z_min = float(z_min)
+    z_max = float(z_max)
+
+    # Get the logarithmic steps between the rest frame wavelengths
+    ln_lam = np.log(lam, dtype=np.float64)
+    steps = np.diff(ln_lam)
+    if not steps.min() > 0:
+        raise exceptions.InconsistentArguments(
+            "The rest frame wavelengths must be strictly increasing."
+        )
+
+    # The sampling step of each element is the smaller of its backward and
+    # forward steps (the one available step at the two ends)
+    nlam = lam.size
+    elem_steps = np.empty(nlam, dtype=np.float64)
+    elem_steps[0] = steps[0]
+    elem_steps[-1] = steps[-1]
+    np.minimum(steps[:-1], steps[1:], out=elem_steps[1:-1])
+
+    # The stepping below is sequential, so work with Python floats
+    ln_lam = ln_lam.tolist()
+    elem_steps = elem_steps.tolist()
+
+    # The logarithmic shifts bounding the redshift range, and the ends of
+    # the observed grid
+    shift_min = float(np.log1p(z_min))
+    shift_max = float(np.log1p(z_max))
+    this_ln_lam = ln_lam[0] + shift_min
+    end_ln_lam = ln_lam[-1] + shift_max
+
+    # The window of rest frame elements that can reach the current observed
+    # wavelength runs from index low to index high. Both only ever move up,
+    # so the window's smallest step comes from a queue of the indices which
+    # can still be the minimum (their steps increase along the queue).
+    low = 0
+    high = 0
+    candidates = deque((0,))
+
+    # Step along the observed grid
+    obs_ln_lam = [this_ln_lam]
+    while True:
+        # Take in the elements up to the first one redward of the lowest
+        # redshift's rest frame wavelength
+        while high < nlam - 1 and ln_lam[high] <= this_ln_lam - shift_min:
+            high += 1
+            while (
+                candidates and elem_steps[candidates[-1]] >= elem_steps[high]
+            ):
+                candidates.pop()
+            candidates.append(high)
+
+        # Drop the elements before the last one blueward of the highest
+        # redshift's rest frame wavelength
+        while low < nlam - 1 and ln_lam[low + 1] < this_ln_lam - shift_max:
+            low += 1
+        while candidates[0] < low:
+            candidates.popleft()
+
+        # The finest sampling any redshift can bring here
+        step = elem_steps[candidates[0]]
+
+        # Are we done? (the tolerance stops rounding adding a sliver of a
+        # step at the end)
+        if this_ln_lam >= end_ln_lam - 1e-6 * step:
+            break
+
+        # Take the step
+        this_ln_lam += step
+        obs_ln_lam.append(this_ln_lam)
+
+    # Convert back to wavelengths, pinning the ends so the grid spans the
+    # redshifted rest frame grid exactly
+    obs_lam = np.exp(obs_ln_lam)
+    obs_lam[0] = float(lam[0]) * (1.0 + z_min)
+    obs_lam[-1] = max(obs_lam[-1], float(lam[-1]) * (1.0 + z_max))
+
+    return obs_lam
+
+
+def get_inverse_lam_bin_edges(lam):
+    """Get the edges of the bins around wavelength samples as 1 / lam.
+
+    Inverse wavelength is proportional to frequency, so these are the bins a
+    flux conserving rebin in frequency works with. Each interior edge lies
+    midway in frequency between two samples, and the first and last edges are
+    the first and last samples themselves (so the end bins are half bins and
+    every edge is positive and finite, however coarse the grid). With these
+    bins the sum of value times bin width is the trapezium rule integral over
+    frequency.
+
+    Args:
+        lam (np.ndarray of float):
+            The wavelengths (unitless), strictly increasing and positive.
+
+    Returns:
+        np.ndarray of float:
+            The lam.size + 1 bin edges in inverse wavelength (double
+            precision), strictly decreasing.
+    """
+    # Get the inverse wavelengths in double precision
+    inv_lam = np.divide(1.0, lam, dtype=np.float64)
+
+    # Put the interior edges midway between the samples and the outer edges
+    # on the end samples
+    edges = np.empty(lam.size + 1, dtype=np.float64)
+    edges[0] = inv_lam[0]
+    edges[-1] = inv_lam[-1]
+    np.add(inv_lam[:-1], inv_lam[1:], out=edges[1:-1])
+    edges[1:-1] *= 0.5
+
+    return edges
