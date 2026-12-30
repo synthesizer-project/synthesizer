@@ -1153,10 +1153,18 @@ class FilterCollection:
                     den = 0.0
                     for p in range(npairs):
                         k = 2 * p
+
+                        # The two intervals of a pair can differ in width
+                        h0 = xloc[k + 1] - xloc[k]
+                        h1 = xloc[k + 2] - xloc[k + 1]
                         den += (
-                            (xloc[k + 2] - xloc[k])
-                            * (wloc[k] + 4.0 * wloc[k + 1] + wloc[k + 2])
+                            (h0 + h1)
                             / 6.0
+                            * (
+                                (2.0 - h1 / h0) * wloc[k]
+                                + (h0 + h1) ** 2 / (h0 * h1) * wloc[k + 1]
+                                + (2.0 - h0 / h1) * wloc[k + 2]
+                            )
                         )
 
                     if (m - 1) % 2 != 0:

@@ -36,6 +36,7 @@
 
 /* Local includes */
 #include "cpp_to_python.h"
+#include "integration.h"
 #include "property_funcs.h"
 #include "python_to_cpp.h"
 
@@ -246,14 +247,14 @@ static OutT *compute_photometry_simps_serial(
       for (npy_int64 pair_index = 0; pair_index < npairs; ++pair_index) {
         const npy_int64 k = work.start + 2 * pair_index;
         numerator +=
-            static_cast<OutT>(x_values[k + 2] - x_values[k]) *
-            (static_cast<OutT>(spectrum[k]) *
-                 static_cast<OutT>(work.weights[k]) +
-             static_cast<OutT>(4.0) * static_cast<OutT>(spectrum[k + 1]) *
-                 static_cast<OutT>(work.weights[k + 1]) +
-             static_cast<OutT>(spectrum[k + 2]) *
-                 static_cast<OutT>(work.weights[k + 2])) /
-            static_cast<OutT>(6.0);
+            simps_pair(static_cast<OutT>(x_values[k + 1] - x_values[k]),
+                       static_cast<OutT>(x_values[k + 2] - x_values[k + 1]),
+                       static_cast<OutT>(spectrum[k]) *
+                           static_cast<OutT>(work.weights[k]),
+                       static_cast<OutT>(spectrum[k + 1]) *
+                           static_cast<OutT>(work.weights[k + 1]),
+                       static_cast<OutT>(spectrum[k + 2]) *
+                           static_cast<OutT>(work.weights[k + 2]));
       }
 
       /* If there is a leftover interval, add a trapezoidal step. */
@@ -424,15 +425,14 @@ static OutT *compute_photometry_simps_parallel(
     OutT numerator = static_cast<OutT>(0.0);
     for (npy_int64 pair_index = 0; pair_index < npairs; ++pair_index) {
       const npy_int64 k = work.start + 2 * pair_index;
-      numerator +=
-          static_cast<OutT>(x_values[k + 2] - x_values[k]) *
-          (static_cast<OutT>(spectrum[k]) *
-               static_cast<OutT>(work.weights[k]) +
-           static_cast<OutT>(4.0) * static_cast<OutT>(spectrum[k + 1]) *
-               static_cast<OutT>(work.weights[k + 1]) +
-           static_cast<OutT>(spectrum[k + 2]) *
-               static_cast<OutT>(work.weights[k + 2])) /
-          static_cast<OutT>(6.0);
+      numerator += simps_pair(
+          static_cast<OutT>(x_values[k + 1] - x_values[k]),
+          static_cast<OutT>(x_values[k + 2] - x_values[k + 1]),
+          static_cast<OutT>(spectrum[k]) * static_cast<OutT>(work.weights[k]),
+          static_cast<OutT>(spectrum[k + 1]) *
+              static_cast<OutT>(work.weights[k + 1]),
+          static_cast<OutT>(spectrum[k + 2]) *
+              static_cast<OutT>(work.weights[k + 2]));
     }
 
     /* If there is a leftover interval, add a trapezoidal step. */
