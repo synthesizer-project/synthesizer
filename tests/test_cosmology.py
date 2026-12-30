@@ -17,9 +17,13 @@ from astropy.cosmology import (
     wCDM,
     wpwaCDM,
 )
-from unyt import Mpc
+from unyt import Mpc, unyt_array, unyt_quantity
 
 from synthesizer.cosmology import (
+    _cached_angular_diameter_distance,
+    _cached_luminosity_distance,
+    _distance_grids,
+    _get_cosmo_key,
     get_angular_diameter_distance,
     get_luminosity_distance,
 )
@@ -272,3 +276,239 @@ class TestCosmologyDistanceFunctions:
             assert ref() is None, "A distance cache miss pinned the caller"
         finally:
             gc.enable()
+
+    def test_array_redshift_matches_scalar(self):
+        """Test an array of redshifts against one scalar call per element.
+
+        The array is large enough to be interpolated on the redshift grid, is
+        unsorted, and includes the two ends of its range. Both a flat
+        cosmology and one with massive neutrinos are tested.
+        """
+        # An unsorted array spanning a wide range, with more elements than
+        # the interpolation grid has nodes
+        rng = np.random.default_rng(42)
+        redshifts = rng.uniform(1e-4, 12.0, 6000)
+        redshifts[10] = redshifts.min() / 2
+        redshifts[20] = 15.0
+
+        # The elements to compare with scalar calls: the two ends and a
+        # sample of the rest
+        inds = np.concatenate(
+            (
+                [np.argmin(redshifts), np.argmax(redshifts)],
+                np.arange(0, redshifts.size, 40),
+            )
+        )
+
+        for cosmo in (FlatLambdaCDM(H0=70, Om0=0.3), Planck18):
+            for func in (
+                get_luminosity_distance,
+                get_angular_diameter_distance,
+            ):
+                result = func(cosmo, redshifts)
+
+                # We should get an array of distances in Mpc
+                assert isinstance(result, unyt_array), (
+                    f"Expected unyt_array but got {type(result)}"
+                )
+                assert result.units == Mpc, (
+                    f"Expected Mpc units but got {result.units}"
+                )
+                assert result.shape == redshifts.shape, (
+                    f"Expected shape {redshifts.shape} but got {result.shape}"
+                )
+
+                # Each element should match its scalar call
+                expected = np.array(
+                    [func(cosmo, float(z)).value for z in redshifts[inds]]
+                )
+                assert np.allclose(
+                    result.value[inds], expected, rtol=1e-6, atol=0
+                ), (
+                    f"{func.__name__} with an array differs from the scalar "
+                    f"calls for {cosmo.name}"
+                )
+
+    def test_array_redshift_small_array(self):
+        """Test an array too small to be worth interpolating.
+
+        These are computed directly, so agree with the scalar calls to
+        rounding. Also tests a list, a 2D array, single precision and a
+        redshift of zero.
+        """
+        redshifts = [[3.0, 0.0, 1.5], [0.1, 7.0, 1.5]]
+
+        for func in (get_luminosity_distance, get_angular_diameter_distance):
+            for zs in (redshifts, np.array(redshifts, dtype=np.float32)):
+                result = func(Planck18, zs)
+
+                # The shape should be preserved
+                assert result.shape == (2, 3), (
+                    f"Expected shape (2, 3) but got {result.shape}"
+                )
+                assert result.units == Mpc, (
+                    f"Expected Mpc units but got {result.units}"
+                )
+
+                # Each element should match its scalar call (made in double
+                # precision, as the array is computed)
+                expected = np.array(
+                    [
+                        [func(Planck18, float(z)).value for z in row]
+                        for row in zs
+                    ]
+                )
+                assert np.allclose(
+                    result.value, expected, rtol=1e-12, atol=0
+                ), f"{func.__name__} with a small array differs from scalar"
+
+    def test_array_redshift_equal_values_and_zero(self):
+        """Test arrays of equal redshifts and a large array holding zero."""
+        for func in (get_luminosity_distance, get_angular_diameter_distance):
+            # An array of equal redshifts should all match the scalar call
+            result = func(Planck18, np.full(5000, 2.5))
+            expected = func(Planck18, 2.5).value
+            assert np.allclose(result.value, expected, rtol=1e-6, atol=0), (
+                f"{func.__name__} with equal redshifts differs from scalar"
+            )
+
+            # A large array starting at zero puts a grid node at z = 0
+            redshifts = np.linspace(0.0, 6.0, 8000)
+            result = func(Planck18, redshifts)
+            assert result.value[0] == 0.0, (
+                f"Expected no distance at z=0 but got {result.value[0]}"
+            )
+            assert np.all(np.isfinite(result.value)), (
+                f"{func.__name__} gave non-finite distances"
+            )
+            expected = np.array(
+                [func(Planck18, float(z)).value for z in redshifts[::200]]
+            )
+            assert np.allclose(
+                result.value[::200], expected, rtol=1e-6, atol=0
+            ), f"{func.__name__} from z=0 differs from the scalar calls"
+
+    def test_scalar_redshift_unchanged_by_array_support(self):
+        """Test scalar calls are bit-identical and still use the cache.
+
+        Also tests that an array call leaves the scalar caches alone.
+        """
+        cosmo = FlatLambdaCDM(H0=69, Om0=0.31, Tcmb0=2.725)
+        redshift = 2.71828
+
+        for func, cached, exact in (
+            (
+                get_luminosity_distance,
+                _cached_luminosity_distance,
+                cosmo.luminosity_distance,
+            ),
+            (
+                get_angular_diameter_distance,
+                _cached_angular_diameter_distance,
+                cosmo.angular_diameter_distance,
+            ),
+        ):
+            # The first call is a cache miss
+            before = cached.cache_info()
+            result = func(cosmo, redshift)
+            after_first = cached.cache_info()
+            assert after_first.misses == before.misses + 1, (
+                "The first scalar call should miss the cache"
+            )
+
+            # A scalar result is exactly astropy's, as a quantity
+            assert isinstance(result, unyt_quantity), (
+                f"Expected unyt_quantity but got {type(result)}"
+            )
+            assert result.value == exact(redshift).to("Mpc").value, (
+                "The scalar distance is not bit-identical to astropy's"
+            )
+
+            # The second call is a cache hit
+            func(cosmo, redshift)
+            after_second = cached.cache_info()
+            assert after_second.hits == after_first.hits + 1, (
+                "The second scalar call should hit the cache"
+            )
+            assert after_second.misses == after_first.misses, (
+                "The second scalar call should not miss the cache"
+            )
+
+            # An array call doesn't touch the cache
+            func(cosmo, np.array([redshift, 1.0]))
+            assert cached.cache_info() == after_second, (
+                "An array call should not use the scalar cache"
+            )
+
+    def test_array_redshift_grid_is_cached(self):
+        """Test the interpolation grid is reused, extended and per cosmology.
+
+        A call with redshifts inside the range of an earlier call must reuse
+        that call's grid untouched, a wider range must extend it keeping the
+        nodes it had, and another cosmology must get its own grid.
+        """
+        cosmo = FlatLambdaCDM(H0=68, Om0=0.32, Tcmb0=2.725)
+        key = _get_cosmo_key(cosmo)
+        rng = np.random.default_rng(7)
+
+        # The first call builds the grid
+        wide = rng.uniform(0.5, 4.0, 5000)
+        lum_wide = get_luminosity_distance(cosmo, wide)
+        first, grid_x, grid_dist = _distance_grids[key]
+
+        # The grid must be read-only since it is shared
+        assert not grid_x.flags.writeable and not grid_dist.flags.writeable, (
+            "The cached grid should be read-only"
+        )
+
+        # The other distance, and a range inside the first, reuse the grid
+        get_angular_diameter_distance(cosmo, wide)
+        inside = rng.uniform(1.0, 3.0, 5000)
+        lum_inside = get_luminosity_distance(cosmo, inside)
+        assert _distance_grids[key][1] is grid_x, (
+            "A call inside the cached range should reuse the grid"
+        )
+        assert _distance_grids[key][2] is grid_dist, (
+            "A call inside the cached range should reuse the grid"
+        )
+
+        # Results from the reused grid are still right
+        for zs, result in ((wide, lum_wide), (inside, lum_inside)):
+            expected = cosmo.luminosity_distance(zs).value
+            assert np.allclose(result.value, expected, rtol=1e-6, atol=0), (
+                "Distances from the cached grid differ from astropy's"
+            )
+
+        # A wider range extends the grid at both ends, keeping the old nodes
+        wider = rng.uniform(0.1, 6.0, 9000)
+        lum_wider = get_luminosity_distance(cosmo, wider)
+        new_first, new_x, new_dist = _distance_grids[key]
+        offset = first - new_first
+        assert offset > 0 and new_x.size > grid_x.size + offset, (
+            "A wider range should extend the grid at both ends"
+        )
+        assert np.array_equal(
+            new_dist[offset : offset + grid_dist.size], grid_dist
+        ), "Extending the grid should keep the nodes it had"
+        assert np.allclose(
+            lum_wider.value,
+            cosmo.luminosity_distance(wider).value,
+            rtol=1e-6,
+            atol=0,
+        ), "Distances from the extended grid differ from astropy's"
+
+        # A different cosmology gets its own grid and leaves this one alone
+        other = FlatLambdaCDM(H0=72, Om0=0.28, Tcmb0=2.725)
+        lum_other = get_luminosity_distance(other, inside)
+        assert _distance_grids[_get_cosmo_key(other)][2] is not new_dist, (
+            "A different cosmology should not reuse the grid"
+        )
+        assert _distance_grids[key][2] is new_dist, (
+            "Another cosmology's call should not change this grid"
+        )
+        assert np.allclose(
+            lum_other.value,
+            other.luminosity_distance(inside).value,
+            rtol=1e-6,
+            atol=0,
+        ), "Distances for the second cosmology differ from astropy's"

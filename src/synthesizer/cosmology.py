@@ -24,7 +24,7 @@ from functools import lru_cache
 import astropy.cosmology as cosmo_module
 import numpy as np
 from astropy import units as u
-from unyt import Mpc
+from unyt import Mpc, unyt_array
 
 from synthesizer import exceptions
 
@@ -36,6 +36,22 @@ _cosmologies = {}
 
 # The most cosmologies to keep, matching the distance caches' size
 _MAX_COSMOLOGIES = 1024
+
+# The step in ln(1 + z) of the grid an array of redshifts is interpolated on.
+# Measured against astropy this keeps distances within 2e-7 (relative) of
+# the exact values up to z = 30, against a target of 1e-6.
+_DISTANCE_GRID_STEP = 1e-3
+
+# The interpolation grids for arrays of redshifts, one per cosmology, stored
+# by cosmology key as (index of the first node, ln(1 + z) of the nodes,
+# D_M / z at the nodes). Node i of every grid is at ln(1 + z) =
+# i * _DISTANCE_GRID_STEP, so a grid can be extended to cover a wider range
+# of redshifts without recomputing the nodes it already has.
+_distance_grids = {}
+
+# The most cosmologies to keep a grid for (a grid reaching z = 10 has about
+# 2400 nodes, 40 kB)
+_MAX_DISTANCE_GRIDS = 16
 
 
 def _remember_cosmology(cosmo_key, cosmo):
@@ -232,6 +248,168 @@ def _cached_angular_diameter_distance(cosmo_key, redshift):
     return cosmo.angular_diameter_distance(redshift).to("Mpc").value
 
 
+def _get_distance_grid(cosmo, first, last):
+    """Get the distance interpolation grid covering a range of nodes.
+
+    The grid holds D_M / z, with D_M the transverse comoving distance, at
+    nodes uniform in ln(1 + z): node i is at ln(1 + z) = i *
+    _DISTANCE_GRID_STEP for every cosmology and every call. One grid is kept
+    per cosmology (see _distance_grids). If it already covers the nodes
+    requested it is returned as it is, so repeated calls with redshifts
+    inside the range already seen cost no astropy calls. Otherwise only the
+    missing nodes are computed and the stored grid is replaced by the
+    extended one.
+
+    The grid returned can cover more than the range requested. Its arrays
+    are shared between calls and are read-only.
+
+    Args:
+        cosmo (astropy.cosmology.FLRW): An instance of an astropy cosmology.
+        first (int): The index of the lowest node needed.
+        last (int): The index of the highest node needed.
+
+    Returns:
+        tuple: The ln(1 + z) of the nodes (np.ndarray of float) and D_M / z
+            in Mpc at the nodes (np.ndarray of float).
+    """
+
+    def _compute_nodes(start, stop):
+        """Compute the grid for the nodes from start up to stop.
+
+        Args:
+            start (int): The index of the first node to compute.
+            stop (int): The index one past the last node to compute.
+
+        Returns:
+            tuple: The ln(1 + z) of the nodes (np.ndarray of float) and
+                D_M / z in Mpc at the nodes (np.ndarray of float).
+        """
+        # Where are these nodes?
+        node_x = np.arange(start, stop) * _DISTANCE_GRID_STEP
+        node_z = np.expm1(node_x)
+
+        # Compute D_M / z (astropy returns distances in Mpc), taking its
+        # limit (the Hubble distance) for the node at z = 0
+        node_dist = cosmo.comoving_transverse_distance(node_z).value
+        nonzero = node_z != 0
+        np.divide(node_dist, node_z, out=node_dist, where=nonzero)
+        node_dist[~nonzero] = cosmo.hubble_distance.value
+
+        return node_x, node_dist
+
+    # Do we already have a grid for this cosmology? (This is the same key
+    # the scalar distance caches use)
+    cosmo_key = _get_cosmo_key(cosmo)
+    cached = _distance_grids.get(cosmo_key)
+
+    if cached is None:
+        # Make room by dropping the oldest grid (dicts keep insertion order)
+        if len(_distance_grids) >= _MAX_DISTANCE_GRIDS:
+            _distance_grids.pop(next(iter(_distance_grids)), None)
+
+        # Nothing to reuse, compute every node requested
+        grid_first = first
+        grid_x, grid_dist = _compute_nodes(first, last + 1)
+
+    else:
+        grid_first, grid_x, grid_dist = cached
+        grid_last = grid_first + grid_x.size - 1
+
+        # If the grid we have covers the nodes requested we're done
+        if grid_first <= first and last <= grid_last:
+            return grid_x, grid_dist
+
+        # Otherwise, compute only the nodes missing below and above it
+        pieces = [(grid_x, grid_dist)]
+        if first < grid_first:
+            pieces.insert(0, _compute_nodes(first, grid_first))
+            grid_first = first
+        if last > grid_last:
+            pieces.append(_compute_nodes(grid_last + 1, last + 1))
+        grid_x = np.concatenate([piece[0] for piece in pieces])
+        grid_dist = np.concatenate([piece[1] for piece in pieces])
+
+    # The grid is shared between calls so nothing may modify it
+    grid_x.flags.writeable = False
+    grid_dist.flags.writeable = False
+
+    # Store the new grid in a single assignment, so another thread sees
+    # either the old grid or the new one
+    _distance_grids[cosmo_key] = (grid_first, grid_x, grid_dist)
+
+    return grid_x, grid_dist
+
+
+def _get_array_distance(cosmo, redshift, luminosity):
+    """Compute the distance to each of an array of redshifts.
+
+    The scalar distance caches are keyed on a single redshift, so an array
+    is handled here instead. Astropy integrates each redshift separately for
+    a cosmology with radiation or massive neutrinos, costing 10-20
+    microseconds per redshift, so calling it on one redshift per particle is
+    too slow. Instead the transverse comoving distance, D_M, is interpolated
+    linearly on a grid of redshifts which is cached for each cosmology (see
+    _get_distance_grid).
+
+    What is interpolated is D_M / z against ln(1 + z). Unlike D_M itself this
+    varies slowly and stays finite as z tends to 0 (where it tends to the
+    Hubble distance), so the relative error does not grow at low redshift.
+    With a step of _DISTANCE_GRID_STEP the result is within 1e-6 (relative)
+    of astropy's.
+
+    If the array holds no more redshifts than the grid needs nodes to span
+    them, astropy is called on the redshifts themselves, which is exact and
+    is cheaper than building those nodes.
+
+    Args:
+        cosmo (astropy.cosmology.FLRW): An instance of an astropy cosmology.
+        redshift (array-like, float): The redshifts for which to compute
+            the distance, of any shape.
+        luminosity (bool): If True the luminosity distance, D_M (1 + z), is
+            returned, otherwise the angular diameter distance,
+            D_M / (1 + z).
+
+    Returns:
+        unyt_array: The distances in Mpc, with the shape of redshift.
+    """
+    # Get the redshifts as a double precision array (not a copy if they
+    # already are one)
+    z = np.asarray(redshift, dtype=np.float64)
+
+    # Which grid nodes span these redshifts? The range is snapped outwards
+    # to whole nodes
+    lo, hi = (np.log1p(z.min()), np.log1p(z.max())) if z.size else (0.0, 0.0)
+    first = int(np.floor(lo / _DISTANCE_GRID_STEP))
+    last = int(np.ceil(hi / _DISTANCE_GRID_STEP))
+
+    # With fewer redshifts than nodes the grid would be the more expensive
+    # route, so compute the distances directly
+    if z.size <= last - first + 1:
+        # Astropy returns distances in Mpc
+        dist = cosmo.comoving_transverse_distance(z).value
+        scratch = z + 1.0
+
+    else:
+        # Get the grid of D_M / z (cached, and never to be modified)
+        grid_x, grid_dist = _get_distance_grid(cosmo, first, last)
+
+        # Interpolate D_M / z at each redshift and convert it back to D_M
+        scratch = np.log1p(z)
+        dist = np.interp(scratch, grid_x, grid_dist)
+        dist *= z
+
+        # Reuse the scratch array for 1 + z
+        np.add(z, 1.0, out=scratch)
+
+    # Convert the transverse comoving distance to the requested distance
+    if luminosity:
+        dist *= scratch
+    else:
+        dist /= scratch
+
+    return unyt_array(dist, "Mpc")
+
+
 def get_luminosity_distance(cosmo, redshift):
     """Get the luminosity distance for a given redshift and cosmology.
 
@@ -242,16 +420,27 @@ def get_luminosity_distance(cosmo, redshift):
 
     Args:
         cosmo (astropy.cosmology.FLRW): An instance of an astropy cosmology.
-        redshift (float): The redshift for which to compute the luminosity
-            distance.
+        redshift (float/array-like, float): The redshift for which to
+            compute the luminosity distance. An array of redshifts does not
+            use the cache: its distances are interpolated on a grid of
+            redshifts (kept for each cosmology) and agree with the scalar
+            results to a relative tolerance of 1e-6.
 
     Returns:
-        unyt_quantity: The luminosity distance in Mpc.
+        unyt_quantity/unyt_array: The luminosity distance in Mpc, with the
+            shape of redshift.
+
+    Raises:
+        InconsistentArguments: If no cosmology is passed.
     """
     if cosmo is None:
         raise exceptions.InconsistentArguments(
             "Cosmology object cannot be None"
         )
+
+    # An array of redshifts can't use the cache, it has its own calculation
+    if np.ndim(redshift) != 0:
+        return _get_array_distance(cosmo, redshift, luminosity=True)
 
     cosmo_key = _get_cosmo_key(cosmo)
     _remember_cosmology(cosmo_key, cosmo)
@@ -269,12 +458,20 @@ def get_angular_diameter_distance(cosmo, redshift):
 
     Args:
         cosmo (astropy.cosmology.FLRW): An instance of an astropy cosmology.
-        redshift (float): The redshift for which to compute the angular
-            diameter distance.
+        redshift (float/array-like, float): The redshift for which to
+            compute the angular diameter distance. An array of redshifts does
+            not use the cache: its distances are interpolated on a grid of
+            redshifts (kept for each cosmology) and agree with the scalar
+            results to a relative tolerance of 1e-6.
 
     Returns:
-        unyt_quantity: The angular diameter distance in Mpc.
+        unyt_quantity/unyt_array: The angular diameter distance in Mpc, with
+            the shape of redshift.
     """
+    # An array of redshifts can't use the cache, it has its own calculation
+    if np.ndim(redshift) != 0:
+        return _get_array_distance(cosmo, redshift, luminosity=False)
+
     cosmo_key = _get_cosmo_key(cosmo)
     _remember_cosmology(cosmo_key, cosmo)
     result_value = _cached_angular_diameter_distance(cosmo_key, redshift)
