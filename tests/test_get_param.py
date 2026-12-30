@@ -8,6 +8,7 @@ from synthesizer import exceptions
 from synthesizer.emission_models.parameters import ParameterFunction
 from synthesizer.emission_models.utils import (
     cache_model_params,
+    get_linear_axis_value,
     get_param,
 )
 
@@ -126,6 +127,50 @@ class TestGetParamBasics:
 
         result = get_param("test_param", model, None, None, obj=obj)
         assert result == 40.0
+
+
+class TestGetParamFixedAliases:
+    """Test fixed parameters given under an alias of the parameter."""
+
+    def test_singular_alias_overrides_emitter(self):
+        """A singular fixed name overrides the emitter's plural attribute."""
+        # Fix the singular name while the emitter holds the plural one
+        model = MockModel()
+        model.fixed_parameters["age"] = 5.0
+
+        # The model's value must win
+        assert get_param("ages", model, None, MockEmitter()) == 5.0
+
+    def test_log_aliases(self):
+        """A linear fixed name is logged for a log10 parameter."""
+        # Fix the linear value and ask for the log10 one
+        model = MockModel()
+        model.fixed_parameters["age"] = 100.0
+        assert get_param("log10ages", model, None, MockEmitter()) == 2.0
+
+        # A log10 name doesn't fix the linear value (its units are unknown)
+        model.fixed_parameters = {"log10age": 2.0}
+        emitter = MockEmitter()
+        assert get_param("ages", model, None, emitter) is emitter.ages
+
+    def test_log_alias_with_units_raises(self):
+        """A log10 conversion of a fixed value with units must raise."""
+        # Fix a linear value with units and ask for the log10 one
+        model = MockModel()
+        model.fixed_parameters["ages"] = 100.0 * unyt.yr
+        with pytest.raises(exceptions.InconsistentArguments):
+            get_param("log10ages", model, None, MockEmitter())
+
+    def test_log_of_string_alias(self):
+        """A linear fixed alias is followed and logged for a log10 one."""
+        # Fix the linear name to an alias of an attribute on the emitter
+        model = MockModel()
+        model.fixed_parameters["hydrogen_density"] = "hydrogen_density_blr"
+        emitter = MockEmitter()
+        emitter.hydrogen_density_blr = 1e4
+
+        # The aliased value must be found and logged
+        assert get_param("log10hydrogen_density", model, None, emitter) == 4.0
 
 
 class TestGetParamDefaults:
@@ -1105,3 +1150,55 @@ class TestCacheModelParamsWithDifferentGenerators:
         )
         cache_model_params(model, emitter)
         assert "Casey12" in emitter.model_param_cache["casey12"]["generator"]
+
+
+class TestGetLinearAxisValue:
+    """Test getting an emitter's linear value along a grid axis."""
+
+    def test_units_converted_before_logging(self):
+        """A value with units is converted to the axis' units."""
+        # A density in m**-3 on a cm**-3 axis
+        emitter = MockEmitter()
+        emitter.hydrogen_density = 1e8 / unyt.m**3
+        value = get_linear_axis_value(
+            "log10hydrogen_density", "cm**-3", MockModel(), emitter
+        )
+        np.testing.assert_allclose(value, [100.0])
+
+    def test_linear_value_preferred_over_log10(self):
+        """A changed linear value wins over a cached log10 attribute."""
+        # The log10 attribute is stale after the linear value changes
+        emitter = MockEmitter()
+        emitter.ionisation_parameter = 1e-2
+        emitter.log10ionisation_parameter = -4.0
+        value = get_linear_axis_value(
+            "log10ionisation_parameter", "dimensionless", MockModel(), emitter
+        )
+        np.testing.assert_allclose(value, [1e-2])
+
+    def test_model_log10_value(self):
+        """A log10 value fixed on the model is used as given."""
+        model = MockModel()
+        model.fixed_parameters["log10ionisation_parameter"] = -3.0
+        value = get_linear_axis_value(
+            "log10ionisation_parameter", "dimensionless", model, MockEmitter()
+        )
+        np.testing.assert_allclose(value, [1e-3])
+
+    def test_integer_log10_values(self):
+        """Integer log10 values (fixed or on the emitter) are made linear."""
+        # A negative integer fixed on the model
+        model = MockModel()
+        model.fixed_parameters["log10ionisation_parameter"] = -3
+        value = get_linear_axis_value(
+            "log10ionisation_parameter", "dimensionless", model, MockEmitter()
+        )
+        np.testing.assert_allclose(value, [1e-3])
+
+        # And integers held by the emitter
+        emitter = MockEmitter()
+        emitter.log10ionisation_parameter = np.array([-3, -2])
+        value = get_linear_axis_value(
+            "log10ionisation_parameter", "dimensionless", MockModel(), emitter
+        )
+        np.testing.assert_allclose(value, [1e-3, 1e-2])

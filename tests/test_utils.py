@@ -246,3 +246,36 @@ class TestGetRotationMatrix:
         np.testing.assert_allclose(rot @ v, u, atol=1e-12)
         np.testing.assert_allclose(rot.T @ rot, np.eye(3), atol=1e-12)
         assert np.isclose(np.linalg.det(rot), 1.0, atol=1e-12)
+
+
+class TestDictsEqual:
+    """Tests for synthesizer.utils.util_funcs.dicts_equal."""
+
+    def test_compares_arrays(self):
+        """Dicts of arrays compare by their keys and values."""
+        from synthesizer.utils.util_funcs import dicts_equal
+
+        a = {"x": np.arange(3.0), "y": 1.0}
+        assert dicts_equal(a, {"x": np.arange(3.0), "y": 1.0})
+        assert not dicts_equal(a, {"x": np.arange(3.0) + 1, "y": 1.0})
+        assert not dicts_equal(a, {"x": np.arange(3.0)})
+
+
+class TestGetValuesInUnit:
+    """Tests for synthesizer.units.get_values_in_unit."""
+
+    def test_converts_without_changing_the_input(self):
+        """Values are converted without touching the original."""
+        from synthesizer.units import get_values_in_unit
+
+        lam = unyt.unyt_array([1.0, 2.0], "um")
+        np.testing.assert_allclose(
+            get_values_in_unit(lam, "angstrom"), [1e4, 2e4]
+        )
+        assert lam.units == unyt.um
+
+        # No copy without a conversion, and unitless values pass through
+        assert np.shares_memory(get_values_in_unit(lam, "um"), lam)
+        np.testing.assert_array_equal(
+            get_values_in_unit([1.0, 2.0], "um"), [1.0, 2.0]
+        )

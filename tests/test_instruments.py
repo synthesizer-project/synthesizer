@@ -212,6 +212,13 @@ class DummyImageGenerationInstrument:
         self.calls.append(kwargs)
         return self.expected_result
 
+    def generate_parametric_images(self, **kwargs):
+        """Record the delegated parametric call and return a marker each."""
+        self.calls.append(kwargs)
+        return {
+            label: self.expected_result for label in kwargs["photometries"]
+        }
+
 
 class DummyComponent(Component):
     """Minimal concrete Component used for unit tests."""
@@ -911,14 +918,10 @@ def test_component_image_generation_delegates_to_instrument():
         phot_type="lnu",
     )
 
-    assert instrument.calls[0]["photometry"] is photometry
+    assert instrument.calls[0]["photometries"] == {"stellar": photometry}
     assert instrument.calls[0]["fov"] == 5 * kpc
-    assert instrument.calls[0]["img_type"] == "smoothed"
-    assert instrument.calls[0]["kernel"] == "kernel"
-    assert instrument.calls[0]["kernel_threshold"] == 2
     assert instrument.calls[0]["nthreads"] == 3
     assert instrument.calls[0]["emitter"] is component
-    assert instrument.calls[0]["cosmo"] == "cosmo"
     assert returned is expected_result
     assert component.images_lnu["inst"]["stellar"] is expected_result
 

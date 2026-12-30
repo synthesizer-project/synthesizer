@@ -37,7 +37,7 @@ The premade instruments are:
     - 2MASS
     - VISTA/VIRCAM
 
-Example usage:
+Example usage::
 
     # Get NIRCam Wide instrument
     jwst_nircam = JWSTNIRCam()
@@ -216,8 +216,8 @@ class PremadeInstrumentCollectionFactory:
     dictionary mapping instrument names to instrument classes. Kwargs
     for individual instruments can be passed as `<name>_kwargs`.
 
-    Example:
-        ```python
+    Example::
+
         class GALEX(PremadeInstrumentCollectionFactory):
             instruments = {
                 "fuv": GALEXFUV,
@@ -226,7 +226,6 @@ class PremadeInstrumentCollectionFactory:
 
         # Create a GALEX collection with custom kwargs for each instrument
         galex = GALEX(fuv_kwargs={"depth": 25.0}, nuv_kwargs={"depth": 26.0})
-        ```
     """
 
     _is_premade_factory = True
@@ -4017,17 +4016,17 @@ class GALEX(PremadeInstrumentCollectionFactory):
 
     Contains FUV and NUV instruments.
 
-    This allows the following:
+    This allows the following::
 
-    from synthesizer.instruments import GALEX
-    galex = GALEX()
-    for inst in galex:
-        print(inst.label, inst.resolution)
+        from synthesizer.instruments import GALEX
+        galex = GALEX()
+        for inst in galex:
+            print(inst.label, inst.resolution)
 
-    which would return:
+    which would return::
 
-    GALEXFUV 6 arcsec
-    GALEXNUV 8 arcsec
+        GALEXFUV 6 arcsec
+        GALEXNUV 8 arcsec
 
     For further details see :class:`PremadeInstrumentCollectionFactory`.
     """
@@ -4043,17 +4042,17 @@ class Euclid(PremadeInstrumentCollectionFactory):
 
     Contains NISP and VIS instruments.
 
-    This allows the following:
+    This allows the following::
 
-    from synthesizer.instruments import Euclid
-    euclid = Euclid()
-    for inst in euclid:
-        print(inst.label, inst.resolution)
+        from synthesizer.instruments import Euclid
+        euclid = Euclid()
+        for inst in euclid:
+            print(inst.label, inst.resolution)
 
-    which would return:
+    which would return::
 
-    Euclid.NISP 0.3 arcsec
-    Euclid.VIS 0.1 arcsec
+        Euclid.NISP 0.3 arcsec
+        Euclid.VIS 0.1 arcsec
 
     For further details see :class:`PremadeInstrumentCollectionFactory`.
     """
@@ -4069,18 +4068,18 @@ class HST(PremadeInstrumentCollectionFactory):
 
     Contains WFC3 UVIS, WFC3 IR, and ACS WFC instruments.
 
-    This allows the following:
+    This allows the following::
 
-    from synthesizer.instruments import HST
-    hst = HST()
-    for inst in hst:
-        print(inst.label, inst.resolution)
+        from synthesizer.instruments import HST
+        hst = HST()
+        for inst in hst:
+            print(inst.label, inst.resolution)
 
-    which would return:
+    which would return::
 
-    HST.WFC3.UVIS 0.04 arcsec
-    HST.WFC3.IR 0.13 arcsec
-    HST.ACS.WFC 0.05 arcsec
+        HST.WFC3.UVIS 0.04 arcsec
+        HST.WFC3.IR 0.13 arcsec
+        HST.ACS.WFC 0.05 arcsec
 
     For further details see :class:`PremadeInstrumentCollectionFactory`.
     """
@@ -4097,18 +4096,18 @@ class JWST(PremadeInstrumentCollectionFactory):
 
     Contains NIRCam, MIRI, and NIRSpec instruments.
 
-    This allows the following:
+    This allows the following::
 
-    from synthesizer.instruments import JWST
-    jwst = JWST()
-    for inst in jwst:
-        print(inst.label, inst.resolution)
+        from synthesizer.instruments import JWST
+        jwst = JWST()
+        for inst in jwst:
+            print(inst.label, inst.resolution)
 
-    which would return:
+    which would return::
 
-    JWST.NIRCam 0.031 arcsec
-    JWST.MIRI 0.11 arcsec
-    JWST.NIRSpec N/A (placeholder)
+        JWST.NIRCam 0.031 arcsec
+        JWST.MIRI 0.11 arcsec
+        JWST.NIRSpec N/A (placeholder)
 
     For further details see :class:`PremadeInstrumentCollectionFactory`.
     """

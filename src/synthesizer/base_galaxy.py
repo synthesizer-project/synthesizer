@@ -683,10 +683,14 @@ class BaseGalaxy:
                 out_dtype=out_dtype,
             )
 
-            # If we have particle spectra do that too (not applicable to
-            # parametric Galaxy)
+            # If we have per particle (or per population) spectra do that too
             if hasattr(self.stars, "particle_spectra"):
-                self.stars.get_particle_photo_lnu(
+                get_per_element_photo = (
+                    self.stars.get_population_photo_lnu
+                    if self.stars.is_parametric
+                    else self.stars.get_particle_photo_lnu
+                )
+                get_per_element_photo(
                     filters,
                     verbose,
                     nthreads=nthreads,
@@ -800,10 +804,14 @@ class BaseGalaxy:
                 out_dtype=out_dtype,
             )
 
-            # If we have particle spectra do that too (not applicable to
-            # parametric Galaxy)
+            # If we have per particle (or per population) spectra do that too
             if hasattr(self.stars, "particle_spectra"):
-                self.stars.get_particle_photo_fnu(
+                get_per_element_photo = (
+                    self.stars.get_population_photo_fnu
+                    if self.stars.is_parametric
+                    else self.stars.get_particle_photo_fnu
+                )
+                get_per_element_photo(
                     filters,
                     verbose,
                     nthreads=nthreads,
@@ -3712,21 +3720,25 @@ class BaseGalaxy:
             combined_spectra (bool/list, string/string):
                 The specific combined galaxy spectroscopy to plot.
                 (e.g "total")
+
                     - If True all spectra are plotted.
                     - If a list of strings each specifc spectra is plotted.
                     - If a single string then only that spectra is plotted.
             stellar_spectra (bool/list, string/string):
                 The specific stellar spectroscopy to plot. (e.g. "incident")
+
                     - If True all spectra are plotted.
                     - If a list of strings each specifc spectra is plotted.
                     - If a single string then only that spectra is plotted.
             gas_spectra (bool/list, string/string):
                 The specific gas spectroscopy to plot. (e.g. "total")
+
                     - If True all spectra are plotted.
                     - If a list of strings each specifc spectra is plotted.
                     - If a single string then only that spectra is plotted.
             black_hole_spectra (bool/list, string/string):
                 The specific black hole spectroscopy to plot. (e.g "blr")
+
                     - If True all spectra are plotted.
                     - If a list of strings each specifc spectra is plotted.
                     - If a single string then only that spectra is plotted.
@@ -3978,6 +3990,7 @@ class BaseGalaxy:
         this galaxies properties and attach them to the stars component ready
         for using the dust curve transformer in calls to get_spectra. This
         function will attach:
+
             - self.stars.tau_v (V-band optical depth)
             - self.stars.B_0 (uv bump amplitude)
             - self.stars.B_1s (linear slope term, scaled by 1e-3)

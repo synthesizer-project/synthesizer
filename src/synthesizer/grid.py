@@ -2335,7 +2335,7 @@ class Grid:
                 A dictionary that may contain:
                     - 'spectra': Sed object with the interpolated spectra
                     - 'lines': LineCollection object with the interpolated
-                    lines
+                      lines
                     - any other available datasets in the grid
         """
         # Validate method

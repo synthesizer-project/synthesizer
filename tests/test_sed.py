@@ -118,6 +118,25 @@ def test_apply_attenuation_uses_separable_row_kernel():
     np.testing.assert_allclose(attenuated.lnu.value, expected)
 
 
+def test_apply_attenuation_shared_tau_v_respects_row_mask():
+    """A single tau_v must only attenuate the rows the mask selects."""
+    # Three rows of spectra sharing a tau_v, the second masked out
+    lam = np.linspace(1000, 2000, 4) * angstrom
+    lnu = (np.arange(12, dtype=float).reshape(3, 4) + 1.0) * erg / s / Hz
+    mask = np.array([True, False, True])
+    dust_curve = PowerLaw(slope=-0.7)
+    attenuated = Sed(lam=lam, lnu=lnu).apply_attenuation(
+        tau_v=0.3,
+        dust_curve=dust_curve,
+        mask=mask,
+    )
+
+    # Only the selected rows are attenuated
+    expected = lnu.value.copy()
+    expected[mask] *= dust_curve.get_transmission(0.3, lam)
+    np.testing.assert_allclose(attenuated.lnu.value, expected)
+
+
 def test_get_fnu_matches_expected_observer_frame_conversion():
     """Observed-frame flux conversion should match the old formula."""
     lam = np.linspace(1000, 2000, 8) * angstrom

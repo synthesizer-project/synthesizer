@@ -324,7 +324,7 @@ class Gas(Particles, Component):
         Args:
             resample_factor (int):
                 Number of new particles per original particle (>= 2).
-            kernel (Kernel):
+            kernel (kernel_functions.Kernel):
                 SPH kernel for position sampling
                 (e.g. ``Kernel("cubic")``).  Required.
             seed (int, optional):

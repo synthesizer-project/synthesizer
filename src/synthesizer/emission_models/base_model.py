@@ -155,6 +155,9 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             "per particle". If True, the spectra and lines will be stored per
             particle. Integrated spectra are made automatically by summing the
             per particle spectra. Default is False.
+        per_population (bool):
+            An alias of per_particle for parametric emitters, where the
+            emission is stored per population.
         vel_shift (bool):
             A flag for whether the emission produced by this model should take
             into account the velocity shift due to peculiar velocities.
@@ -190,6 +193,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
         save=True,
         per_particle=False,
         vel_shift=False,
+        per_population=None,
         **fixed_parameters,
     ):
         """Initialise the emission model.
@@ -276,11 +280,22 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 A flag for whether the emission produced by this model should
                 take into account the velocity shift due to peculiar
                 velocities. Default is False.
+            per_population (bool):
+                An alias of per_particle for parametric emitters. If True,
+                the spectra and lines of a parametric emitter will be stored
+                per population. Passing per_particle=True with
+                per_population=False will raise an exception.
             fixed_parameters (dict):
                 Any extra keyword arguments will be treated as fixed parameters
                 and stored in a dictionary. When the model looks to extract
                 parameters needed for an operation, it will first check this
                 dictionary for a fixed override to an emitter parameter.
+
+        Raises:
+            InconsistentArguments:
+                If per_particle is True while per_population is False
+                (per_population=True alone just enables per population
+                emission).
         """
         # What is the key for the emission that will be produced?
         self.label = label
@@ -320,8 +335,13 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             # All good, as you were
             pass
 
-        # Are we making per particle emission?
-        self._per_particle = per_particle
+        # Are we making per particle (or per population) emission?
+        if per_population is not None and per_particle and not per_population:
+            raise exceptions.InconsistentArguments(
+                "per_particle and per_population are aliases, they can't be "
+                "set to different values."
+            )
+        self._per_particle = per_particle or bool(per_population)
 
         # Make sure we aren't trying to be a per particle galaxy model
         if self._per_particle and self._emitter == "galaxy":
@@ -1140,6 +1160,20 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
         """Get the per particle flag."""
         return self._per_particle
 
+    @property
+    def per_population(self):
+        """Get the per population flag (an alias of per_particle)."""
+        return self._per_particle
+
+    def set_per_population(self, per_population):
+        """Set the per population flag (an alias of set_per_particle).
+
+        Args:
+            per_population (bool):
+                Whether to set the per population flag.
+        """
+        self.set_per_particle(per_population)
+
     def set_per_particle(self, per_particle):
         """Set the per particle flag.
 
@@ -1395,7 +1429,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
         Args:
             args (str):
                 The emission to save. Glob patterns are accepted, so
-                "*_fesc_0.10" will save that variant of every model.
+                ``"*_fesc_0.10"`` will save that variant of every model.
         """
         # Resolve any patterns before changing anything, so an unmatched
         # pattern doesn't leave every model with save switched off
@@ -1950,10 +1984,11 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 shrink as far as they need to.
 
         Returns:
-            fig (matplotlib.figure.Figure):
-                The figure containing the plot.
-            ax (matplotlib.axes.Axes):
-                The axis containing the plot.
+            tuple:
+                fig (matplotlib.figure.Figure):
+                    The figure containing the plot.
+                ax (matplotlib.axes.Axes):
+                    The axis containing the plot.
         """
         # Imported here to avoid a circular import at module load time
         from synthesizer.emission_models.visualise_network import (
@@ -1987,10 +2022,11 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 Keyword arguments passed to plot_emission_graph.
 
         Returns:
-            fig (matplotlib.figure.Figure):
-                The figure containing the plot.
-            ax (matplotlib.axes.Axes):
-                The axis containing the plot.
+            tuple:
+                fig (matplotlib.figure.Figure):
+                    The figure containing the plot.
+                ax (matplotlib.axes.Axes):
+                    The axis containing the plot.
         """
         return self.plot_emission_graph(*args, **kwargs)
 
