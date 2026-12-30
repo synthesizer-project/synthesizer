@@ -23,7 +23,6 @@
 
 /* Local includes. */
 #include "../../extensions/cpp_to_python.h"
-#include "../../extensions/octree.h"
 #include "../../extensions/property_funcs.h"
 #include "../../extensions/python_to_cpp.h"
 #include "../../extensions/timers.h"
@@ -38,12 +37,13 @@
 #endif
 
 /**
- * @brief Recursively add the kernels reaching a tile to its buffer.
+ * @brief Add the kernels reaching a tile to its buffer.
  *
  * Only the pixels of each kernel inside the tile are evaluated, so a kernel
  * spanning several tiles has each of its pixels evaluated exactly once.
  *
- * @param c The cell to add.
+ * @param tile_parts The particles that may reach the tile.
+ * @param ntile_parts The number of those particles.
  * @param tile The tile.
  * @param buf The tile's accumulation buffer (tile pixels x nimgs).
  * @param threshold The threshold for the kernel.
@@ -53,33 +53,15 @@
  * @param res The pixel resolution.
  */
 template <typename GeomReal, typename SigReal>
-static void populate_tile_recursive(const cell<GeomReal> *c,
-                                    const image_tile &tile, double *buf,
-                                    double threshold, const double *table,
-                                    int nimgs, const SigReal *pix_values,
-                                    double res) {
+static void populate_tile(const image_particle<GeomReal> *tile_parts,
+                          size_t ntile_parts, const image_tile &tile,
+                          double *buf, double threshold, const double *table,
+                          int nimgs, const SigReal *pix_values, double res) {
 
-  /* Skip cells whose kernels can't reach the tile. */
-  if (!cell_reaches_tile(c, tile, threshold, res)) {
-    return;
-  }
-
-  /* Recurse through split cells. */
-  if (c->split) {
-    for (int ip = 0; ip < 8; ip++) {
-      const cell<GeomReal> *cp = &c->progeny[ip];
-      if (cp->part_count > 0) {
-        populate_tile_recursive(cp, tile, buf, threshold, table, nimgs,
-                                pix_values, res);
-      }
-    }
-    return;
-  }
-
-  /* In a leaf, add each particle's kernel pixels inside the tile. */
+  /* Add each particle's kernel pixels inside the tile. */
   int tile_height = tile.j_max - tile.j_min;
-  for (int p = 0; p < c->part_count; p++) {
-    const particle<GeomReal> *part = &c->particles[p];
+  for (size_t p = 0; p < ntile_parts; p++) {
+    const image_particle<GeomReal> *part = &tile_parts[p];
 
     /* Get the kernel's pixels in this tile (if any). */
     int i_lo, i_hi, j_lo, j_hi;
@@ -114,7 +96,7 @@ static void populate_tile_recursive(const cell<GeomReal> *c,
  * @brief Populate the image tile by tile.
  *
  * The image is cut into tiles (see build_image_tiles) which the threads take
- * in turn. Each tile walks the tree for the kernels reaching it and
+ * in turn. Each tile takes the particles whose kernels reach it and
  * accumulates them in a cache sized buffer, which is then added to the image.
  * Since a tile's pixels belong to it alone, no thread ever writes where
  * another does.
@@ -129,22 +111,28 @@ static void populate_tile_recursive(const cell<GeomReal> *c,
  * @param threshold: The threshold of the SPH kernel.
  * @param img: The image to be populated.
  * @param nimgs: The number of images to populate.
- * @param root: The root of the tree.
+ * @param geom The particle geometry.
  * @param nthreads: The number of threads to use.
+ * @param bounds: The extent of the positions (output, see sum_block_costs).
  */
 template <typename GeomReal, typename SigReal>
 static void populate_smoothed_image(const SigReal *pix_values,
                                     const double *table, const double res,
                                     const int npix_x, const int npix_y,
                                     const double threshold, SigReal *img,
-                                    const int nimgs, cell<GeomReal> *root,
-                                    const int nthreads) {
+                                    const int nimgs,
+                                    const particle_geometry<GeomReal> &geom,
+                                    const int nthreads, double *bounds) {
 
   tic("populate_smoothed_image");
 
   /* Cut the image into tiles. */
-  std::vector<image_tile> tiles =
-      build_image_tiles(root, threshold, res, npix_x, npix_y, nimgs, nthreads);
+  particle_cells<GeomReal> cells;
+  std::vector<image_tile> tiles = build_image_tiles(
+      geom, threshold, res, npix_x, npix_y, nimgs, nthreads, bounds, cells);
+
+  /* Sort the particles into their cells. */
+  sort_particles_into_cells(geom, cells, nthreads);
 
   /* The largest tile sets the size of each thread's buffer. */
   size_t max_tile_pix = 0;
@@ -168,10 +156,14 @@ static void populate_smoothed_image(const SigReal *pix_values,
       int tile_height = tile.j_max - tile.j_min;
       size_t nbuf = (size_t)(tile.i_max - tile.i_min) * tile_height * nimgs;
 
-      /* Accumulate the tile's kernels. */
+      /* Accumulate the tile's kernels (from the cells around it). */
       std::fill(buf.begin(), buf.begin() + nbuf, 0.0);
-      populate_tile_recursive(root, tile, buf.data(), threshold, table, nimgs,
-                              pix_values, res);
+      for_each_cell_reaching_tile(
+          cells, tile,
+          [&](const image_particle<GeomReal> *cell_parts, size_t n) {
+            populate_tile(cell_parts, n, tile, buf.data(), threshold, table,
+                          nimgs, pix_values, res);
+          });
 
       /* Add the tile to the image, one contiguous row of pixels at a time
        * (no other tile touches these pixels). */
@@ -211,6 +203,15 @@ static void populate_smoothed_image(const SigReal *pix_values,
  * @param kdim: The number of elements in the kernel.
  * @param nimgs: The number of images to populate.
  * @param nthreads: The number of threads to use.
+ * @param pos_scale: The factor converting the positions into the units of
+ *                   res (optional, 1 if not given).
+ * @param sml_scale: The same for the smoothing lengths.
+ * @param offset_x: The offset (in the units of res) putting the scaled x
+ *                  positions on the image (optional, 0 if not given).
+ * @param offset_y: The same along y.
+ * @param np_bounds: An array of 6 float64 to report the minimum then the
+ *                   maximum of the positions (as given) along each axis in
+ *                   (optional).
  */
 PyObject *make_img(PyObject *self, PyObject *args) {
 
@@ -227,11 +228,27 @@ PyObject *make_img(PyObject *self, PyObject *args) {
   PyArrayObject *np_pix_values, *np_kernel;
   PyArrayObject *np_smoothing_lengths, *np_pos;
 
-  if (!PyArg_ParseTuple(args, "OOOOdiiidiii", &np_pix_values,
+  /* How to get the positions and smoothing lengths onto the image (by
+   * default they are already there), and where to report the extent of the
+   * positions. */
+  double pos_scale = 1.0, sml_scale = 1.0, offset_x = 0.0, offset_y = 0.0;
+  PyObject *np_bounds = NULL;
+
+  if (!PyArg_ParseTuple(args, "OOOOdiiidiii|ddddO", &np_pix_values,
                         &np_smoothing_lengths, &np_pos, &np_kernel, &res,
                         &npix_x, &npix_y, &npart, &threshold, &kdim, &nimgs,
-                        &nthreads))
+                        &nthreads, &pos_scale, &sml_scale, &offset_x,
+                        &offset_y, &np_bounds))
     return NULL;
+
+  /* Get the array to report the extent of the positions in (if any). */
+  double *bounds = NULL;
+  if (np_bounds != NULL && np_bounds != Py_None) {
+    bounds = extract_data<double>((PyArrayObject *)np_bounds, "bounds");
+    if (bounds == NULL) {
+      return NULL;
+    }
+  }
 
   /* The geometry arrays (positions and smoothing lengths) must share one
    * floating-point family; the signal array has its own independent family.
@@ -256,7 +273,7 @@ PyObject *make_img(PyObject *self, PyObject *args) {
 
   toc("make_img.extract_python_data");
 
-  /* Build the tree at the geometry dtype, allocate the image at the signal
+  /* Read the geometry at its dtype, allocate the image at the signal
    * dtype, and populate it. Accumulation happens in double internally. */
   npy_intp np_img_dims[3] = {npix_x, npix_y, nimgs};
   PyObject *result = dispatch_float(geom_typenum, [&](auto g) -> PyObject * {
@@ -268,20 +285,9 @@ PyObject *make_img(PyObject *self, PyObject *args) {
       const GeomReal *smoothing_lengths =
           data_ptr<const GeomReal>(np_smoothing_lengths);
       const SigReal *pix_values = data_ptr<const SigReal>(np_pix_values);
-
-      tic("make_img.construct_cell_tree");
-
-      /* Allocate cells array. The first cell will be the root and then we
-       * will dynamically nibble off cells for the progeny. */
-      int ncells = 1;
-      cell<GeomReal> *root = new cell<GeomReal>;
-
-      /* Construct the cell tree. */
-      construct_cell_tree<GeomReal>(pos, smoothing_lengths, smoothing_lengths,
-                                    npart, root, ncells, MAX_DEPTH, 100,
-                                    nthreads);
-
-      toc("make_img.construct_cell_tree");
+      const particle_geometry<GeomReal> geom = {
+          pos,       smoothing_lengths, npart,
+          pos_scale, sml_scale,         {offset_x, offset_y}};
 
       tic("make_img.create_output_array");
 
@@ -289,7 +295,6 @@ PyObject *make_img(PyObject *self, PyObject *args) {
       PyArrayObject *np_img =
           (PyArrayObject *)PyArray_ZEROS(3, np_img_dims, sig_typenum, 0);
       if (np_img == NULL) {
-        cleanup_cell_tree<GeomReal>(root);
         return NULL;
       }
       SigReal *img = (SigReal *)PyArray_DATA(np_img);
@@ -305,12 +310,9 @@ PyObject *make_img(PyObject *self, PyObject *args) {
       toc("make_img.build_kernel_integral_table");
 
       /* Populate the image. */
-      populate_smoothed_image<GeomReal, SigReal>(pix_values, table.data(), res,
-                                                 npix_x, npix_y, threshold,
-                                                 img, nimgs, root, nthreads);
-
-      /* Cleanup the cell tree. */
-      cleanup_cell_tree<GeomReal>(root);
+      populate_smoothed_image<GeomReal, SigReal>(
+          pix_values, table.data(), res, npix_x, npix_y, threshold, img, nimgs,
+          geom, nthreads, bounds);
 
       return Py_BuildValue("N", np_img);
     });

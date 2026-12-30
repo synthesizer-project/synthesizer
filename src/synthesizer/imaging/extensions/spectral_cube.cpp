@@ -30,7 +30,6 @@
 
 /* Local includes. */
 #include "../../extensions/cpp_to_python.h"
-#include "../../extensions/octree.h"
 #include "../../extensions/property_funcs.h"
 #include "../../extensions/python_to_cpp.h"
 #include "../../extensions/timers.h"
@@ -194,13 +193,14 @@ static void apply_tile_weights(const std::vector<kernel_weight> &weights,
 }
 
 /**
- * @brief Recursively record the kernel weights falling in a tile.
+ * @brief Record the kernel weights falling in a tile.
  *
- * Particles in a leaf are recorded together, so each particle's weights are
- * contiguous and its spectrum is reused across its pixels. Whenever the list
- * of weights fills up it is flushed (applied to the cube and emptied).
+ * Each particle's weights are recorded together, so they are contiguous and
+ * its spectrum is reused across its pixels. Whenever the list of weights
+ * fills up it is flushed (applied to the cube and emptied).
  *
- * @param c The cell to record.
+ * @param tile_parts The particles that may reach the tile.
+ * @param ntile_parts The number of those particles.
  * @param tile The tile.
  * @param weights The weights recorded so far (appended to).
  * @param flush The function applying the weights and emptying the list.
@@ -209,32 +209,16 @@ static void apply_tile_weights(const std::vector<kernel_weight> &weights,
  * @param res The pixel resolution.
  */
 template <typename GeomReal, typename Flush>
-static void record_tile_weights(const cell<GeomReal> *c,
-                                const image_tile &tile,
+static void record_tile_weights(const image_particle<GeomReal> *tile_parts,
+                                size_t ntile_parts, const image_tile &tile,
                                 std::vector<kernel_weight> &weights,
                                 Flush &flush, double threshold,
                                 const double *table, double res) {
 
-  /* Skip cells whose kernels can't reach the tile. */
-  if (!cell_reaches_tile(c, tile, threshold, res)) {
-    return;
-  }
-
-  /* Recurse through split cells. */
-  if (c->split) {
-    for (int ip = 0; ip < 8; ip++) {
-      const cell<GeomReal> *cp = &c->progeny[ip];
-      if (cp->part_count > 0) {
-        record_tile_weights(cp, tile, weights, flush, threshold, table, res);
-      }
-    }
-    return;
-  }
-
-  /* In a leaf, record each particle's kernel pixels inside the tile. */
+  /* Record each particle's kernel pixels inside the tile. */
   int tile_height = tile.j_max - tile.j_min;
-  for (int p = 0; p < c->part_count; p++) {
-    const particle<GeomReal> *part = &c->particles[p];
+  for (size_t p = 0; p < ntile_parts; p++) {
+    const image_particle<GeomReal> *part = &tile_parts[p];
 
     /* Get the kernel's pixels in this tile (if any). */
     int i_lo, i_hi, j_lo, j_hi;
@@ -282,25 +266,31 @@ static void record_tile_weights(const cell<GeomReal> *c,
  * @param cube The spectral cube to populate (npix_x x npix_y x
  *             rebin.nlam_out).
  * @param nlam The number of wavelengths the spectra are on.
- * @param root The root of the tree.
+ * @param geom The particle geometry.
  * @param nthreads The number of threads to use.
  * @param rebin The weights rebinning the spectra onto the cube's
  *              wavelengths.
+ * @param bounds The extent of the positions (output, see sum_block_costs).
  */
 template <typename GeomReal, typename SigReal>
 static void populate_spectral_cube(const SigReal *spectra, const double *table,
                                    const double res, const int npix_x,
                                    const int npix_y, const double threshold,
                                    SigReal *cube, const int nlam,
-                                   cell<GeomReal> *root, const int nthreads,
-                                   const rebinning &rebin) {
+                                   const particle_geometry<GeomReal> &geom,
+                                   const int nthreads, const rebinning &rebin,
+                                   double *bounds) {
 
   tic("populate_spectral_cube");
 
   /* Size the tiles for one block of the cube's wavelengths. */
   const int block = std::min(rebin.nlam_out, WAVELENGTH_BLOCK);
-  std::vector<image_tile> tiles =
-      build_image_tiles(root, threshold, res, npix_x, npix_y, block, nthreads);
+  particle_cells<GeomReal> cells;
+  std::vector<image_tile> tiles = build_image_tiles(
+      geom, threshold, res, npix_x, npix_y, block, nthreads, bounds, cells);
+
+  /* Sort the particles into their cells. */
+  sort_particles_into_cells(geom, cells, nthreads);
 
   /* The largest tile sets the size of each thread's buffer. */
   size_t max_tile_pix = 0;
@@ -334,7 +324,12 @@ static void populate_spectral_cube(const SigReal *spectra, const double *table,
 
       /* Record the tile's kernel weights (applying them whenever the list
        * fills up) and apply whatever is left at the end. */
-      record_tile_weights(root, tile, weights, flush, threshold, table, res);
+      for_each_cell_reaching_tile(
+          cells, tile,
+          [&](const image_particle<GeomReal> *cell_parts, size_t n) {
+            record_tile_weights(cell_parts, n, tile, weights, flush, threshold,
+                                table, res);
+          });
       flush();
     }
   }
@@ -370,6 +365,15 @@ static void populate_spectral_cube(const SigReal *spectra, const double *table,
  * @param np_rebin_weight: The rebinning weights (float64).
  * @param nlam_out: The number of wavelengths in the cube (nlam if not
  *                  given).
+ * @param pos_scale: The factor converting the positions into the units of
+ *                   res (optional, 1 if not given).
+ * @param sml_scale: The same for the smoothing lengths.
+ * @param offset_x: The offset (in the units of res) putting the scaled x
+ *                  positions on the image (optional, 0 if not given).
+ * @param offset_y: The same along y.
+ * @param np_bounds: An array of 6 float64 to report the minimum then the
+ *                   maximum of the positions (as given) along each axis in
+ *                   (optional).
  */
 PyObject *make_spectral_cube(PyObject *self, PyObject *args) {
 
@@ -389,12 +393,28 @@ PyObject *make_spectral_cube(PyObject *self, PyObject *args) {
   PyObject *np_rebin_start = Py_None, *np_rebin_in = Py_None;
   PyObject *np_rebin_weight = Py_None;
 
-  if (!PyArg_ParseTuple(args, "OOOOdiiidiii|OOOi", &np_spectra,
+  /* How to get the positions and smoothing lengths onto the cube (by
+   * default they are already there), and where to report the extent of the
+   * positions. */
+  double pos_scale = 1.0, sml_scale = 1.0, offset_x = 0.0, offset_y = 0.0;
+  PyObject *np_bounds = NULL;
+
+  if (!PyArg_ParseTuple(args, "OOOOdiiidiii|OOOiddddO", &np_spectra,
                         &np_smoothing_lengths, &np_pos, &np_kernel, &res,
                         &npix_x, &npix_y, &npart, &threshold, &kdim, &nlam,
                         &nthreads, &np_rebin_start, &np_rebin_in,
-                        &np_rebin_weight, &nlam_out))
+                        &np_rebin_weight, &nlam_out, &pos_scale, &sml_scale,
+                        &offset_x, &offset_y, &np_bounds))
     return NULL;
+
+  /* Get the array to report the extent of the positions in (if any). */
+  double *bounds = NULL;
+  if (np_bounds != NULL && np_bounds != Py_None) {
+    bounds = extract_data<double>((PyArrayObject *)np_bounds, "bounds");
+    if (bounds == NULL) {
+      return NULL;
+    }
+  }
 
   /* Without rebinning the cube is on the spectra's wavelengths. */
   rebinning rebin = {NULL, NULL, NULL, nlam};
@@ -455,7 +475,7 @@ PyObject *make_spectral_cube(PyObject *self, PyObject *args) {
 
   toc("make_spectral_cube.extract_python_data");
 
-  /* Build the tree at the geometry dtype, allocate the cube at the spectra
+  /* Read the geometry at its dtype, allocate the cube at the spectra
    * dtype, and populate it. Accumulation happens in double internally. */
   npy_intp np_cube_dims[3] = {npix_x, npix_y, rebin.nlam_out};
   PyObject *result = dispatch_float(geom_typenum, [&](auto g) -> PyObject * {
@@ -467,20 +487,9 @@ PyObject *make_spectral_cube(PyObject *self, PyObject *args) {
       const GeomReal *smoothing_lengths =
           data_ptr<const GeomReal>(np_smoothing_lengths);
       const SigReal *spectra = data_ptr<const SigReal>(np_spectra);
-
-      tic("make_spectral_cube.construct_cell_tree");
-
-      /* Allocate cells array. The first cell will be the root and then we
-       * will dynamically nibble off cells for the progeny. */
-      int ncells = 1;
-      cell<GeomReal> *root = new cell<GeomReal>;
-
-      /* Construct the cell tree. */
-      construct_cell_tree<GeomReal>(pos, smoothing_lengths, smoothing_lengths,
-                                    npart, root, ncells, MAX_DEPTH, 100,
-                                    nthreads);
-
-      toc("make_spectral_cube.construct_cell_tree");
+      const particle_geometry<GeomReal> geom = {
+          pos,       smoothing_lengths, npart,
+          pos_scale, sml_scale,         {offset_x, offset_y}};
 
       tic("make_spectral_cube.create_output_array");
 
@@ -488,7 +497,6 @@ PyObject *make_spectral_cube(PyObject *self, PyObject *args) {
       PyArrayObject *np_cube =
           (PyArrayObject *)PyArray_ZEROS(3, np_cube_dims, sig_typenum, 0);
       if (np_cube == NULL) {
-        cleanup_cell_tree<GeomReal>(root);
         return NULL;
       }
       SigReal *cube = (SigReal *)PyArray_DATA(np_cube);
@@ -521,10 +529,7 @@ PyObject *make_spectral_cube(PyObject *self, PyObject *args) {
       /* Populate the cube. */
       populate_spectral_cube<GeomReal, SigReal>(
           spectra, table.data(), res, npix_x, npix_y, threshold, cube, nlam,
-          root, nthreads, rebin);
-
-      /* Cleanup the cell tree. */
-      cleanup_cell_tree<GeomReal>(root);
+          geom, nthreads, rebin, bounds);
 
       return Py_BuildValue("N", np_cube);
     });

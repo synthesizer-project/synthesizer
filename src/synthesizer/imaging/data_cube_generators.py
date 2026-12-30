@@ -23,16 +23,19 @@ from unyt import angstrom
 from synthesizer import exceptions
 from synthesizer.imaging.extensions.spectral_cube import make_spectral_cube
 from synthesizer.imaging.image_generators import (
+    _get_backend_geometry,
+    _get_backend_scale,
     _get_image_profiles,
+    _get_imaging_unit_scales,
     _make_parametric_images,
     _prepare_component_image_labels,
     _prepare_galaxy_image_labels,
     _standardize_imaging_units,
     _standardize_sph_kernel,
     _validate_centered_coordinates,
+    _validate_coordinate_extent,
 )
 from synthesizer.units import (
-    convert_in_place,
     get_quantity_unit,
     unit_is_compatible,
 )
@@ -410,8 +413,14 @@ def _generate_ifu_particle_smoothed(
     kernel,
     kernel_threshold,
     nthreads,
+    centre=None,
+    coord_scale=None,
+    sml_scale=None,
 ):
     """Generate a smoothed IFU for a particle emitter.
+
+    The coordinates and smoothing lengths are never copied here, the backend
+    converts, centres and shifts them as it reads them.
 
     Args:
         ifu (SpectralCube):
@@ -437,6 +446,17 @@ def _generate_ifu_particle_smoothed(
             below this threshold are included in the image.
         nthreads (int):
             The number of threads to use when smoothing the image.
+        centre (np.ndarray of float):
+            The centre to subtract from the coordinates, in the units of
+            the coordinates. If not provided the coordinates must already
+            be centred.
+        coord_scale (unyt_quantity):
+            What 1 of the coordinates' units is on the cube, for coordinates
+            whose units aren't compatible with the IFU resolution's (e.g.
+            Cartesian coordinates on an angular cube). If not provided the
+            units of the coordinates must be compatible.
+        sml_scale (unyt_quantity):
+            The same for the smoothing lengths.
 
     Returns:
         SpectralCube: The smoothed IFU.
@@ -482,7 +502,9 @@ def _generate_ifu_particle_smoothed(
         # compatible with each other at this point
 
         # Reject coordinates in incompatible spatial units
-        if not unit_is_compatible(cent_coords, ifu.resolution.units):
+        if coord_scale is None and not unit_is_compatible(
+            cent_coords, ifu.resolution.units
+        ):
             raise exceptions.InconsistentArguments(
                 "Coordinates must be compatible with the IFU resolution units"
                 f" (got {cent_coords.units} and {ifu.resolution.units})."
@@ -493,7 +515,9 @@ def _generate_ifu_particle_smoothed(
         # compatible with each other at this point
 
         # Reject smoothing lengths in incompatible spatial units
-        if not unit_is_compatible(smoothing_lengths, ifu.resolution.units):
+        if sml_scale is None and not unit_is_compatible(
+            smoothing_lengths, ifu.resolution.units
+        ):
             raise exceptions.InconsistentArguments(
                 "Smoothing lengths must be compatible with the IFU resolution "
                 f"units (got {smoothing_lengths.units} and "
@@ -507,17 +531,27 @@ def _generate_ifu_particle_smoothed(
         fov = ifu.fov.to_value(spatial_units)
         res = ifu.resolution.to_value(spatial_units)
 
-        # Convert coordinates and smoothing lengths to the correct units and
-        # strip them off
-        _coords = cent_coords.to_value(spatial_units)
+        # Get the factors converting the coordinates and smoothing lengths
+        # into the cube's units
+        coord_scale = _get_backend_scale(
+            cent_coords, coord_scale, spatial_units
+        )
+        sml_scale = _get_backend_scale(
+            smoothing_lengths, sml_scale, spatial_units
+        )
 
-        # Ensure coordinates have been centred
-        _validate_centered_coordinates(cent_coords)
+        # Get the offsets shifting the coordinates by half the FOV to lie in
+        # the range [0, FOV], centring them first if they aren't already
+        offset = fov / 2
+        if centre is not None:
+            offset = offset - np.asarray(centre)[:2] * coord_scale
 
-        # Shift the centred coordinates by half the FOV to lie in the
-        # range [0, FOV]
-        _coords[:, 0] += fov[0] / 2
-        _coords[:, 1] += fov[1] / 2
+        # The backend applies all of that as it reads the particles, and
+        # tells us the extent of the coordinates while it is at it
+        _coords, _smoothing_lengths = _get_backend_geometry(
+            cent_coords, smoothing_lengths
+        )
+        bounds = np.empty(6)
 
     # Convert the public kernel input into the lookup array used by the
     # smoothing backend.
@@ -526,10 +560,8 @@ def _generate_ifu_particle_smoothed(
     # Generate the smoothed IFU from the prepared particle inputs
     ifu.arr = make_spectral_cube(
         spectra,
-        np.ascontiguousarray(
-            convert_in_place(smoothing_lengths, spatial_units).ndview
-        ),
-        np.ascontiguousarray(_coords),
+        _smoothing_lengths,
+        _coords,
         kernel_arr,
         res,
         ifu.npix[0],
@@ -541,7 +573,15 @@ def _generate_ifu_particle_smoothed(
         nthreads,
         *_get_rebinning_arrays(rebin),
         ifu.lam.size,
+        coord_scale,
+        sml_scale,
+        offset[0],
+        offset[1],
+        bounds,
     )
+
+    # Ensure coordinates have been centred
+    _validate_coordinate_extent(bounds, cent_coords, centre)
 
     return ifu
 
@@ -720,7 +760,24 @@ def _generate_ifu_generic(
     # NOTE: This does NOT modify the emitter's underlying data
 
     # Standardize particle geometry inputs before selecting a cube backend
-    if isinstance(emitter, Particles):
+    # (the smoothed backend converts the particles itself so there we only
+    # need the conversion factors, not converted copies)
+    centre = coord_scale = sml_scale = None
+    if (
+        isinstance(emitter, Particles)
+        and img_type == "smoothed"
+        and getattr(emitter, "name", None) != "Black Holes"
+    ):
+        resolution, fov, coord_scale, sml_scale = _get_imaging_unit_scales(
+            resolution=instrument.resolution,
+            fov=fov,
+            emitter=emitter,
+            cosmo=cosmo,
+        )
+        coords = emitter.coordinates
+        smls = emitter.smoothing_lengths
+        centre = emitter.centre.ndview
+    elif isinstance(emitter, Particles):
         needs_smoothing_lengths = img_type == "smoothed"
         resolution, fov, coords, smls = _standardize_imaging_units(
             resolution=instrument.resolution,
@@ -793,6 +850,9 @@ def _generate_ifu_generic(
             kernel=kernel,
             kernel_threshold=kernel_threshold,
             nthreads=nthreads,
+            centre=centre,
+            coord_scale=coord_scale,
+            sml_scale=sml_scale,
         )
 
     elif img_type == "smoothed":

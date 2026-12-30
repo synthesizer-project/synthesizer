@@ -11,10 +11,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <vector>
-
-/* Include octree header for particle struct definition. */
-#include "../../extensions/octree.h"
 
 /*! The number of cells along each axis of the kernel integral table (see
  * build_kernel_integral_table). The table's cells are far smaller than a
@@ -82,9 +80,9 @@ inline double interpolate_kernel(double q, const double *kernel, int kdim,
  *
  * @return The table ((KERNEL_INTEGRAL_CELLS + 1)^2 entries, x major).
  */
-inline std::vector<double> build_kernel_integral_table(const double *kernel,
-                                                       int kdim,
-                                                       double threshold) {
+inline std::vector<double> compute_kernel_integral_table(const double *kernel,
+                                                         int kdim,
+                                                         double threshold) {
 
   /* The 2 Gauss-Legendre points of a cell (as fractions of its width). */
   const double gauss[2] = {0.21132486540518713, 0.78867513459481287};
@@ -132,6 +130,43 @@ inline std::vector<double> build_kernel_integral_table(const double *kernel,
 }
 
 /**
+ * @brief Get the table of the kernel integrated over rectangles.
+ *
+ * Building the table is quick, but next to a small image it is not nothing,
+ * and the same kernel is used call after call. So we hold on to the last
+ * table we built (and the kernel it was built from) and hand that back
+ * whenever we are given the same kernel again.
+ *
+ * @param kernel The precomputed kernel look up table.
+ * @param kdim The dimension of the kernel array.
+ * @param threshold The threshold value for kernel truncation.
+ *
+ * @return The table (see compute_kernel_integral_table).
+ */
+inline std::vector<double> build_kernel_integral_table(const double *kernel,
+                                                       int kdim,
+                                                       double threshold) {
+
+  /* The last kernel we saw and its table (shared by every thread calling
+   * in from Python, hence the lock). */
+  static std::mutex lock;
+  static std::vector<double> last_kernel;
+  static std::vector<double> last_table;
+  static double last_threshold = -1.0;
+  std::lock_guard<std::mutex> guard(lock);
+
+  /* A new kernel? Then build its table. */
+  if (last_threshold != threshold || last_kernel.size() != (size_t)kdim ||
+      !std::equal(kernel, kernel + kdim, last_kernel.begin())) {
+    last_table = compute_kernel_integral_table(kernel, kdim, threshold);
+    last_kernel.assign(kernel, kernel + kdim);
+    last_threshold = threshold;
+  }
+
+  return last_table;
+}
+
+/**
  * @brief Get the kernel integrated from its centre out to a point.
  *
  * This is the integral over the rectangle with the kernel's centre and the
@@ -175,6 +210,26 @@ inline double kernel_integral(const double *table, double x, double y,
 }
 
 /**
+ * @brief A particle on the image.
+ *
+ * This is all the image needs of a particle: where it is on the image, its
+ * smoothing length (both in the image's units) and which particle it is.
+ * The sorted particles are an array of these, so we keep them small.
+ */
+template <typename GeomReal>
+struct image_particle {
+
+  /*! The x and y position on the image. */
+  GeomReal pos[2];
+
+  /*! The smoothing length. */
+  GeomReal sml;
+
+  /*! The index of the particle in the original arrays. */
+  int index;
+};
+
+/**
  * @brief Check if the entire kernel support lies within the pixel.
  *
  * @param part Pointer to the particle.
@@ -187,7 +242,7 @@ inline double kernel_integral(const double *table, double x, double y,
  * @return True if kernel is fully inside pixel, false otherwise.
  */
 template <typename GeomReal>
-inline bool kernel_fully_inside_pixel(const particle<GeomReal> *part,
+inline bool kernel_fully_inside_pixel(const image_particle<GeomReal> *part,
                                       double pix_x_min, double pix_x_max,
                                       double pix_y_min, double pix_y_max,
                                       double kernel_radius) {
@@ -218,8 +273,8 @@ inline bool kernel_fully_inside_pixel(const particle<GeomReal> *part,
  *         kernel doesn't reach it).
  */
 template <typename GeomReal>
-inline double pixel_kernel_weight(const particle<GeomReal> *part, int iii,
-                                  int jjj, const double *table,
+inline double pixel_kernel_weight(const image_particle<GeomReal> *part,
+                                  int iii, int jjj, const double *table,
                                   double threshold, double res) {
 
   /* Calculate the pixel bounds. */

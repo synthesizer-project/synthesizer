@@ -14,6 +14,7 @@ user.
 """
 
 from copy import deepcopy
+from types import SimpleNamespace
 
 import numpy as np
 from scipy import sparse
@@ -438,6 +439,45 @@ def _validate_centered_coordinates(cent_coords, *, warn_only=False):
         raise exceptions.InconsistentArguments(msg)
 
 
+def _validate_coordinate_extent(bounds, coords, centre, *, warn_only=False):
+    """Ensure coordinates are centred using the extent the backend found.
+
+    The smoothed backends find the minimum and maximum of the coordinates
+    while they read them, so the check needs no pass over the particles.
+
+    Args:
+        bounds (np.ndarray of float):
+            The minimum then the maximum of the coordinates along each axis
+            (6 values).
+        coords (unyt_array of float):
+            The coordinates the extent is of.
+        centre (np.ndarray of float):
+            The centre the backend subtracted from the coordinates (None if
+            they were already centred).
+        warn_only (bool):
+            If True, only issue a warning if the coordinates are not centred.
+            If False, raise an exception.
+
+    Raises:
+        InconsistentArguments:
+            If the coordinates are not centred and warn_only is False.
+    """
+    # Nothing to do without any particles
+    if coords.shape[0] == 0:
+        return
+
+    # Centre the extent if the backend centred the coordinates
+    extent = bounds.reshape(2, 3)
+    if centre is not None:
+        extent = extent - np.asarray(centre)
+
+    # The centring check only needs the extremes along each axis, which is
+    # exactly what we have
+    _validate_centered_coordinates(
+        unyt_array(extent, coords.units), warn_only=warn_only
+    )
+
+
 def _standardize_imaging_units(
     resolution,
     fov,
@@ -660,6 +700,133 @@ def _standardize_imaging_units(
             standardized_smls = None
 
     return resolution, standardized_fov, standardized_coords, standardized_smls
+
+
+def _get_imaging_unit_scales(resolution, fov, emitter, cosmo=None):
+    """Get the factors putting an emitter's particles in the image's units.
+
+    This is _standardize_imaging_units for the smoothed backends, which
+    convert the particles themselves as they read them. So rather than
+    converted copies of the coordinates and smoothing lengths we only need
+    the factors that would convert them.
+
+    Args:
+        resolution (unyt_quantity):
+            The size of a pixel (angular or Cartesian).
+        fov (unyt_quantity/tuple of unyt_quantity):
+            The width of the image (angular or Cartesian).
+        emitter (Stars/BlackHoles):
+            The emitter whose coordinates and smoothing lengths will be
+            imaged.
+        cosmo (astropy.cosmology.Cosmology, optional):
+            The cosmology, needed when converting between angular and
+            Cartesian units.
+
+    Returns:
+        tuple:
+            - standardized_resolution (unyt_quantity)
+            - standardized_fov (unyt_array)
+            - coord_scale (unyt_quantity): What 1 of the emitter's
+              coordinate units is on the image (in units compatible with
+              the resolution's).
+            - sml_scale (unyt_quantity): The same for the smoothing lengths.
+
+    Raises:
+        InconsistentArguments:
+            If the emitter has no centre or smoothing lengths, or the units
+            can't be converted (see _standardize_imaging_units).
+    """
+    # We can't centre the particles without a centre
+    if emitter.centre is None:
+        raise exceptions.InconsistentArguments(
+            "Can't centre coordinates without a centre."
+        )
+
+    # And we can't smooth them without smoothing lengths
+    if getattr(emitter, "smoothing_lengths", None) is None:
+        raise exceptions.InconsistentArguments(
+            "Smoothed particle imaging requires smoothing_lengths. "
+            "The emitter must have a smoothing_lengths attribute."
+        )
+
+    # Standardise a single stand-in particle with a coordinate and smoothing
+    # length of 1, what comes back is what 1 of the emitter's units is in
+    # the image's
+    stand_in = SimpleNamespace(
+        centered_coordinates=unyt_array(
+            np.ones((1, 3)), emitter.coordinates.units
+        ),
+        smoothing_lengths=unyt_array(
+            np.ones(1), emitter.smoothing_lengths.units
+        ),
+        redshift=getattr(emitter, "redshift", None),
+    )
+    resolution, fov, coords, smls = _standardize_imaging_units(
+        resolution=resolution,
+        fov=fov,
+        emitter=stand_in,
+        cosmo=cosmo,
+        include_smoothing_lengths=True,
+    )
+
+    return resolution, fov, coords[0, 0], smls[0]
+
+
+def _get_backend_scale(arr, scale, spatial_units):
+    """Get the factor converting an array into the image's spatial units.
+
+    Args:
+        arr (unyt_array of float):
+            The coordinates or smoothing lengths to convert.
+        scale (unyt_quantity):
+            What 1 of the array's units is on the image (see
+            _get_imaging_unit_scales), or None if the array's units are
+            already compatible with the image's.
+        spatial_units (unyt.Unit):
+            The spatial units of the image.
+
+    Returns:
+        float: The factor the backend multiplies the array by.
+    """
+    # Already compatible? Then it's just a unit conversion
+    if scale is None:
+        return get_attr_unit_conversion(arr.units, spatial_units)
+
+    return float(scale.ndview) * get_attr_unit_conversion(
+        scale.units, spatial_units
+    )
+
+
+def _get_backend_geometry(coords, smoothing_lengths):
+    """Get the bare particle geometry arrays for the smoothed backends.
+
+    No copies are made unless the backend can't read the arrays as they are.
+
+    Args:
+        coords (unyt_array of float):
+            The coordinates of the particles.
+        smoothing_lengths (unyt_array of float):
+            The smoothing lengths of the particles.
+
+    Returns:
+        tuple:
+            - coords (np.ndarray): The contiguous coordinates.
+            - smoothing_lengths (np.ndarray): The contiguous smoothing
+              lengths.
+    """
+    # Strip off the units
+    coords = coords.ndview
+    smoothing_lengths = smoothing_lengths.ndview
+
+    # The backend only reads floats
+    if coords.dtype.kind != "f":
+        coords = coords.astype(np.float64)
+    if smoothing_lengths.dtype.kind != "f":
+        smoothing_lengths = smoothing_lengths.astype(np.float64)
+
+    return np.ascontiguousarray(coords), np.ascontiguousarray(
+        smoothing_lengths
+    )
 
 
 @timed("_generate_image_particle_hist")
@@ -1001,8 +1168,14 @@ def _generate_images_particle_smoothed(
     kernel_threshold,
     nthreads,
     normalisations=None,
+    centre=None,
+    coord_scale=None,
+    sml_scale=None,
 ):
     """Generate smoothed images for a particle emitter.
+
+    The coordinates and smoothing lengths are never copied here, the backend
+    converts, centres and shifts them as it reads them.
 
     Args:
         imgs (ImageCollection):
@@ -1011,7 +1184,8 @@ def _generate_images_particle_smoothed(
             The signals of each particle to be sorted into pixels. This should
             be (Nimg, Nparticles) in shape.
         cent_coords (unyt_array of float):
-            The centred coordinates of the particles. These will be
+            The centred coordinates of the particles (or the uncentred
+            coordinates if centre is given). These will be
             converted to the image resolution units. These will be shifted
             to fall in the range [0, FOV].
         smoothing_lengths (unyt_array of float):
@@ -1033,6 +1207,17 @@ def _generate_images_particle_smoothed(
             The normalisations to use for the images. The keys must match the
             labels of the signals. If not provided, normalisation is set to
             None.
+        centre (np.ndarray of float):
+            The centre to subtract from the coordinates, in the units of
+            the coordinates. If not provided the coordinates must already
+            be centred.
+        coord_scale (unyt_quantity):
+            What 1 of the coordinates' units is on the image, for coordinates
+            whose units aren't compatible with the image resolution's (e.g.
+            Cartesian coordinates on an angular image). If not provided the
+            units of the coordinates must be compatible.
+        sml_scale (unyt_quantity):
+            The same for the smoothing lengths.
 
     Returns:
         ImageCollection: An image collection containing the smoothed images.
@@ -1075,7 +1260,9 @@ def _generate_images_particle_smoothed(
         # Ensure the coordinates are compatible with the fov/resolution
         # Note that the resolution and fov are already guaranteed to be
         # compatible with each other at this point
-        if not unit_is_compatible(cent_coords, imgs.resolution.units):
+        if coord_scale is None and not unit_is_compatible(
+            cent_coords, imgs.resolution.units
+        ):
             raise exceptions.InconsistentArguments(
                 "Coordinates must be compatible with the image resolution "
                 f"units (got {cent_coords.units} and {imgs.resolution.units})."
@@ -1084,15 +1271,25 @@ def _generate_images_particle_smoothed(
         # Ensure the smoothing lengths are compatible with the fov/resolution
         # Note that the resolution and fov are already guaranteed to be
         # compatible with each other at this point
-        if not unit_is_compatible(smoothing_lengths, imgs.resolution.units):
+        if sml_scale is None and not unit_is_compatible(
+            smoothing_lengths, imgs.resolution.units
+        ):
             raise exceptions.InconsistentArguments(
                 "Smoothing lengths must be compatible with the image "
                 f"resolution units (got {smoothing_lengths.units} and "
                 f"{imgs.resolution.units})."
             )
 
-        # Ensure coordinates have been centred
-        _validate_centered_coordinates(cent_coords, warn_only=True)
+        # The normalisation images are made from already centred coordinates
+        # in compatible units
+        if normalisations is not None and not (
+            centre is None and coord_scale is None and sml_scale is None
+        ):
+            raise exceptions.InconsistentArguments(
+                "Normalised images need centred coordinates in units "
+                "compatible with the image resolution, centre, coord_scale "
+                "and sml_scale can't be used with normalisations."
+            )
 
         # Get the spatial units we'll work with
         spatial_units = imgs.resolution.units
@@ -1101,14 +1298,28 @@ def _generate_images_particle_smoothed(
         fov = imgs.fov.to_value(spatial_units)
         res = imgs.resolution.to_value(spatial_units)
 
-        # Shift the centred coordinates by half the FOV
-        # (this is to ensure the image is centered on the emitter)
-        _coords = cent_coords.to(spatial_units).ndview
-        _coords[:, 0] += fov[0] / 2.0
-        _coords[:, 1] += fov[1] / 2.0
-        _smoothing_lengths = convert_in_place(
-            smoothing_lengths, spatial_units
-        ).ndview
+        # Get the factors converting the coordinates and smoothing lengths
+        # into the image's units
+        coord_scale = _get_backend_scale(
+            cent_coords, coord_scale, spatial_units
+        )
+        sml_scale = _get_backend_scale(
+            smoothing_lengths, sml_scale, spatial_units
+        )
+
+        # Get the offsets shifting the coordinates by half the FOV (this is
+        # to ensure the image is centered on the emitter), centring them
+        # first if they aren't already
+        offset = fov / 2.0
+        if centre is not None:
+            offset = offset - np.asarray(centre)[:2] * coord_scale
+
+        # The backend applies all of that as it reads the particles, and
+        # tells us the extent of the coordinates while it is at it
+        _coords, _smoothing_lengths = _get_backend_geometry(
+            cent_coords, smoothing_lengths
+        )
+        bounds = np.empty(6)
 
         # Apply normalisation to original signal if needed
         if normalisations is not None:
@@ -1139,8 +1350,8 @@ def _generate_images_particle_smoothed(
     # Get the (Nimg, npix_x, npix_y) array of images
     imgs_arr = make_img(
         np.ascontiguousarray(signals),
-        np.ascontiguousarray(_smoothing_lengths),
-        np.ascontiguousarray(_coords),
+        _smoothing_lengths,
+        _coords,
         kernel_arr,
         res,
         imgs.npix[0],
@@ -1150,7 +1361,15 @@ def _generate_images_particle_smoothed(
         kernel_arr.size,
         signals.shape[1],
         nthreads,
+        coord_scale,
+        sml_scale,
+        offset[0],
+        offset[1],
+        bounds,
     )
+
+    # Ensure coordinates have been centred
+    _validate_coordinate_extent(bounds, cent_coords, centre, warn_only=True)
 
     # Apply units if needs be
     if isinstance(signals, (unyt_quantity, unyt_array)):
@@ -1521,7 +1740,24 @@ def _generate_image_collection_generic(
     # Cartesian). Parametric emitters handle their own geometry via
     # their morphology and don't need this standardization.
     # NOTE: This does NOT modify the emitter's underlying data
-    if isinstance(emitter, Particles):
+    # (the smoothed backend converts the particles itself so there we only
+    # need the conversion factors, not converted copies)
+    centre = coord_scale = sml_scale = None
+    if (
+        isinstance(emitter, Particles)
+        and img_type == "smoothed"
+        and getattr(emitter, "name", None) != "Black Holes"
+    ):
+        resolution, fov, coord_scale, sml_scale = _get_imaging_unit_scales(
+            resolution=instrument.resolution,
+            fov=fov,
+            emitter=emitter,
+            cosmo=cosmo,
+        )
+        coords = emitter.coordinates
+        smls = emitter.smoothing_lengths
+        centre = emitter.centre.ndview
+    elif isinstance(emitter, Particles):
         needs_smoothing_lengths = img_type == "smoothed"
         resolution, fov, coords, smls = _standardize_imaging_units(
             resolution=instrument.resolution,
@@ -1581,6 +1817,9 @@ def _generate_image_collection_generic(
             kernel=kernel,
             kernel_threshold=kernel_threshold,
             nthreads=nthreads,
+            centre=centre,
+            coord_scale=coord_scale,
+            sml_scale=sml_scale,
         )
 
     elif img_type == "smoothed":
@@ -1683,7 +1922,24 @@ def _generate_line_map_collection_generic(
     # and emitter data are all in the same system (both angular or both
     # Cartesian). Parametric emitters handle their own geometry via
     # their morphology and don't need this standardization.
-    if isinstance(emitter, Particles):
+    # (the smoothed backend converts the particles itself so there we only
+    # need the conversion factors, not converted copies)
+    centre = coord_scale = sml_scale = None
+    if (
+        isinstance(emitter, Particles)
+        and img_type == "smoothed"
+        and getattr(emitter, "name", None) != "Black Holes"
+    ):
+        resolution, fov, coord_scale, sml_scale = _get_imaging_unit_scales(
+            resolution=instrument.resolution,
+            fov=fov,
+            emitter=emitter,
+            cosmo=cosmo,
+        )
+        coords = emitter.coordinates
+        smls = emitter.smoothing_lengths
+        centre = emitter.centre.ndview
+    elif isinstance(emitter, Particles):
         needs_smoothing_lengths = img_type == "smoothed"
         resolution, fov, coords, smls = _standardize_imaging_units(
             resolution=instrument.resolution,
@@ -1742,6 +1998,9 @@ def _generate_line_map_collection_generic(
             kernel=kernel,
             kernel_threshold=kernel_threshold,
             nthreads=nthreads,
+            centre=centre,
+            coord_scale=coord_scale,
+            sml_scale=sml_scale,
         )
 
     elif img_type == "smoothed":
