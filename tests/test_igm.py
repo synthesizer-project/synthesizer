@@ -227,3 +227,27 @@ def test_igm_transmission_cache(lam):
     np.testing.assert_allclose(
         scaled, Inoue14(scale_tau=2.0).get_transmission(3.0, lam)
     )
+
+
+def test_I14_lyman_continuum_regime_boundary(i14):
+    """A wavelength exactly on lam_l (1 + z2_laf) is not left unabsorbed.
+
+    893 * 5.82 is exactly 911.8 * (1 + 4.7) in double precision, where no
+    Lyman continuum LAF regime used to apply and the optical depth was 0.
+
+    Args:
+        i14 (Inoue14): The IGM model.
+    """
+    from unyt import angstrom, unyt_array
+
+    # A wavelength just below, on and just above the boundary
+    lam_vals = 893.0 * 5.82 * (1 + np.array([-1e-12, 0.0, 1e-12]))
+    lam_obs = unyt_array(lam_vals, angstrom)
+    assert lam_vals[1] == 911.8 * (1.0 + 4.7)
+
+    # The optical depth and the transmission barely change across it
+    tau = i14.tau_lc_laf(4.82, lam_obs)
+    np.testing.assert_allclose(tau, 0.5503, rtol=0, atol=1e-3)
+    np.testing.assert_allclose(
+        i14.get_transmission(4.82, lam_obs), 0.0780, rtol=0, atol=1e-4
+    )
