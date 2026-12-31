@@ -945,15 +945,29 @@ class TestSignalInAperture:
             img=arr * erg / s / Hz,
         )
 
-    def test_centre_can_be_integers_or_a_list(self, image):
-        """The aperture centre doesn't need to be an array of floats."""
-        # Get the signal with the centre as an array of floats
+    def test_bad_centres_raise(self, image):
+        """A centre the C++ can't read raises rather than crashing."""
+        # Integers, lists and the wrong number of elements are all no good
+        for cent in (np.array([5, 5]), [5.0, 5.0]):
+            with pytest.raises(TypeError):
+                image.get_signal_in_aperture(2 * kpc, cent)
+        with pytest.raises(ValueError):
+            image.get_signal_in_aperture(2 * kpc, np.array([5.0]))
+
+    def test_single_precision(self, image):
+        """Single precision images and centres are read as they are."""
+        # Get the signal with everything in double precision
         expected = image.get_signal_in_aperture(2 * kpc, np.array([5.0, 5.0]))
 
-        # Integers and lists should give the same answer
-        for cent in (np.array([5, 5]), [5.0, 5.0], (5, 5)):
-            signal = image.get_signal_in_aperture(2 * kpc, cent)
-            assert np.isclose(signal.value, expected.value)
+        # A single precision centre should give the same answer
+        cent = np.array([5.0, 5.0], dtype=np.float32)
+        signal = image.get_signal_in_aperture(2 * kpc, cent)
+        assert np.isclose(signal.value, expected.value)
+
+        # And so should a single precision image
+        image.arr = image.arr.astype(np.float32)
+        signal = image.get_signal_in_aperture(2 * kpc, cent)
+        assert np.isclose(signal.value, expected.value)
 
     def test_small_aperture_off_the_image(self, image):
         """A sub-pixel aperture off the image has no signal in it."""
@@ -969,8 +983,8 @@ class TestSignalInAperture:
 
     def test_bad_image_arrays_raise(self, image):
         """An image the C++ can't read raises rather than crashing."""
-        # Single precision images aren't supported
-        image.arr = image.arr.astype(np.float32)
+        # Integer images aren't supported
+        image.arr = image.arr.astype(np.int64)
         with pytest.raises(TypeError):
             image.get_signal_in_aperture(2 * kpc, np.array([5.5, 5.5]))
 

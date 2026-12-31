@@ -1111,10 +1111,6 @@ class Image(ImagingBase):
             max_pixel = np.unravel_index(self.arr.argmax(), self.arr.shape)
             aperture_cent = np.array(max_pixel) + 0.5
 
-        # The C++ needs the centre as an array of doubles (it could be a
-        # list or hold integers)
-        aperture_cent = np.asarray(aperture_cent, dtype=np.float64)
-
         from synthesizer.imaging.extensions.circular_aperture import (
             calculate_circular_overlap,
         )
