@@ -57,7 +57,10 @@ from synthesizer.emission_models.operations import (
 )
 from synthesizer.emission_models.parameters import VARIATION_TYPES
 from synthesizer.emission_models.transformers import DopplerBroadening
-from synthesizer.emission_models.utils import check_removed_overrides
+from synthesizer.emission_models.utils import (
+    check_removed_overrides,
+    get_emitter_scaling,
+)
 from synthesizer.emissions import LineCollection
 from synthesizer.emissions.utils import alias_to_line_id
 from synthesizer.synth_warnings import deprecated, warn
@@ -2433,25 +2436,9 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 continue
             to_scale = scale_from[label]
             if hasattr(emitter, scaler):
-                # Ok, the emitter has this scaler, get it
-                scaling = getattr(emitter, f"_{scaler}", None)
-                if scaling is None:
-                    scaling = getattr(emitter, scaler)
-
-                # Ensure we can actually multiply the spectra by it
-                if (
-                    np.ndim(scaling) == 1
-                    and to_scale.shape[0] != np.shape(scaling)[0]
-                ) or (
-                    np.ndim(scaling) == to_scale.ndim
-                    and np.shape(scaling) != to_scale.shape
-                ):
-                    raise exceptions.InconsistentArguments(
-                        f"Can't scale a spectra with shape "
-                        f"{to_scale.shape} by an array of "
-                        f"shape {np.shape(scaling)}. Did you mean to "
-                        "make particle spectra?"
-                    )
+                scaling = get_emitter_scaling(
+                    scaler, emitter, to_scale, this_model.per_particle
+                )
             elif scaler in spectra:
                 # Compute the scaling against another generated spectrum.
                 scaling = (
@@ -2774,7 +2761,14 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 elif hasattr(emitter, scaler):
                     # Each particle can have its own scaling, so scale the
                     # per particle lines and then integrate them again
-                    scaling = getattr(emitter, scaler)
+                    scaling = get_emitter_scaling(
+                        scaler,
+                        emitter,
+                        particle_lines[label]
+                        if this_model.per_particle
+                        else lines[label],
+                        this_model.per_particle,
+                    )
                     if this_model.per_particle:
                         particle_lines[label].scale(
                             scaling, inplace=True, nthreads=nthreads
