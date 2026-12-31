@@ -408,12 +408,9 @@ PyObject *make_spectral_cube(PyObject *self, PyObject *args) {
     return NULL;
 
   /* Get the array to report the extent of the positions in (if any). */
-  double *bounds = NULL;
-  if (np_bounds != NULL && np_bounds != Py_None) {
-    bounds = extract_data<double>((PyArrayObject *)np_bounds, "bounds");
-    if (bounds == NULL) {
-      return NULL;
-    }
+  double *bounds = get_bounds_array(np_bounds);
+  if (bounds == NULL && PyErr_Occurred()) {
+    return NULL;
   }
 
   /* Without rebinning the cube is on the spectra's wavelengths. */

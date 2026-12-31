@@ -16,6 +16,7 @@
 #include <vector>
 
 /* Local includes. */
+#include "../../extensions/property_funcs.h"
 #include "../../extensions/timers.h"
 #include "kernel_smoothing_funcs.h"
 
@@ -87,18 +88,27 @@ static inline bool kernel_pixels_in_tile(const image_particle<GeomReal> *part,
    * zero beyond its radius so these are all the pixels it can reach, any
    * more would just be wasted work). */
   const double reach = part->sml * threshold;
-  const int i_first = (int)floor((part->pos[0] - reach) / res);
-  const int i_last = (int)floor((part->pos[0] + reach) / res);
-  const int j_first = (int)floor((part->pos[1] - reach) / res);
-  const int j_last = (int)floor((part->pos[1] + reach) / res);
+  const double i_first = floor((part->pos[0] - reach) / res);
+  const double i_last = floor((part->pos[0] + reach) / res);
+  const double j_first = floor((part->pos[1] - reach) / res);
+  const double j_last = floor((part->pos[1] + reach) / res);
+
+  /* Does the kernel reach the tile at all? This is asked before the pixels
+   * become integers, a particle far enough off the image would overflow
+   * them (and a particle with a NaN position or smoothing length fails
+   * every comparison here, so it reaches nothing). */
+  if (!(i_last >= tile.i_min && i_first < tile.i_max && j_last >= tile.j_min &&
+        j_first < tile.j_max)) {
+    return false;
+  }
 
   /* Clip the kernel's pixels to the tile. */
-  i_lo = std::max(i_first, tile.i_min);
-  i_hi = std::min(i_last, tile.i_max - 1);
-  j_lo = std::max(j_first, tile.j_min);
-  j_hi = std::min(j_last, tile.j_max - 1);
+  i_lo = (int)std::max(i_first, (double)tile.i_min);
+  i_hi = (int)std::min(i_last, (double)(tile.i_max - 1));
+  j_lo = (int)std::max(j_first, (double)tile.j_min);
+  j_hi = (int)std::min(j_last, (double)(tile.j_max - 1));
 
-  return i_lo <= i_hi && j_lo <= j_hi;
+  return true;
 }
 
 /**
@@ -128,6 +138,22 @@ struct particle_geometry {
    * image. */
   double offset[2];
 };
+
+/**
+ * @brief Get the array the extent of the positions is reported in.
+ *
+ * @param np_bounds The array of 6 float64 Python gave us (NULL or None if
+ *                  it doesn't want the extent).
+ *
+ * @return The array, or NULL if there isn't one (or it isn't float64, in
+ *         which case a Python error is set).
+ */
+static inline double *get_bounds_array(PyObject *np_bounds) {
+  if (np_bounds == NULL || np_bounds == Py_None) {
+    return NULL;
+  }
+  return extract_data<double>((PyArrayObject *)np_bounds, "bounds");
+}
 
 /**
  * @brief Get a particle in the image's frame.

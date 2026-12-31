@@ -2602,17 +2602,22 @@ def test_smoothed_backend_threads_match_with_sorted_particles():
     pos = np.zeros((n, 3))
     pos[:, :2] = rng.normal(npix / 2, 20, (n, 2))
     sml = rng.lognormal(np.log(2), 1.2, n)
+
+    # A few particles that must not make it onto the image: ones so far
+    # away their pixels don't fit in an integer and ones with NaNs
+    pos[:4, 0] = (1e30, -1e30, np.nan, npix / 2)
+    sml[3] = np.nan
     signal = rng.uniform(0, 1, n)
     kernel = Kernel(name="quartic").get_kernel()
 
     # Make sure we really do have kernels smaller than a pixel and wider
     # than the image
-    assert sml.min() < 0.5 and sml.max() > npix / 2
+    assert np.nanmin(sml) < 0.5 and np.nanmax(sml) > npix / 2
 
     # The serial image is the reference
     args = (signal, sml, pos, kernel, 1.0, npix, npix, n, 1.0, kernel.size, 1)
     serial = make_img(*args, 1)
-    assert serial.sum() > 0
+    assert np.isfinite(serial).all() and serial.sum() > 0
 
     # Every thread count should give it back
     for nthreads in (2, 4, 8):
