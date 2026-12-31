@@ -50,9 +50,11 @@
  *
  * @param filter_index:    Position of this filter in the original filter list.
  * @param weights:         Pointer into the weight matrix row for this filter.
- * @param start:           First wavelength index with non-zero transmission.
- * @param end:             One-past-last wavelength index with non-zero
- *                         transmission.
+ * @param start:           First wavelength index of the filter's support (one
+ *                         sample below its first non-zero transmission).
+ * @param end:             One-past-last wavelength index of the filter's
+ *                         support (one sample above its last non-zero
+ *                         transmission).
  * @param inv_denominator: Precomputed 1.0 / denominator for this filter.
  */
 template <typename Real, typename OutT>
@@ -77,8 +79,10 @@ struct FilterWork {
  * @param weight_matrix:    2D array of filter transmission weights,
  *                          shape (nfilters, wavelength_count).
  * @param denominators:     1D array of precomputed filter denominators.
- * @param starts:           1D array of first non-zero indices per filter.
- * @param ends:             1D array of one-past-last non-zero indices.
+ * @param starts:           1D array of first support indices per filter (one
+ *                          sample below the first non-zero transmission).
+ * @param ends:             1D array of one-past-last support indices (one
+ *                          sample above the last non-zero transmission).
  * @param wavelength_count: Number of wavelength/frequency samples.
  * @param nfilters:         Total number of filters.
  *
@@ -165,7 +169,7 @@ static OutT *compute_photometry_trapz_serial(
     for (const FilterWork<Real, OutT> &work : filter_work) {
 
       /* Accumulate the trapezoidal quadrature numerator over the
-       * filter's non-zero support range [start, end). */
+       * filter's support range [start, end). */
       OutT numerator = static_cast<OutT>(0.0);
       for (npy_int64 wavelength = work.start; wavelength < work.end - 1;
            ++wavelength) {
@@ -336,7 +340,7 @@ static OutT *compute_photometry_trapz_parallel(
     const Real *spectrum = &spectra_values[entry * wavelength_count];
 
     /* Accumulate the trapezoidal quadrature numerator over the
-     * filter's non-zero support range [start, end). */
+     * filter's support range [start, end). */
     OutT numerator = static_cast<OutT>(0.0);
     for (npy_int64 wavelength = work.start; wavelength < work.end - 1;
          ++wavelength) {
