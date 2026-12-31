@@ -1262,6 +1262,53 @@ class TestFilterCollectionBatching:
         )
         np.testing.assert_allclose(batched, expected, rtol=2e-4, atol=1e-8)
 
+    @pytest.mark.parametrize("nlam", [40, 41])
+    @pytest.mark.parametrize("nthreads", [1, 2])
+    def test_apply_filters_simps_matches_individual(self, nlam, nthreads):
+        """Batched Simpson photometry should match per-filter results.
+
+        Simpson's rule depends on the width of each interval, so the grid is
+        log spaced. The filters are non-zero on every sample so both paths
+        integrate the same range, with and without a trapezium tail.
+
+        Args:
+            nlam (int):
+                The number of wavelength samples.
+            nthreads (int):
+                The number of threads to integrate with.
+        """
+        # Define a log spaced grid and filters covering all of it
+        lam_vals = np.geomspace(1000.0, 20000.0, nlam)
+        lam = unyt_array(lam_vals, "angstrom")
+        fc = FilterCollection(
+            generic_dict={
+                "generic/rising": np.linspace(0.4, 1.0, nlam),
+                "generic/falling": np.linspace(1.0, 0.2, nlam),
+            },
+            new_lam=lam,
+        )
+
+        # Make spectra with structure on every sample
+        rng = np.random.default_rng(42)
+        spectra = rng.uniform(0.1, 100.0, (3, nlam))
+
+        # Apply every filter in a single batched call
+        batched = fc.apply_filters(
+            spectra,
+            lam=lam_vals,
+            nthreads=nthreads,
+            integration_method="simps",
+        )
+
+        # Compare to each filter applied on its own
+        for i, code in enumerate(fc.filter_codes):
+            single = fc.filters[code].apply_filter(
+                spectra,
+                lam=lam,
+                integration_method="simps",
+            )
+            np.testing.assert_allclose(batched[i], single, rtol=1e-12)
+
     def test_prepare_for_grid_populates_batched_cache(self, lam_linear):
         """Preparing grid should cache batched weights and denominators."""
         tophat_dict = {

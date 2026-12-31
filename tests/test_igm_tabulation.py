@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from unyt import angstrom
+from unyt import angstrom, unyt_array
 
 from synthesizer import exceptions
 from synthesizer.emission_models.attenuation import Asada25, Inoue14, Madau96
@@ -244,3 +244,33 @@ def test_madau96_cut_one_sample_into_the_table():
         rtol=0,
         atol=2e-3,
     )
+
+
+@pytest.mark.parametrize("cls", [Inoue14, Asada25], ids=lambda c: c.__name__)
+def test_node_on_regime_boundary(cls):
+    """A table node exactly on a regime boundary doesn't spoil its cells.
+
+    893 A observed from the node at z = 4.82 is exactly on the boundary of
+    the Lyman continuum regimes at 911.8 * (1 + 4.7) A. An optical depth
+    missing there is inherited by every redshift between the neighbouring
+    nodes.
+
+    Args:
+        cls (type): The IGM model.
+    """
+    lam_vals = np.array([500.0, 893.0, 1000.0])
+    lam = unyt_array(lam_vals, angstrom)
+    igm = cls().tabulate(lam, z_max=5.0)
+
+    # Make sure a node really is on the boundary
+    assert 893.0 * (1.0 + igm._tables.z_grid[241]) == 911.8 * (1.0 + 4.7)
+
+    # Either side of the node the table agrees with the exact model
+    for z in (4.81, 4.82, 4.83):
+        lam_obs = unyt_array(lam_vals * (1 + z), angstrom)
+        np.testing.assert_allclose(
+            igm.get_transmission(z, lam_obs),
+            _exact(igm, z, lam_obs),
+            rtol=0,
+            atol=2e-3,
+        )

@@ -36,6 +36,7 @@
 
 /* Local includes */
 #include "cpp_to_python.h"
+#include "integration.h"
 #include "property_funcs.h"
 #include "python_to_cpp.h"
 
@@ -49,9 +50,11 @@
  *
  * @param filter_index:    Position of this filter in the original filter list.
  * @param weights:         Pointer into the weight matrix row for this filter.
- * @param start:           First wavelength index with non-zero transmission.
- * @param end:             One-past-last wavelength index with non-zero
- *                         transmission.
+ * @param start:           First wavelength index of the filter's support (one
+ *                         sample below its first non-zero transmission).
+ * @param end:             One-past-last wavelength index of the filter's
+ *                         support (one sample above its last non-zero
+ *                         transmission).
  * @param inv_denominator: Precomputed 1.0 / denominator for this filter.
  */
 template <typename Real, typename OutT>
@@ -76,8 +79,10 @@ struct FilterWork {
  * @param weight_matrix:    2D array of filter transmission weights,
  *                          shape (nfilters, wavelength_count).
  * @param denominators:     1D array of precomputed filter denominators.
- * @param starts:           1D array of first non-zero indices per filter.
- * @param ends:             1D array of one-past-last non-zero indices.
+ * @param starts:           1D array of first support indices per filter (one
+ *                          sample below the first non-zero transmission).
+ * @param ends:             1D array of one-past-last support indices (one
+ *                          sample above the last non-zero transmission).
  * @param wavelength_count: Number of wavelength/frequency samples.
  * @param nfilters:         Total number of filters.
  *
@@ -164,7 +169,7 @@ static OutT *compute_photometry_trapz_serial(
     for (const FilterWork<Real, OutT> &work : filter_work) {
 
       /* Accumulate the trapezoidal quadrature numerator over the
-       * filter's non-zero support range [start, end). */
+       * filter's support range [start, end). */
       OutT numerator = static_cast<OutT>(0.0);
       for (npy_int64 wavelength = work.start; wavelength < work.end - 1;
            ++wavelength) {
@@ -246,14 +251,14 @@ static OutT *compute_photometry_simps_serial(
       for (npy_int64 pair_index = 0; pair_index < npairs; ++pair_index) {
         const npy_int64 k = work.start + 2 * pair_index;
         numerator +=
-            static_cast<OutT>(x_values[k + 2] - x_values[k]) *
-            (static_cast<OutT>(spectrum[k]) *
-                 static_cast<OutT>(work.weights[k]) +
-             static_cast<OutT>(4.0) * static_cast<OutT>(spectrum[k + 1]) *
-                 static_cast<OutT>(work.weights[k + 1]) +
-             static_cast<OutT>(spectrum[k + 2]) *
-                 static_cast<OutT>(work.weights[k + 2])) /
-            static_cast<OutT>(6.0);
+            simps_pair(static_cast<OutT>(x_values[k + 1] - x_values[k]),
+                       static_cast<OutT>(x_values[k + 2] - x_values[k + 1]),
+                       static_cast<OutT>(spectrum[k]) *
+                           static_cast<OutT>(work.weights[k]),
+                       static_cast<OutT>(spectrum[k + 1]) *
+                           static_cast<OutT>(work.weights[k + 1]),
+                       static_cast<OutT>(spectrum[k + 2]) *
+                           static_cast<OutT>(work.weights[k + 2]));
       }
 
       /* If there is a leftover interval, add a trapezoidal step. */
@@ -335,7 +340,7 @@ static OutT *compute_photometry_trapz_parallel(
     const Real *spectrum = &spectra_values[entry * wavelength_count];
 
     /* Accumulate the trapezoidal quadrature numerator over the
-     * filter's non-zero support range [start, end). */
+     * filter's support range [start, end). */
     OutT numerator = static_cast<OutT>(0.0);
     for (npy_int64 wavelength = work.start; wavelength < work.end - 1;
          ++wavelength) {
@@ -424,15 +429,14 @@ static OutT *compute_photometry_simps_parallel(
     OutT numerator = static_cast<OutT>(0.0);
     for (npy_int64 pair_index = 0; pair_index < npairs; ++pair_index) {
       const npy_int64 k = work.start + 2 * pair_index;
-      numerator +=
-          static_cast<OutT>(x_values[k + 2] - x_values[k]) *
-          (static_cast<OutT>(spectrum[k]) *
-               static_cast<OutT>(work.weights[k]) +
-           static_cast<OutT>(4.0) * static_cast<OutT>(spectrum[k + 1]) *
-               static_cast<OutT>(work.weights[k + 1]) +
-           static_cast<OutT>(spectrum[k + 2]) *
-               static_cast<OutT>(work.weights[k + 2])) /
-          static_cast<OutT>(6.0);
+      numerator += simps_pair(
+          static_cast<OutT>(x_values[k + 1] - x_values[k]),
+          static_cast<OutT>(x_values[k + 2] - x_values[k + 1]),
+          static_cast<OutT>(spectrum[k]) * static_cast<OutT>(work.weights[k]),
+          static_cast<OutT>(spectrum[k + 1]) *
+              static_cast<OutT>(work.weights[k + 1]),
+          static_cast<OutT>(spectrum[k + 2]) *
+              static_cast<OutT>(work.weights[k + 2]));
     }
 
     /* If there is a leftover interval, add a trapezoidal step. */

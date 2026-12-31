@@ -908,7 +908,7 @@ class Inoue14(IGMBase):
                 - 0.2496 * (lam_obs[cond0 & ~cond1] / lam_l) ** 2.1
             )
         else:
-            cond1 = lam_obs > lam_l * (1.0 + z2_laf)
+            cond1 = lam_obs >= lam_l * (1.0 + z2_laf)
             cond2 = (lam_obs >= lam_l * (1.0 + z1_laf)) & (
                 lam_obs < lam_l * (1.0 + z2_laf)
             )
@@ -1429,7 +1429,7 @@ class Asada25(IGMBase):
                 - 0.2496 * (lam_obs[cond0 & ~cond1] / lam_l) ** 2.1
             )
         else:
-            cond1 = lam_obs > lam_l * (1.0 + z2_laf)
+            cond1 = lam_obs >= lam_l * (1.0 + z2_laf)
             cond2 = (lam_obs >= lam_l * (1.0 + z1_laf)) & (
                 lam_obs < lam_l * (1.0 + z2_laf)
             )

@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from unyt import Hz, angstrom, c, erg, nJy, s
+from unyt import Hz, angstrom, c, erg, nJy, s, unyt_array
 
 from synthesizer import exceptions
 from synthesizer.instruments import FilterCollection
@@ -261,6 +261,99 @@ def test_apply_filters_casts_lam_nu_to_input_dtype():
     )
     assert result.dtype == np.float32
     assert result.shape == (3, 2)
+
+
+# The sample ranges with non-zero transmission in the filter edge tests, as
+# (first, one past last) indices on a grid with _EDGE_NLAM samples
+_EDGE_NLAM = 12
+_EDGE_SUPPORTS = {
+    "interior": (4, 7),
+    "interior_odd_start": (3, 8),
+    "touches_first": (0, 3),
+    "touches_last": (_EDGE_NLAM - 3, _EDGE_NLAM),
+    "whole_grid": (0, _EDGE_NLAM),
+    "single": (5, 6),
+    "single_first": (0, 1),
+    "single_last": (_EDGE_NLAM - 1, _EDGE_NLAM),
+}
+
+
+def _make_edge_filters():
+    """Create filters whose transmission is non-zero on known samples.
+
+    Returns:
+        tuple:
+            The FilterCollection (one filter per entry of _EDGE_SUPPORTS),
+            the wavelength grid (unyt_array, angstrom) and the frequency grid
+            (ndarray, in Hz).
+    """
+    # Define a coarse grid so the intervals either side of a filter's
+    # non-zero samples carry a large share of the integral
+    lam_vals = np.linspace(1000.0, 2000.0, _EDGE_NLAM)
+    lam = unyt_array(lam_vals, "angstrom")
+
+    # The matching frequency grid in Hz (the speed of light in angstrom/s)
+    nu = 2.99792458e18 / lam_vals
+
+    # Build a transmission curve per support with a slope across it so the
+    # curves aren't symmetric
+    generic_dict = {}
+    for name, (first, last) in _EDGE_SUPPORTS.items():
+        transmission = np.zeros(_EDGE_NLAM)
+        transmission[first:last] = np.linspace(0.4, 1.0, _EDGE_NLAM)[
+            first:last
+        ]
+        generic_dict[f"generic/{name}"] = transmission
+
+    return FilterCollection(generic_dict=generic_dict, new_lam=lam), lam, nu
+
+
+@pytest.mark.parametrize("shape", [(), (4,), (2, 3)])
+@pytest.mark.parametrize("nthreads", [1, 2])
+def test_apply_filters_matches_apply_filter_at_filter_edges(shape, nthreads):
+    """Batched photometry should include the intervals at a filter's edges.
+
+    The transmission rises from zero over the interval before a filter's
+    first non-zero sample and falls to zero over the interval after its last.
+    Both intervals belong in the integral, so the batched path must equal
+    Filter.apply_filter and a plain trapezium over the whole grid.
+
+    Args:
+        shape (tuple):
+            The leading shape of the spectra array.
+        nthreads (int):
+            The number of threads to integrate with.
+    """
+    filters, _, nu = _make_edge_filters()
+
+    # Make spectra with structure on every sample so a dropped interval
+    # changes the result
+    rng = np.random.default_rng(42)
+    spectra = rng.uniform(0.1, 100.0, shape + (_EDGE_NLAM,))
+
+    # Apply every filter in a single batched call
+    batched = filters.apply_filters(
+        spectra,
+        nu=nu,
+        nthreads=nthreads,
+        integration_method="trapz",
+    )
+
+    for i, code in enumerate(filters.filter_codes):
+        # Compare to the same filter applied on its own
+        single = filters.filters[code].apply_filter(
+            spectra,
+            nu=unyt_array(nu, "Hz"),
+            integration_method="trapz",
+        )
+        np.testing.assert_allclose(batched[i], single, rtol=1e-12)
+
+        # Compare to a plain trapezium over the whole grid
+        weights = filters.filters[code].t / nu
+        expected = np.trapezoid(spectra * weights, nu) / np.trapezoid(
+            weights, nu
+        )
+        np.testing.assert_allclose(batched[i], expected, rtol=1e-12)
 
 
 def test_photometry_collection_addition():
