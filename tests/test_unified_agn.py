@@ -444,3 +444,78 @@ class TestUnifiedAGN:
         assert spectra is not None
         assert model.label in black_holes.spectra
         assert black_holes.spectra[model.label].shape[-1] == len(model.lam)
+
+
+class TestScaleBy:
+    """Tests for the scaling of the torus by the torus fraction."""
+
+    LINE_IDS = ("H 1 6562.80A", "O 3 5006.84A")
+
+    @pytest.fixture(scope="class")
+    def agn_grids(self):
+        """Get the narrow and broad line region grids."""
+        return Grid("test_grid_agn-nlr.hdf5"), Grid("test_grid_agn-blr.hdf5")
+
+    def _get_torus(self, agn_grids, theta_torus, per_particle):
+        """Get the torus emission of three otherwise identical black holes.
+
+        Args:
+            agn_grids (tuple of Grid):
+                The narrow and broad line region grids.
+            theta_torus (float/list of float):
+                The torus angle of each black hole in degrees.
+            per_particle (bool):
+                Whether to get the emission of each black hole.
+
+        Returns:
+            list of tuple:
+                The emission of each black hole (None unless per particle)
+                and their sum, for the spectra and then the line continua.
+        """
+        black_holes = BlackHoles(
+            masses=np.full(3, 1e8) * Msun,
+            accretion_rates_eddington=np.full(3, 0.1),
+            inclinations=np.zeros(3) * deg,
+            metallicities=np.full(3, 0.01),
+            theta_torus=np.array(theta_torus) * deg,
+        )
+        model = UnifiedAGN(
+            *agn_grids,
+            torus_emission_model=Greybody(temperature=1000 * K, emissivity=2),
+        )
+        model.set_per_particle(per_particle)
+        black_holes.get_spectra(model)
+        black_holes.get_lines(self.LINE_IDS, model)
+        spectra, lines = (
+            black_holes.particle_spectra,
+            black_holes.particle_lines,
+        )
+        return [
+            (
+                spectra["torus"].lnu.ndview if per_particle else None,
+                black_holes.spectra["torus"].lnu.ndview,
+            ),
+            (
+                lines["torus"].continuum.ndview if per_particle else None,
+                black_holes.lines["torus"].continuum.ndview,
+            ),
+        ]
+
+    @pytest.mark.parametrize("per_particle", [True, False])
+    def test_shared_scaling(self, agn_grids, per_particle):
+        """Spectra and lines are both scaled by the torus fraction."""
+        narrow = self._get_torus(agn_grids, 9.0, per_particle)
+        wide = self._get_torus(agn_grids, 18.0, per_particle)
+        for (_, first), (_, second) in zip(narrow, wide):
+            assert np.any(first > 0)
+            np.testing.assert_allclose(second, 2 * first)
+
+    def test_scaling_per_black_hole(self, agn_grids):
+        """Each black hole's torus is scaled by its own torus fraction."""
+        same = self._get_torus(agn_grids, [9.0, 9.0, 9.0], True)
+        different = self._get_torus(agn_grids, [9.0, 18.0, 27.0], True)
+        for (first, _), (second, summed) in zip(same, different):
+            assert np.any(first > 0)
+            for i in range(3):
+                np.testing.assert_allclose(second[i], (i + 1) * first[i])
+            np.testing.assert_allclose(second.sum(axis=0), summed)
