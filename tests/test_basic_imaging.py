@@ -6,6 +6,7 @@ spectral cubes, and image collections, ensuring that the imaging
 functionality works as expected with various inputs and configurations.
 """
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 from unyt import (
@@ -317,6 +318,48 @@ class TestImageBasics:
         )
         assert np.array_equal(img.arr, data.value)
         assert img.units == data.units
+
+
+class TestPlottingLeavesImagesAlone:
+    """Test plotting an image doesn't change the image."""
+
+    def test_plot_unknown_pleasures_leaves_image_alone(self):
+        """Test plot_unknown_pleasures doesn't normalise the image."""
+        arr = np.arange(1, 10001, dtype=np.float64).reshape(100, 100)
+        img = Image(resolution=1 * kpc, fov=100 * kpc, img=arr * erg / s / Hz)
+        expected = img.arr.copy()
+
+        # Plot the image and make sure nothing happened to it
+        fig, _ = img.plot_unknown_pleasures()
+        plt.close(fig)
+        np.testing.assert_array_equal(img.arr, expected)
+
+    def test_plot_rgb_image_leaves_rgb_image_alone(self):
+        """Test plot_rgb_image doesn't clip the stored RGB image."""
+        res, fov = 1 * kpc, 4 * kpc
+        arr = np.arange(16, dtype=np.float64).reshape(4, 4)
+        collection = ImageCollection(
+            res,
+            fov,
+            imgs={
+                "red": Image(res, fov, img=arr),
+                "green": Image(res, fov, img=arr),
+                "blue": Image(res, fov, img=arr),
+            },
+        )
+        collection.make_rgb_image({"R": "red", "G": "green", "B": "blue"})
+        expected = collection.rgb_img.copy()
+
+        # Plot with a normalisation that clips the image
+        fig, _, plotted = collection.plot_rgb_image(vmin=2.0, vmax=5.0)
+        plt.close(fig)
+
+        # What we plotted is clipped and normalised...
+        assert plotted.min() == 0.0
+        assert plotted.max() == 1.0
+
+        # ... but the stored image is as it was made
+        np.testing.assert_array_equal(collection.rgb_img, expected)
 
 
 class TestCorrelatedNoiseCore:
