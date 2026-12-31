@@ -506,6 +506,40 @@ class TestGridLines:
         assert len(lines_general_full.line_ids) == len(lines_full.line_ids)
         assert len(lines_general_point.line_ids) == len(lines_point.line_ids)
 
+    def test_get_lines_cannot_change_grid(self, test_grid):
+        """Test lines taken from a grid can't change the grid in place."""
+        if not test_grid.has_lines:
+            pytest.skip("Grid has no lines")
+
+        # Keep hold of what the grid started with
+        expected = test_grid.line_lums["nebular"].value.copy()
+
+        # Lines at a grid point and on the whole grid share the grid's
+        # arrays, so neither can be scaled in place
+        grid_point = tuple(0 for _ in range(test_grid.naxes))
+        for lines in (
+            test_grid.get_lines(grid_point),
+            test_grid.get_lines(),
+        ):
+            assert np.shares_memory(
+                lines._luminosity, test_grid.line_lums["nebular"]
+            )
+            with pytest.raises(exceptions.InconsistentArguments):
+                lines.scale(3, inplace=True)
+
+            # But we can still get scaled lines of our own
+            scaled = lines.scale(3)
+            np.testing.assert_allclose(
+                scaled._luminosity, 3 * lines._luminosity
+            )
+
+        # The grid is untouched and can still be written to
+        np.testing.assert_array_equal(
+            test_grid.line_lums["nebular"].value, expected
+        )
+        assert test_grid.line_lums["nebular"].flags.writeable
+        assert test_grid.line_conts["nebular"].flags.writeable
+
 
 class TestGridReductionMethods:
     """Tests for the new grid reduction methods."""
