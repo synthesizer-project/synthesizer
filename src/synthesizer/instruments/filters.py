@@ -578,6 +578,13 @@ class FilterCollection:
         filtercollection1 + filtercollection2 or filtercollection + filter
         syntax.
 
+        NOTE: the filters are added to this FilterCollection in place and
+        it is this FilterCollection that is returned. The Filter objects are
+        shared with other_filters rather than copied, so anything done to
+        them here (e.g. resampling onto a new wavelength array) is also seen
+        by other_filters. A filter we already hold is replaced by the one
+        with the same filter code in other_filters.
+
         Args:
             other_filters (obj, FilterCollection, Filter):
                 The other FilterCollection or Filter to be added to self.
@@ -591,16 +598,20 @@ class FilterCollection:
         if isinstance(other_filters, FilterCollection):
             # Loop over the filters in other_filters
             for key in other_filters.filters:
-                # Store the filter and its code
+                # Store the filter and its code (if we already have this
+                # filter we don't want its code listed twice)
+                if key not in self.filters:
+                    self.filter_codes.append(
+                        other_filters.filters[key].filter_code
+                    )
                 self.filters[key] = other_filters.filters[key]
-                self.filter_codes.append(
-                    other_filters.filters[key].filter_code
-                )
 
         elif isinstance(other_filters, Filter):
-            # Store the filter and its code
+            # Store the filter and its code (if we already have this filter
+            # we don't want its code listed twice)
+            if other_filters.filter_code not in self.filters:
+                self.filter_codes.append(other_filters.filter_code)
             self.filters[other_filters.filter_code] = other_filters
-            self.filter_codes.append(other_filters.filter_code)
 
         else:
             raise exceptions.InconsistentAddition(

@@ -1103,23 +1103,23 @@ class ImageCollection(ImagingBase):
                 for f in rgb_filters[rgb]:
                     weights[f] = 1.0
 
-        # Ensure weights sum to 1.0
-        for rgb in rgb_filters:
-            w_sum = 0
-            for f in rgb_filters[rgb]:
-                w_sum += weights[f]
-            for f in rgb_filters[rgb]:
-                weights[f] /= w_sum
-
         # Set up the rgb image
         rgb_img = np.zeros((self.npix[0], self.npix[1], 3), dtype=np.float64)
 
         # Loop over each filter calcualting the RGB channels
         for rgb in rgb_filters:
             rgb_ind = channel_inds[rgb.upper()]
+
+            # Ensure the weights in this channel sum to 1.0 (a filter can be
+            # in more than one channel so we normalise each channel on its
+            # own rather than changing the weights themselves)
+            w_sum = 0
+            for f in rgb_filters[rgb]:
+                w_sum += weights[f]
+
             for f in rgb_filters[rgb]:
                 rgb_img[:, :, rgb_ind] += scaling_func(
-                    weights[f] * self.imgs[f].arr
+                    weights[f] / w_sum * self.imgs[f].arr
                 )
 
         self.rgb_img = rgb_img
@@ -1164,11 +1164,13 @@ class ImageCollection(ImagingBase):
         if vmax is None:
             vmax = np.max(self.rgb_img)
 
-        # Clip the image to the normalisation range
-        self.rgb_img = np.clip(self.rgb_img, vmin, vmax)
+        # Clip the image to the normalisation range (this gives us an array
+        # of our own to plot, the stored RGB image is left as it was made)
+        rgb_img = np.clip(self.rgb_img, vmin, vmax)
 
         # Normalise the image to the range 0-1
-        rgb_img = (self.rgb_img - vmin) / (vmax - vmin)
+        rgb_img -= vmin
+        rgb_img /= vmax - vmin
 
         fig = plt.figure()
         ax = fig.add_subplot(111)

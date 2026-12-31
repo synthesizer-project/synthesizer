@@ -787,6 +787,11 @@ def convert_in_place(arr, unit):
     reference to it stays consistent. Read-only arrays can't be converted in
     place, so these (and only these) are copied.
 
+    NOTE: a view of another array with units (e.g. a slice or a row) shares
+    its values with that array but not its units. Converting the view
+    rewrites the values they share while the parent keeps its old units, so
+    don't reuse the parent once a view of it has been converted.
+
     Args:
         arr (unyt_array/unyt_quantity):
             The array to convert.

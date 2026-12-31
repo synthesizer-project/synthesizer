@@ -999,12 +999,11 @@ class Image(ImagingBase):
             title (str):
                 The title to add to the image. If None no title is added.
         """
-        # Extract data
-        data = self.arr
-
-        # Normalise to the maximum and take the log10
-        data /= np.max(data)
-        data = np.log10(data)
+        # Take the log10 and normalise to the maximum (the log gives us an
+        # array of our own to work on, we don't want to change the image
+        # itself)
+        data = np.log10(self.arr)
+        data -= np.max(data)
 
         # Set any -np.inf values to zero (once renormalised)
         data[data == -np.inf] = -np.log10(contrast)

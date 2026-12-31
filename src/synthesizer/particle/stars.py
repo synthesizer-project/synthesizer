@@ -277,7 +277,8 @@ class Stars(Particles, StarsComponent):
                 The centre of the star particle. Can be defined in
                 a number of way (e.g. centre of mass)
             metallicity_floor (float):
-                The minimum metallicity allowed in the simulation.
+                The minimum metallicity allowed in the simulation. This is
+                applied to the metallicities array passed in, in place.
             fesc (np.ndarray of float):
                 The escape fraction of each stellar particle, i.e. the
                 fraction of incident photons that escape the galaxy
