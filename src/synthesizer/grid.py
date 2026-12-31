@@ -2984,7 +2984,8 @@ class Template:
             lam (unyt_array):
                 Wavelength array.
             lnu (unyt_array):
-                Luminosity array.
+                Luminosity array. This is normalised by its bolometric
+                luminosity in place (unless unify_with_grid resamples it).
             unify_with_grid (Grid):
                 A grid object to unify the template with. This will ensure
                 the template has the same wavelength array as the grid.

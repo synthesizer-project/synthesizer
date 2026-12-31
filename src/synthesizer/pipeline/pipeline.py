@@ -1523,9 +1523,15 @@ class Pipeline:
         useful if you have already loaded the galaxies and want to add them to
         the Pipeline object.
 
+        NOTE: the list is held by reference and run pops each galaxy off it
+        as it goes, so a galaxy's memory can be freed as soon as it has been
+        processed. The list will be empty once the Pipeline has run. Calling
+        this again replaces any galaxies added before.
+
         Args:
             galaxies (list):
-                A list of Galaxy objects to add to the Pipeline.
+                A list of Galaxy objects to add to the Pipeline. This list
+                is emptied by run.
         """
         start = time.perf_counter()
 
