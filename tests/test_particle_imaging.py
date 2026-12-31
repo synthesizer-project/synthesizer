@@ -437,6 +437,32 @@ class TestImageCollection:
         with pytest.raises(InconsistentArguments, match="Duplicate"):
             collection.make_rgb_image({"R": ["a"], "r": ["b"]})
 
+    def test_make_rgb_image_filter_in_two_channels(self):
+        """Test a filter shared by two channels is weighted in each."""
+        res, fov = 1 * kpc, 4 * kpc
+        collection = ImageCollection(
+            res,
+            fov,
+            imgs={
+                "a": Image(res, fov, img=np.full((4, 4), 1.0)),
+                "b": Image(res, fov, img=np.full((4, 4), 3.0)),
+                "c": Image(res, fov, img=np.full((4, 4), 5.0)),
+            },
+        )
+        rgb_filters = {"R": ["a", "b"], "G": ["a"], "B": ["c"]}
+
+        # Each channel is the weighted mean of its own filters, with or
+        # without the (equal) weights being passed
+        weights = {"a": 1.0, "b": 1.0, "c": 1.0}
+        for rgb_img in (
+            collection.make_rgb_image(rgb_filters),
+            collection.make_rgb_image(rgb_filters, weights=weights),
+        ):
+            np.testing.assert_allclose(rgb_img[0, 0], [2.0, 1.0, 5.0])
+
+        # The weights we passed are the ones we get back
+        assert weights == {"a": 1.0, "b": 1.0, "c": 1.0}
+
 
 class TestSpectralCube:
     """Test SpectralCube functionality."""

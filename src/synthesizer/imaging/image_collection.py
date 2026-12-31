@@ -1103,23 +1103,23 @@ class ImageCollection(ImagingBase):
                 for f in rgb_filters[rgb]:
                     weights[f] = 1.0
 
-        # Ensure weights sum to 1.0
-        for rgb in rgb_filters:
-            w_sum = 0
-            for f in rgb_filters[rgb]:
-                w_sum += weights[f]
-            for f in rgb_filters[rgb]:
-                weights[f] /= w_sum
-
         # Set up the rgb image
         rgb_img = np.zeros((self.npix[0], self.npix[1], 3), dtype=np.float64)
 
         # Loop over each filter calcualting the RGB channels
         for rgb in rgb_filters:
             rgb_ind = channel_inds[rgb.upper()]
+
+            # Ensure the weights in this channel sum to 1.0 (a filter can be
+            # in more than one channel so we normalise each channel on its
+            # own rather than changing the weights themselves)
+            w_sum = 0
+            for f in rgb_filters[rgb]:
+                w_sum += weights[f]
+
             for f in rgb_filters[rgb]:
                 rgb_img[:, :, rgb_ind] += scaling_func(
-                    weights[f] * self.imgs[f].arr
+                    weights[f] / w_sum * self.imgs[f].arr
                 )
 
         self.rgb_img = rgb_img
