@@ -930,3 +930,51 @@ class TestNoiseFromSNR:
         expected_std = (10.0 / 5) / np.sqrt(n_pix)
 
         assert np.isclose(np.std(noisy.noise_arr), expected_std, rtol=0.01)
+
+
+class TestSignalInAperture:
+    """Tests for the inputs to Image.get_signal_in_aperture."""
+
+    @pytest.fixture
+    def image(self):
+        """Return a small image with a different value in every pixel."""
+        arr = np.arange(100, dtype=np.float64).reshape(10, 10)
+        return Image(
+            resolution=1 * kpc,
+            fov=10 * kpc,
+            img=arr * erg / s / Hz,
+        )
+
+    def test_centre_can_be_integers_or_a_list(self, image):
+        """The aperture centre doesn't need to be an array of floats."""
+        # Get the signal with the centre as an array of floats
+        expected = image.get_signal_in_aperture(2 * kpc, np.array([5.0, 5.0]))
+
+        # Integers and lists should give the same answer
+        for cent in (np.array([5, 5]), [5.0, 5.0], (5, 5)):
+            signal = image.get_signal_in_aperture(2 * kpc, cent)
+            assert np.isclose(signal.value, expected.value)
+
+    def test_small_aperture_off_the_image(self, image):
+        """A sub-pixel aperture off the image has no signal in it."""
+        signal = image.get_signal_in_aperture(
+            0.3 * kpc, np.array([50.5, 50.5])
+        )
+        assert signal.value == 0.0
+
+    def test_small_aperture_on_the_image(self, image):
+        """A sub-pixel aperture gets its share of the pixel it sits in."""
+        signal = image.get_signal_in_aperture(0.3 * kpc, np.array([5.5, 5.5]))
+        assert np.isclose(signal.value, np.pi * 0.3**2 * image.arr[5, 5])
+
+    def test_bad_image_arrays_raise(self, image):
+        """An image the C++ can't read raises rather than crashing."""
+        # Single precision images aren't supported
+        image.arr = image.arr.astype(np.float32)
+        with pytest.raises(TypeError):
+            image.get_signal_in_aperture(2 * kpc, np.array([5.5, 5.5]))
+
+        # And neither are non-contiguous images
+        image.arr = np.zeros((10, 20), dtype=np.float64)[:, ::2]
+        with pytest.raises(ValueError):
+            image.get_signal_in_aperture(2 * kpc, np.array([5.5, 5.5]))

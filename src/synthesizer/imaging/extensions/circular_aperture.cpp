@@ -381,14 +381,26 @@ static PyObject *calculate_circular_overlap(PyObject *self, PyObject *args) {
   const double *img = extract_data<double>(np_img, "img");
   const double *cent = extract_data<double>(np_cent, "cent");
 
+  /* Did we get what we need? (if not the error has already been set) */
+  if (img == NULL || cent == NULL) {
+    return NULL;
+  }
+
   /* Is the aperture smaller than a pixel? */
   if (r < 0.5 * res) {
-    /* Compute the areas. */
-    const double app_area = M_PI * r * r;
-    const double pix_area = res * res;
+    /* Which pixel is the aperture in? */
+    const int i = (int)floor(cent[0]);
+    const int j = (int)floor(cent[1]);
 
-    /* Compute the signal based on the fractional area of the aperture. */
-    signal = app_area / pix_area * img[(int)cent[0] * ny + (int)cent[1]];
+    /* Nothing to do if the aperture is off the image */
+    if (i >= 0 && i < nx && j >= 0 && j < ny) {
+      /* Compute the areas. */
+      const double app_area = M_PI * r * r;
+      const double pix_area = res * res;
+
+      /* Compute the signal based on the fractional area of the aperture. */
+      signal = app_area / pix_area * img[i * ny + j];
+    }
   }
 
   /* Calculate the signal inside the aperture. */
