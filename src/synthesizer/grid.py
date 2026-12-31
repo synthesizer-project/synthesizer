@@ -3000,7 +3000,11 @@ class Template:
             lam (unyt_array):
                 Wavelength array.
             lnu (unyt_array):
-                Luminosity array.
+                Luminosity array. This is converted to erg/s/Hz and
+                normalised by its bolometric luminosity in place. With
+                unify_with_grid the resampled copy is normalised instead, so
+                only the unit conversion touches the input. A read-only
+                array that needs converting is copied and left alone.
             unify_with_grid (Grid):
                 A grid object to unify the template with. This will ensure
                 the template has the same wavelength array as the grid.
