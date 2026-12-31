@@ -900,6 +900,10 @@ class FilterCollection:
             for _ in range(10):
                 lam = np.insert(lam, 0, lam[0] - (lam[1] - lam[0]))
                 lam = np.append(lam, lam[-1] + (lam[-1] - lam[-2]))
+
+            # Drop any padding that fell at or below zero wavelength
+            if lam[0] <= 0:
+                lam = lam[lam > 0]
             arrays[i] = lam
 
         # Combine everything together in order
@@ -931,11 +935,11 @@ class FilterCollection:
                 # Get the indices of the gaps
                 gaps = np.where(diffs > min_res)[0]
 
-                # Loop over the gaps and fill them
-                for g in gaps:
-                    new_lam = np.insert(
-                        new_lam, g + 1, (new_lam[g] + new_lam[g + 1]) / 2
-                    )
+                # Fill every gap with its midpoint in a single insert (the
+                # indices are all relative to the array before this pass)
+                new_lam = np.insert(
+                    new_lam, gaps + 1, (new_lam[gaps] + new_lam[gaps + 1]) / 2
+                )
 
                 # Get the new minimum resolution
                 diffs = np.diff(new_lam)

@@ -658,6 +658,153 @@ class TestFilterCollectionOperations:
         assert fc.lam.min() < 2000 * angstrom
         assert fc.lam.max() > 5000 * angstrom
 
+    def test_fill_gaps_grid_is_clean(self):
+        """Test the gap filled grid has no duplicates and is not bloated.
+
+        Two well separated filters on a shared grid leave a wide gap. The
+        filled grid must be strictly increasing, no coarser than the filters'
+        own grid and no finer than half of it (each gap is only ever halved).
+        """
+        # Define two narrow filters far apart on the same wavelength grid
+        lam = np.linspace(1000, 20000, 10000)
+        filters = [
+            Filter(
+                f"generic/box{i}",
+                transmission=(np.abs(lam - cent) < 100).astype(float),
+                new_lam=unyt_array(lam, angstrom),
+            )
+            for i, cent in enumerate((5000, 12000))
+        ]
+
+        # Combine them with gap filling (the default)
+        fc = FilterCollection(filters=filters, fill_gaps=True)
+
+        # Get the spacing of the filters' grid and of the merged grid
+        step = np.max(np.diff(lam))
+        diffs = np.diff(fc._lam)
+
+        # No duplicated or out of order wavelengths
+        assert diffs.min() > 0
+
+        # The gap is filled down to the filters' own resolution...
+        assert diffs.max() <= step
+
+        # ... and no further than one halving beyond it
+        assert diffs.min() > step / 2
+        assert fc._lam.size <= 2 * (fc._lam[-1] - fc._lam[0]) / step + 1
+
+    def test_fill_gaps_false_grid(self):
+        """Test the merged grid without gap filling.
+
+        The grid must hold exactly each filter's non-zero samples plus the 10
+        padding samples either side of each filter, leaving the gap empty.
+        """
+        # Define two narrow filters far apart on the same wavelength grid
+        lam = np.linspace(1000, 20000, 10000)
+        transmissions = [
+            (np.abs(lam - cent) < 100).astype(float) for cent in (5000, 12000)
+        ]
+        filters = [
+            Filter(
+                f"generic/box{i}",
+                transmission=t,
+                new_lam=unyt_array(lam, angstrom),
+            )
+            for i, t in enumerate(transmissions)
+        ]
+
+        # Combine them without gap filling
+        fc = FilterCollection(filters=filters, fill_gaps=False)
+
+        # Every non-zero sample of each filter is kept exactly
+        for t in transmissions:
+            assert np.all(np.isin(lam[t > 0], fc._lam))
+
+        # Nothing but those samples and the padding is included
+        n_non_zero = sum(int((t > 0).sum()) for t in transmissions)
+        assert fc._lam.size == n_non_zero + 20 * len(filters)
+        assert np.all(np.diff(fc._lam) > 0)
+
+        # The gap between the filters is left open
+        assert np.max(np.diff(fc._lam)) > 1000
+
+    def test_fill_gaps_no_gaps_is_noop(self):
+        """Test gap filling changes nothing when there are no gaps.
+
+        Overlapping filters on a shared grid leave nothing to fill, so the
+        merged grid must be identical with and without gap filling.
+        """
+        # Define two overlapping filters on the same wavelength grid
+        lam = np.linspace(1000, 20000, 10000)
+        filters = [
+            Filter(
+                f"generic/box{i}",
+                transmission=(np.abs(lam - cent) < 600).astype(float),
+                new_lam=unyt_array(lam, angstrom),
+            )
+            for i, cent in enumerate((5000, 6000))
+        ]
+
+        # Combine them with and without gap filling
+        filled = FilterCollection(filters=filters, fill_gaps=True)
+        unfilled = FilterCollection(filters=filters, fill_gaps=False)
+
+        # The two grids must be the same array
+        assert np.array_equal(filled._lam, unfilled._lam)
+
+    def test_merged_grid_has_no_non_positive_padding(self):
+        """Test padding a coarse grid never yields non-positive wavelengths.
+
+        A coarse grid starting within 10 steps of zero would be padded to
+        zero and below. Those padded samples must be dropped while all of
+        the filter's own samples and the padding above them are kept.
+        """
+        # Define a filter on a coarse grid whose padding would cross zero
+        lam = np.linspace(1000, 11000, 11)
+        filt = Filter(
+            "generic/coarse",
+            transmission=np.ones(lam.size),
+            new_lam=unyt_array(lam, angstrom),
+        )
+
+        # Derive the collection's grid from the filter
+        fc = FilterCollection(filters=[filt])
+
+        # All wavelengths are positive
+        assert fc._lam.min() > 0
+
+        # The filter's own samples are all kept
+        assert np.all(np.isin(lam, fc._lam))
+
+        # Only the 10 padding samples at or below zero were dropped (10
+        # remain above the filter)
+        assert fc._lam.size == lam.size + 10
+        assert fc._lam.max() == 21000
+
+    def test_merged_grid_keeps_positive_padding(self):
+        """Test a grid whose padding stays positive is left untouched.
+
+        On a fine grid the 10 padding samples either side of the filter are
+        all positive so every one of them must be kept.
+        """
+        # Define a filter on a fine grid well away from zero
+        lam = np.linspace(1000, 20000, 10000)
+        trans = (np.abs(lam - 5000) < 100).astype(float)
+        filt = Filter(
+            "generic/fine",
+            transmission=trans,
+            new_lam=unyt_array(lam, angstrom),
+        )
+
+        # Derive the collection's grid from the filter
+        fc = FilterCollection(filters=[filt])
+
+        # The grid is the non-zero samples plus 10 grid samples either side
+        first = np.argmax(trans > 0) - 10
+        last = first + int((trans > 0).sum()) + 20
+        assert fc._lam.size == last - first
+        assert np.allclose(fc._lam, lam[first:last], rtol=1e-12, atol=0)
+
     def test_plot_transmission_curves(self, lam_linear):
         """Test plot_transmission_curves method."""
         tophat_dict = {

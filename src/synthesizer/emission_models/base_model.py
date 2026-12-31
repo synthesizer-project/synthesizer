@@ -57,7 +57,10 @@ from synthesizer.emission_models.operations import (
 )
 from synthesizer.emission_models.parameters import VARIATION_TYPES
 from synthesizer.emission_models.transformers import DopplerBroadening
-from synthesizer.emission_models.utils import check_removed_overrides
+from synthesizer.emission_models.utils import (
+    check_removed_overrides,
+    get_emitter_scaling,
+)
 from synthesizer.emissions import LineCollection
 from synthesizer.emissions.utils import alias_to_line_id
 from synthesizer.synth_warnings import deprecated, warn
@@ -2424,79 +2427,31 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                         f"{e} [EmissionModel.label: {this_model.label}]"
                     ).with_traceback(e.__traceback__)
 
-        # Apply any requested scaling after the model has been generated.
+        # Apply any requested scaling after the model has been generated. For
+        # per particle spectra each particle can have its own scaling, so
+        # scale those and then integrate them again.
+        scale_from = particle_spectra if this_model.per_particle else spectra
         for scaler in this_model.scale_by:
             if scaler is None:
                 continue
+            to_scale = scale_from[label]
             if hasattr(emitter, scaler):
-                # Ok, the emitter has this scaler, get it
-                scaler_arr = getattr(emitter, f"_{scaler}", None)
-                if scaler_arr is None:
-                    scaler_arr = getattr(emitter, scaler)
-
-                # Ensure we can actually multiply the spectra by it
-                if (
-                    scaler_arr.ndim == 1
-                    and spectra[label].shape[0] != scaler_arr.shape[0]
-                ):
-                    raise exceptions.InconsistentArguments(
-                        f"Can't scale a spectra with shape "
-                        f"{spectra[label].shape} by an array of "
-                        f"shape {scaler_arr.shape}. Did you mean to "
-                        "make particle spectra?"
-                    )
-                elif (
-                    scaler_arr.ndim == spectra[label].ndim
-                    and scaler_arr.shape != spectra[label].shape
-                ):
-                    raise exceptions.InconsistentArguments(
-                        f"Can't scale a spectra with shape "
-                        f"{spectra[label].shape} by an array of "
-                        f"shape {scaler_arr.shape}. Did you mean to "
-                        "make particle spectra?"
-                    )
-
-                # Scale the spectra by this attribute
-                if this_model.per_particle:
-                    particle_spectra[label].scale(
-                        scaler_arr,
-                        inplace=True,
-                        nthreads=nthreads,
-                    )
-                spectra[label].scale(
-                    scaler_arr,
-                    inplace=True,
-                    nthreads=nthreads,
+                scaling = get_emitter_scaling(
+                    scaler, emitter, to_scale, this_model.per_particle
                 )
             elif scaler in spectra:
                 # Compute the scaling against another generated spectrum.
-                if this_model.per_particle:
-                    scaling = (
-                        particle_spectra[scaler].bolometric_luminosity
-                        / particle_spectra[label].bolometric_luminosity
-                    ).value
-                else:
-                    scaling = (
-                        spectra[scaler].bolometric_luminosity
-                        / spectra[label].bolometric_luminosity
-                    ).value
-
-                # Scale the spectra (handling 1D and 2D cases)
-                if this_model.per_particle:
-                    particle_spectra[label].scale(
-                        scaling,
-                        inplace=True,
-                        nthreads=nthreads,
-                    )
-                spectra[label].scale(
-                    scaling,
-                    inplace=True,
-                    nthreads=nthreads,
-                )
+                scaling = (
+                    scale_from[scaler].bolometric_luminosity
+                    / to_scale.bolometric_luminosity
+                ).value
             else:
                 raise exceptions.InconsistentArguments(
                     f"Can't scale spectra by {scaler}."
                 )
+            to_scale.scale(scaling, inplace=True, nthreads=nthreads)
+            if this_model.per_particle:
+                spectra[label] = to_scale.sum(nthreads=nthreads)
 
         # Flag spectra built from particle velocity shifts so a peculiar
         # velocity can't be applied on top of them (see Sed.get_fnu).
@@ -2804,19 +2759,26 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 if scaler is None:
                     continue
                 elif hasattr(emitter, scaler):
-                    for line_id in line_ids:
-                        if this_model.per_particle:
-                            particle_lines[label][
-                                line_id
-                            ]._luminosity *= getattr(emitter, scaler)
-                            particle_lines[label][
-                                line_id
-                            ]._continuum *= getattr(emitter, scaler)
-                        lines[label][line_id]._luminosity *= getattr(
-                            emitter, scaler
+                    # Each particle can have its own scaling, so scale the
+                    # per particle lines and then integrate them again
+                    scaling = get_emitter_scaling(
+                        scaler,
+                        emitter,
+                        particle_lines[label]
+                        if this_model.per_particle
+                        else lines[label],
+                        this_model.per_particle,
+                    )
+                    if this_model.per_particle:
+                        particle_lines[label].scale(
+                            scaling, inplace=True, nthreads=nthreads
                         )
-                        lines[label][line_id]._continuum *= getattr(
-                            emitter, scaler
+                        lines[label] = particle_lines[label].sum(
+                            nthreads=nthreads
+                        )
+                    else:
+                        lines[label].scale(
+                            scaling, inplace=True, nthreads=nthreads
                         )
                 else:
                     raise exceptions.InconsistentArguments(
