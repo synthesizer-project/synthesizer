@@ -1164,11 +1164,13 @@ class ImageCollection(ImagingBase):
         if vmax is None:
             vmax = np.max(self.rgb_img)
 
-        # Clip the image to the normalisation range
-        self.rgb_img = np.clip(self.rgb_img, vmin, vmax)
+        # Clip the image to the normalisation range (this gives us an array
+        # of our own to plot, the stored RGB image is left as it was made)
+        rgb_img = np.clip(self.rgb_img, vmin, vmax)
 
         # Normalise the image to the range 0-1
-        rgb_img = (self.rgb_img - vmin) / (vmax - vmin)
+        rgb_img -= vmin
+        rgb_img /= vmax - vmin
 
         fig = plt.figure()
         ax = fig.add_subplot(111)
