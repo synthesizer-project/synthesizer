@@ -287,13 +287,14 @@ def _madau_tau(z, lam_obs):
 
     # The continuum absorbs blueward of the Lyman limit at the emitter
     if lam_obs < 912.0 * (1 + z):
-        x_c = max(lam_obs / 912.0, 1.0)
+        x_c = lam_obs / 912.0
+        x_b = max(x_c, 1.0)
         x_em = 1 + z
         tau += (
-            0.25 * x_c**3 * (x_em**0.46 - x_c**0.46)
-            + 9.4 * x_c**1.5 * (x_em**0.18 - x_c**0.18)
-            - 0.7 * x_c**3 * (x_c**-1.32 - x_em**-1.32)
-            - 0.023 * (x_em**1.68 - x_c**1.68)
+            0.25 * x_c**3 * (x_em**0.46 - x_b**0.46)
+            + 9.4 * x_c**1.5 * (x_em**0.18 - x_b**0.18)
+            - 0.7 * x_c**3 * (x_b**-1.32 - x_em**-1.32)
+            - 0.023 * (x_em**1.68 - x_b**1.68)
         )
 
     return tau
@@ -404,11 +405,11 @@ def test_M96_lyman_limit(m96, z):
 
 @pytest.mark.parametrize("z", [0.3, 0.6, 1.0])
 def test_M96_continuum_floor(m96, z):
-    """Below 912 A in the observed frame the continuum has x_c = 1.
+    """Below 912 A in the observed frame the absorbers stop at redshift 0.
 
     There the absorbers reach down to redshift 0 (Madau 1995, Sect. 2.5),
-    so the continuum optical depth no longer depends on the wavelength and
-    is that of footnote 3 with x_c = 1.
+    so the integration of footnote 3 starts from 1 while x_c, which sets
+    the cross section, keeps falling with the wavelength.
 
     Args:
         m96 (Madau96): The model.
@@ -421,7 +422,8 @@ def test_M96_continuum_floor(m96, z):
         tau, [_madau_tau(z, lam) for lam in lam_obs], rtol=1e-10
     )
 
-    # Remove the lines to leave the continuum, written out with x_c = 1
+    # Remove the lines to leave the continuum, written out with a lower
+    # bound of 1
     lines = [
         0.0036 * (lam / 1216.0) ** 3.46
         + 0.0017 * (lam / 1026.0) ** 3.46
@@ -430,14 +432,15 @@ def test_M96_continuum_floor(m96, z):
         for lam in lam_obs
     ]
     x_em = 1 + z
+    x_c = np.array(lam_obs) / 912.0
     floor = (
-        0.25 * (x_em**0.46 - 1)
-        + 9.4 * (x_em**0.18 - 1)
-        - 0.7 * (1 - x_em**-1.32)
+        0.25 * x_c**3 * (x_em**0.46 - 1)
+        + 9.4 * x_c**1.5 * (x_em**0.18 - 1)
+        - 0.7 * x_c**3 * (1 - x_em**-1.32)
         - 0.023 * (x_em**1.68 - 1)
     )
     np.testing.assert_allclose(tau - lines, floor, rtol=1e-8)
-    assert floor > 0
+    assert np.all(floor > 0)
 
 
 def test_M96_paths_match_paper(m96):

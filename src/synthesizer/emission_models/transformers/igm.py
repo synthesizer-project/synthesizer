@@ -1018,9 +1018,10 @@ class Madau96(IGMBase):
         that paper's footnote 3, with x_c = lam_obs / lam_l and
         x_em = 1 + redshift. The continuum only absorbs at observed
         wavelengths below the Lyman limit of the emitter (x_c < x_em, the
-        optical depth is 0 at x_c = x_em), and absorbs all the way down to
-        redshift 0 (x_c = 1) once the observed wavelength is itself below
-        the limit.
+        optical depth is 0 at x_c = x_em). Once the observed wavelength is
+        itself below the limit the absorbers reach all the way down to
+        redshift 0, so the integration's lower bound x_b stops at 1 while
+        x_c carries on falling in the cross section.
 
         Args:
             redshift (float/array): Redshift of the emitter.
@@ -1032,15 +1033,18 @@ class Madau96(IGMBase):
         # The Lyman limit (Madau 1995, Sect. 2.5)
         lam_l = 912.0
 
-        # Bound x_c between an absorber at redshift 0 and at the emitter
+        # The continuum is redshifted out above the emitter's Lyman limit
         x_em = 1 + redshift
-        x_c = np.clip(lam_obs / lam_l, 1.0, x_em)
+        x_c = np.minimum(lam_obs / lam_l, x_em)
+
+        # The lowest redshift absorber is at redshift 0
+        x_b = np.maximum(x_c, 1.0)
 
         return (
-            0.25 * x_c**3 * (x_em**0.46 - x_c**0.46)
-            + 9.4 * x_c**1.5 * (x_em**0.18 - x_c**0.18)
-            - 0.7 * x_c**3 * (x_c ** (-1.32) - x_em ** (-1.32))
-            + 0.023 * (x_c**1.68 - x_em**1.68)
+            0.25 * x_c**3 * (x_em**0.46 - x_b**0.46)
+            + 9.4 * x_c**1.5 * (x_em**0.18 - x_b**0.18)
+            - 0.7 * x_c**3 * (x_b ** (-1.32) - x_em ** (-1.32))
+            + 0.023 * (x_b**1.68 - x_em**1.68)
         )
 
     @accepts(lam_obs=angstrom)
