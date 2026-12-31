@@ -4,6 +4,10 @@ TODO: This needs to actually be implemented with proper useful tests.
 """
 
 import numpy as np
+import pytest
+from unyt import unyt_array
+
+from synthesizer.emission_models.attenuation import Madau96
 
 
 def test_I14_name(i14):
@@ -251,3 +255,257 @@ def test_I14_lyman_continuum_regime_boundary(i14):
     np.testing.assert_allclose(
         i14.get_transmission(4.82, lam_obs), 0.0780, rtol=0, atol=1e-4
     )
+
+
+def _madau_tau(z, lam_obs):
+    """Compute the optical depth of Madau (1995) at one observed wavelength.
+
+    This is written out from the paper, independently of Madau96: the
+    Lyman series lines of Eq. 12 and Eq. 15 (Lyman-alpha to Lyman-delta)
+    and the continuum of footnote 3 (the approximate integration of
+    Eq. 16), which applies below the Lyman limit lam_L = 912 A with
+    x_c = lam_obs / lam_L floored at 1 and x_em = 1 + z. Madau96's cut to
+    zero transmission is in neither paper and isn't included.
+
+    Args:
+        z (float): The redshift of the emitter.
+        lam_obs (float): The observed-frame wavelength (Angstrom).
+
+    Returns:
+        float: The effective optical depth.
+    """
+    # Each line absorbs at and blueward of its wavelength at the emitter
+    tau = 0.0
+    for lam_j, a_j in (
+        (1216.0, 0.0036),
+        (1026.0, 0.0017),
+        (973.0, 0.0012),
+        (950.0, 0.00093),
+    ):
+        if lam_obs <= lam_j * (1 + z):
+            tau += a_j * (lam_obs / lam_j) ** 3.46
+
+    # The continuum absorbs blueward of the Lyman limit at the emitter
+    if lam_obs < 912.0 * (1 + z):
+        x_c = lam_obs / 912.0
+        x_b = max(x_c, 1.0)
+        x_em = 1 + z
+        tau += (
+            0.25 * x_c**3 * (x_em**0.46 - x_b**0.46)
+            + 9.4 * x_c**1.5 * (x_em**0.18 - x_b**0.18)
+            - 0.7 * x_c**3 * (x_b**-1.32 - x_em**-1.32)
+            - 0.023 * (x_em**1.68 - x_b**1.68)
+        )
+
+    return tau
+
+
+def _m96_tau(m96, z, lam_obs):
+    """Get Madau96's optical depth at observed wavelengths.
+
+    Args:
+        m96 (Madau96): The model.
+        z (float): The redshift of the emitter.
+        lam_obs (list): The observed-frame wavelengths (Angstrom).
+
+    Returns:
+        np.ndarray: The effective optical depth at each wavelength.
+    """
+    return -np.log(
+        m96.get_transmission(z, unyt_array(lam_obs, units="angstrom"))
+    )
+
+
+@pytest.mark.parametrize("z", [1.0, 3.0, 6.0])
+def test_M96_matches_paper(m96, z):
+    """Madau96 gives the optical depths of Madau (1995).
+
+    The rest-frame wavelengths sit in each band of the Lyman series, either
+    side of the Lyman limit, and in the continuum (redward of the cut).
+
+    Args:
+        m96 (Madau96): The model.
+        z (float): The redshift of the emitter.
+    """
+    rest = [1250.0, 1100.0, 1000.0, 960.0, 930.0, 913.0, 911.0, 850.0, 780.0]
+    lam_obs = [lam * (1 + z) for lam in rest]
+    expected = [_madau_tau(z, lam) for lam in lam_obs]
+    np.testing.assert_allclose(
+        _m96_tau(m96, z, lam_obs), expected, rtol=1e-10, atol=1e-14
+    )
+
+
+@pytest.mark.parametrize("z", [0.5, 3.0, 6.0])
+def test_M96_line_edges(m96, z):
+    """Each Lyman series line absorbs at and blueward of its edge.
+
+    Stepping across the edge of line j at lam_j (1 + z) adds
+    A_j (1 + z)^3.46 to the optical depth (Madau 1995, Eq. 15), which for
+    Lyman-delta is 0.113 at z = 3. Exactly on the edge the line absorbs.
+
+    Args:
+        m96 (Madau96): The model.
+        z (float): The redshift of the emitter.
+    """
+    for lam_j, a_j in (
+        (1216.0, 0.0036),
+        (1026.0, 0.0017),
+        (973.0, 0.0012),
+        (950.0, 0.00093),
+    ):
+        # Just redward of the edge, on it, and just blueward of it
+        edge = lam_j * (1 + z)
+        lam_obs = [edge * (1 + 1e-9), edge, edge * (1 - 1e-9)]
+        tau = _m96_tau(m96, z, lam_obs)
+        step = a_j * (1 + z) ** 3.46
+        np.testing.assert_allclose(tau[1] - tau[0], step, rtol=1e-6)
+        np.testing.assert_allclose(tau[2], tau[1], rtol=1e-6)
+        np.testing.assert_allclose(
+            tau, [_madau_tau(z, lam) for lam in lam_obs], rtol=1e-10
+        )
+
+
+@pytest.mark.parametrize("z", [0.5, 3.0, 6.0])
+def test_M96_lyman_limit(m96, z):
+    """The continuum only absorbs below 912 A, where it starts from zero.
+
+    Between the Lyman limit and Lyman-delta (912 to 950 A in the rest
+    frame) only the four lines absorb, and the optical depth is continuous
+    across the limit (Madau 1995, Sect. 2.5).
+
+    Args:
+        m96 (Madau96): The model.
+        z (float): The redshift of the emitter.
+    """
+    # Only the lines absorb between the limit and Lyman-delta
+    lam_obs = [lam * (1 + z) for lam in (912.0, 913.0, 930.0, 949.0)]
+    lines = [
+        0.0036 * (lam / 1216.0) ** 3.46
+        + 0.0017 * (lam / 1026.0) ** 3.46
+        + 0.0012 * (lam / 973.0) ** 3.46
+        + 0.00093 * (lam / 950.0) ** 3.46
+        for lam in lam_obs
+    ]
+    np.testing.assert_allclose(_m96_tau(m96, z, lam_obs), lines, rtol=1e-10)
+
+    # The continuum switches on continuously just blueward of the limit
+    limit = 912.0 * (1 + z)
+    tau = _m96_tau(m96, z, [limit * (1 + 1e-9), limit * (1 - 1e-9)])
+    np.testing.assert_allclose(tau[1], tau[0], rtol=1e-6)
+
+    # And it does absorb further blueward (above the lines alone)
+    lam_blue = 880.0 * (1 + z)
+    assert _m96_tau(m96, z, [lam_blue])[0] > 1.01 * (
+        (0.0036 / 1216.0**3.46)
+        + (0.0017 / 1026.0**3.46)
+        + (0.0012 / 973.0**3.46)
+        + (0.00093 / 950.0**3.46)
+    ) * (lam_blue**3.46)
+
+
+@pytest.mark.parametrize("z", [0.3, 0.6, 1.0])
+def test_M96_continuum_floor(m96, z):
+    """Below 912 A in the observed frame the absorbers stop at redshift 0.
+
+    There the absorbers reach down to redshift 0 (Madau 1995, Sect. 2.5),
+    so the integration of footnote 3 starts from 1 while x_c, which sets
+    the cross section, keeps falling with the wavelength.
+
+    Args:
+        m96 (Madau96): The model.
+        z (float): The redshift of the emitter.
+    """
+    # Observed wavelengths below the Lyman limit but redward of the cut
+    lam_obs = [450.0, 600.0, 750.0, 900.0, 911.0]
+    tau = _m96_tau(m96, z, lam_obs)
+    np.testing.assert_allclose(
+        tau, [_madau_tau(z, lam) for lam in lam_obs], rtol=1e-10
+    )
+
+    # Remove the lines to leave the continuum, written out with a lower
+    # bound of 1
+    lines = [
+        0.0036 * (lam / 1216.0) ** 3.46
+        + 0.0017 * (lam / 1026.0) ** 3.46
+        + 0.0012 * (lam / 973.0) ** 3.46
+        + 0.00093 * (lam / 950.0) ** 3.46
+        for lam in lam_obs
+    ]
+    x_em = 1 + z
+    x_c = np.array(lam_obs) / 912.0
+    floor = (
+        0.25 * x_c**3 * (x_em**0.46 - 1)
+        + 9.4 * x_c**1.5 * (x_em**0.18 - 1)
+        - 0.7 * x_c**3 * (1 - x_em**-1.32)
+        - 0.023 * (x_em**1.68 - 1)
+    )
+    np.testing.assert_allclose(tau - lines, floor, rtol=1e-8)
+    assert np.all(floor > 0)
+
+
+def test_M96_paths_match_paper(m96):
+    """The exact, batch and tabulated paths all give Madau (1995).
+
+    The rest-frame wavelengths sit on and either side of each line edge
+    and of the Lyman limit, and the redshifts fall between those of a
+    small coarse table, including where the observed wavelength crosses
+    912 A (the x_c floor) and where the cut to zero transmission applies.
+
+    Args:
+        m96 (Madau96): The model.
+    """
+    # Wavelengths on and around every edge, and through the continuum
+    edges = np.array([1216.0, 1026.0, 973.0, 950.0, 912.0])
+    rest = np.sort(
+        np.concatenate(
+            [
+                edges,
+                edges - 0.5,
+                edges + 0.5,
+                np.linspace(250.0, 1300.0, 22),
+            ]
+        )
+    )
+    lam = unyt_array(rest, units="angstrom")
+    redshifts = np.array([0.013, 0.21, 0.52, 1.03, 1.53, 1.56, 2.49, 2.97])
+
+    # The papers' transmission, with Madau96's cut applied on top
+    expected = np.array(
+        [
+            [
+                0.0
+                if lam_rest * (1 + z) <= 950.0 * (1 + z) - 1500.0
+                else np.exp(-_madau_tau(z, lam_rest * (1 + z)))
+                for lam_rest in rest
+            ]
+            for z in redshifts
+        ]
+    )
+    assert np.any(expected == 0)
+
+    # The exact path, one redshift at a time, and the batch path
+    exact = np.array(
+        [
+            m96.get_transmission(
+                z, unyt_array(rest * (1 + z), units="angstrom")
+            )
+            for z in redshifts
+        ]
+    )
+    np.testing.assert_allclose(exact, expected, rtol=1e-10, atol=1e-14)
+    np.testing.assert_array_equal(
+        m96.get_transmission_batch(redshifts, lam), exact
+    )
+
+    # The tabulated path (interpolated, so only close) cuts the same points
+    tabulated = Madau96().tabulate(lam, z_max=3.0, dz=0.05)
+    batch = tabulated.get_transmission_batch(redshifts, lam)
+    np.testing.assert_allclose(batch, expected, rtol=0, atol=2e-3)
+    np.testing.assert_array_equal(batch == 0, expected == 0)
+    for i, z in enumerate(redshifts):
+        np.testing.assert_array_equal(
+            tabulated.get_transmission(
+                z, unyt_array(rest * (1 + z), units="angstrom")
+            ),
+            batch[i],
+        )
