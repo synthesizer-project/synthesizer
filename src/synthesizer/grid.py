@@ -2590,12 +2590,20 @@ class Grid:
             synthesizer.emissions.Sed
                 A synthesizer.emissions object
         """
+        # Get views of the lines at this grid point. The LineCollection will
+        # share these with the Grid, so we make them read only to stop the
+        # Grid itself being changed through it (e.g. by scaling in place)
+        lum = self.line_lums[spectra_type][grid_point]
+        cont = self.line_conts[spectra_type][grid_point]
+        lum.flags.writeable = False
+        cont.flags.writeable = False
+
         # First create a LineCollection containing the grid point
         all_lines = LineCollection(
             line_ids=self.available_lines,
             lam=self.line_lams,
-            lum=self.line_lums[spectra_type][grid_point],
-            cont=self.line_conts[spectra_type][grid_point],
+            lum=lum,
+            cont=cont,
         )
 
         # If we have no line_id we are done and can return the full collection
@@ -2630,12 +2638,20 @@ class Grid:
             Sed:
                 A synthesizer.emissions object
         """
+        # Get views of the lines on the whole grid. The LineCollection will
+        # share these with the Grid, so we make them read only to stop the
+        # Grid itself being changed through it (e.g. by scaling in place)
+        lum = self.line_lums[spectra_type][...]
+        cont = self.line_conts[spectra_type][...]
+        lum.flags.writeable = False
+        cont.flags.writeable = False
+
         # First create a LineCollection containing the grid point
         all_lines = LineCollection(
             line_ids=self.available_lines,
             lam=self.line_lams,
-            lum=self.line_lums[spectra_type],
-            cont=self.line_conts[spectra_type],
+            lum=lum,
+            cont=cont,
         )
 
         # If we have no line_id we are done and can return the full collection
