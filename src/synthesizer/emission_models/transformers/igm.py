@@ -1011,6 +1011,42 @@ class Madau96(IGMBase):
         """Return a string representation of the Madau96 object."""
         return "Madau96()"
 
+    def tau_lc(self, redshift, lam_obs):
+        """Compute the Lyman continuum optical depth.
+
+        This is the approximate integration of Madau (1995) Eq. 16 given in
+        that paper's footnote 3, with x_c = lam_obs / lam_l and
+        x_em = 1 + redshift. The continuum only absorbs at observed
+        wavelengths below the Lyman limit of the emitter (x_c < x_em, the
+        optical depth is 0 at x_c = x_em). Once the observed wavelength is
+        itself below the limit the absorbers reach all the way down to
+        redshift 0, so the integration's lower bound x_b stops at 1 while
+        x_c carries on falling in the cross section.
+
+        Args:
+            redshift (float/array): Redshift of the emitter.
+            lam_obs (float/array): Observed-frame wavelengths in Angstroms.
+
+        Returns:
+            float/array: The Lyman continuum optical depth.
+        """
+        # The Lyman limit (Madau 1995, Sect. 2.5)
+        lam_l = 912.0
+
+        # The continuum is redshifted out above the emitter's Lyman limit
+        x_em = 1 + redshift
+        x_c = np.minimum(lam_obs / lam_l, x_em)
+
+        # The lowest redshift absorber is at redshift 0
+        x_b = np.maximum(x_c, 1.0)
+
+        return (
+            0.25 * x_c**3 * (x_em**0.46 - x_b**0.46)
+            + 9.4 * x_c**1.5 * (x_em**0.18 - x_b**0.18)
+            - 0.7 * x_c**3 * (x_b ** (-1.32) - x_em ** (-1.32))
+            + 0.023 * (x_b**1.68 - x_em**1.68)
+        )
+
     @accepts(lam_obs=angstrom)
     def _compute_transmission(self, redshift, lam_obs, params):
         """Compute the IGM transmission.
@@ -1048,38 +1084,12 @@ class Madau96(IGMBase):
                     exp_teff = np.append(exp_teff, np.exp(-teff))
                     continue
 
+            # Blueward of Lyman-delta the last line of the series absorbs
+            # too, as does the continuum (which is 0 down to the Lyman limit)
             if wl <= self.lams[-1] * (1 + redshift):
-                exp_teff = np.append(
-                    exp_teff,
-                    np.exp(
-                        -(
-                            teff
-                            + 0.25
-                            * (wl / self.lams[-1]) ** 3
-                            * (
-                                (1 + redshift) ** 0.46
-                                - (wl / self.lams[-1]) ** 0.46
-                            )
-                            + 9.4
-                            * (wl / self.lams[-1]) ** 1.5
-                            * (
-                                (1 + redshift) ** 0.18
-                                - (wl / self.lams[-1]) ** 0.18
-                            )
-                            - 0.7
-                            * (wl / self.lams[-1]) ** 3
-                            * (
-                                (wl / self.lams[-1]) ** (-1.32)
-                                - (1 + redshift) ** (-1.32)
-                            )
-                            + 0.023
-                            * (
-                                (wl / self.lams[-1]) ** 1.68
-                                - (1 + redshift) ** 1.68
-                            )
-                        )
-                    ),
-                )
+                teff += self.coefficients[-1] * (wl / self.lams[-1]) ** 3.46
+                teff += self.tau_lc(redshift, wl)
+                exp_teff = np.append(exp_teff, np.exp(-teff))
                 continue
 
         return exp_teff
@@ -1122,6 +1132,12 @@ class Madau96(IGMBase):
     def _finish_tabulated(self, transmission, redshift, lam_rest, params):
         """Reapply the cut to zero transmission (see _prepare_table).
 
+        Below the Lyman limit in the observed frame the continuum absorbs
+        down to redshift 0 (see tau_lc), which isn't a power law in 1 + z
+        and leaves a kink in log(tau) at lam_rest (1 + z) = 912 A. The
+        transmission is computed exactly there and in the table's cells
+        beside the kink rather than interpolated.
+
         Args:
             transmission (np.ndarray): The interpolated transmission, with
                 shape (n_z, n_lam).
@@ -1133,6 +1149,26 @@ class Madau96(IGMBase):
             np.ndarray: The transmission.
         """
         one_plus_z = 1.0 + redshift[:, None]
+
+        # Find the wavelengths at or within two steps of the table of the
+        # kink at the Lyman limit in the observed frame, so no interpolation
+        # (or extrapolation past the cut) uses a sample from the other side
+        dz = self._tables.z_grid[1] - self._tables.z_grid[0]
+        exact = (lam_rest[None, :] < 912.0) & (
+            lam_rest[None, :] * (one_plus_z - 2.0 * dz) < 912.0
+        )
+
+        # Compute these exactly, every line absorbs blueward of the limit
+        if exact.any():
+            lam_obs = (lam_rest[None, :] * one_plus_z)[exact]
+            tau = self.tau_lc(
+                np.broadcast_to(redshift[:, None], exact.shape)[exact],
+                lam_obs,
+            )
+            for lam, coefficient in zip(self.lams, self.coefficients):
+                tau += coefficient * (lam_obs / lam) ** 3.46
+            transmission[exact] = np.exp(-tau)
+
         cut = lam_rest[None, :] * one_plus_z <= (
             self.lams[-1] * one_plus_z - 1500.0
         )
