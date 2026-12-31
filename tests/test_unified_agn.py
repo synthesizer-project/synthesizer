@@ -15,7 +15,10 @@ from synthesizer.emission_models.transformers.broadening import (
 )
 from synthesizer.emission_models.transformers.dust_attenuation import PowerLaw
 from synthesizer.emission_models.utils import get_param
-from synthesizer.exceptions import InconsistentParameter
+from synthesizer.exceptions import (
+    InconsistentArguments,
+    InconsistentParameter,
+)
 from synthesizer.grid import Grid
 from synthesizer.particle.blackholes import BlackHoles
 
@@ -519,3 +522,78 @@ class TestScaleBy:
             for i in range(3):
                 np.testing.assert_allclose(second[i], (i + 1) * first[i])
             np.testing.assert_allclose(second.sum(axis=0), summed)
+
+    def _get_nebular(self, agn_grids, scale_by, per_particle):
+        """Get the nebular emission of two black holes.
+
+        Args:
+            agn_grids (tuple of Grid):
+                The narrow and broad line region grids.
+            scale_by (str/None):
+                The attribute to scale the emission by.
+            per_particle (bool):
+                Whether to get the emission of each black hole.
+
+        Returns:
+            tuple:
+                The black holes and a function which gets their lines.
+        """
+        black_holes = BlackHoles(
+            masses=np.array([1e8, 3e8]) * Msun,
+            accretion_rates_eddington=np.full(2, 0.1),
+            inclinations=np.zeros(2) * deg,
+            metallicities=np.full(2, 0.01),
+            theta_torus=np.array([9.0, 18.0]) * deg,
+        )
+        model = BlackHoleEmissionModel(
+            label="nebular",
+            grid=agn_grids[0],
+            extract="nebular",
+            hydrogen_density="hydrogen_density_nlr",
+            ionisation_parameter="ionisation_parameter_nlr",
+            scale_by=scale_by,
+            per_particle=per_particle,
+        )
+        return black_holes, lambda: black_holes.get_lines(self.LINE_IDS, model)
+
+    @pytest.mark.parametrize("scale_by", ["torus_fraction", "mass"])
+    def test_line_luminosities(self, agn_grids, scale_by):
+        """Line luminosities are scaled too, including by a Quantity."""
+        unscaled, get_unscaled = self._get_nebular(agn_grids, None, True)
+        scaled, get_scaled = self._get_nebular(agn_grids, scale_by, True)
+        get_unscaled()
+        get_scaled()
+        factor = {
+            "torus_fraction": np.array([0.1, 0.2]),
+            "mass": scaled.mass.ndview,
+        }[scale_by]
+        for attr in ("luminosity", "continuum"):
+            before = getattr(unscaled.particle_lines["nebular"], attr).ndview
+            after = getattr(scaled.particle_lines["nebular"], attr).ndview
+            assert np.all(before > 0)
+            np.testing.assert_allclose(after, before * factor[:, np.newaxis])
+            np.testing.assert_allclose(
+                getattr(scaled.lines["nebular"], attr).ndview,
+                after.sum(axis=0),
+            )
+
+    def test_integrated_line_luminosities(self, agn_grids):
+        """Integrated lines are scaled by a single value (in any shape)."""
+        unscaled, get_unscaled = self._get_nebular(agn_grids, None, False)
+        get_unscaled()
+        for value in (0.3, np.array([0.3])):
+            scaled, get_scaled = self._get_nebular(agn_grids, "factor", False)
+            scaled.factor = value
+            get_scaled()
+            for attr in ("luminosity", "continuum"):
+                np.testing.assert_allclose(
+                    getattr(scaled.lines["nebular"], attr).ndview,
+                    0.3 * getattr(unscaled.lines["nebular"], attr).ndview,
+                )
+
+    def test_integrated_lines_need_one_value(self, agn_grids):
+        """A value per black hole isn't mistaken for one per line."""
+        _, get_lines = self._get_nebular(agn_grids, "torus_fraction", False)
+        assert len(self.LINE_IDS) == 2
+        with pytest.raises(InconsistentArguments, match="per particle"):
+            get_lines()

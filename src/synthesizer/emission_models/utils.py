@@ -337,6 +337,53 @@ def check_per_particle_params(params, nparticles, target):
     return per_particle
 
 
+def get_emitter_scaling(scaler, emitter, emission, per_particle):
+    """Get the attribute of an emitter to scale an emission by.
+
+    Args:
+        scaler (str):
+            The name of the attribute.
+        emitter (Stars/BlackHoles/Galaxy):
+            The emitter holding the attribute.
+        emission (Sed/LineCollection):
+            The emission to be scaled.
+        per_particle (bool):
+            Whether the emission has a row per particle.
+
+    Returns:
+        float/np.ndarray:
+            The scaling, a single value or an array which fits the emission.
+
+    Raises:
+        InconsistentArguments:
+            If the attribute has several values which don't fit the emission.
+    """
+    # A Quantity is scaled by its value without units
+    scaling = getattr(emitter, f"_{scaler}", None)
+    if scaling is None:
+        scaling = getattr(emitter, scaler)
+
+    # A single value can scale anything
+    if np.size(scaling) == 1:
+        return scaling if np.ndim(scaling) == 0 else np.ravel(scaling)[0]
+
+    # Otherwise we need one value per particle, or per element. The values of
+    # an integrated LineCollection are never the latter: they'd be one per
+    # particle which happens to match the number of lines requested.
+    shape = np.shape(scaling)
+    if per_particle:
+        fits = shape in (emission.shape, emission.shape[:1])
+    else:
+        fits = shape == emission.shape and not hasattr(emission, "line_ids")
+    if not fits:
+        raise exceptions.InconsistentArguments(
+            f"Can't scale a {emission.__class__.__name__} with shape "
+            f"{emission.shape} by {scaler} with shape {shape}. Did you mean "
+            "to make the emission model per particle?"
+        )
+    return scaling
+
+
 def get_emission_label(emission):
     """Return the emission dictionary key for an emission.
 
