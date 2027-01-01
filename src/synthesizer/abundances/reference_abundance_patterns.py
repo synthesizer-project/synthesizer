@@ -125,7 +125,7 @@ class GalacticConcordance:
     abundance: dict = field(
         default_factory=lambda: {
             "H": 0.0,
-            "He": -1.09,
+            "He": -1.01,
             "Li": -8.722,
             "Be": -10.68,
             "B": -9.193,
@@ -204,7 +204,7 @@ class Gutkin2016:
             "C": -3.53,
             "N": -4.32,
             "O": -3.17,
-            "F": -7.44,
+            "F": -7.47,
             "Ne": -4.01,
             "Na": -5.70,
             "Mg": -4.45,
