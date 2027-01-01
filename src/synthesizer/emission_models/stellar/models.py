@@ -127,8 +127,13 @@ class NebularLineEmission(StellarEmissionModel):
         lyman_alpha_mask = np.zeros(len(grid.lam), dtype=bool)
 
         # Does the grid actually cover lyman-alpha? (if not the nearest
-        # element is just the edge of the grid and there is nothing to mask)
-        has_lyman_alpha = grid.lam[0] <= 1216.0 * Angstrom <= grid.lam[-1]
+        # element is just the edge of the grid and there is nothing to mask).
+        # We ask whether the nearest element is within a pixel of the line,
+        # the grid can start or end on the lyman-alpha pixel itself.
+        ind = min(lyman_alpha_ind, len(grid.lam) - 2)
+        has_lyman_alpha = np.abs(grid._lam[lyman_alpha_ind] - 1216.0) <= (
+            grid._lam[ind + 1] - grid._lam[ind]
+        )
         if has_lyman_alpha:
             lyman_alpha_mask[lyman_alpha_ind] = True
 

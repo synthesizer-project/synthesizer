@@ -178,3 +178,15 @@ def test_fesc_ly_alpha_masks_nothing_without_lyman_alpha():
     # act on (previously the elements at the grid edge were masked)
     model = NebularLineEmission(grid, fesc_ly_alpha=0.0)
     assert not np.any(model.lam_mask)
+
+
+def test_fesc_ly_alpha_masks_a_grid_starting_on_lyman_alpha():
+    """A grid whose first element is the Lyman-alpha one is still masked."""
+    # Truncate the grid so its first element is the Lyman-alpha pixel (which
+    # sits just redward of 1216 Angstrom on the test grid)
+    grid = Grid("test_grid", lam_lims=(1216 * angstrom, 9000 * angstrom))
+
+    # The line is on the grid, so it and its redward neighbour are masked
+    model = NebularLineEmission(grid, fesc_ly_alpha=0.0)
+    assert model.lam_mask[0] and model.lam_mask[1]
+    assert np.sum(model.lam_mask) == 2
