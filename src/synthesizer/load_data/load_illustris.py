@@ -76,7 +76,10 @@ def load_IllustrisTNG(
         dtm (float):
             Dust-to-metals ratio to apply to all gas particles
         physical (bool):
-            Should the coordinates be converted to physical?
+            Should the lengths (coordinates, smoothing lengths and
+            centres) be converted from comoving to physical? The factor of
+            h is always removed, so they come out in comoving kpc when
+            this is False.
             Default: True
         metals (bool):
             Should we load individual stellar element abundances?

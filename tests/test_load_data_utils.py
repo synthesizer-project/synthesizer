@@ -1,5 +1,6 @@
 """Tests for the load_data binning helpers."""
 
+import h5py
 import numpy as np
 import pytest
 
@@ -148,3 +149,41 @@ def test_subfind_indices_not_type_ordered():
         get_subfind_particle_indices(
             *_subfind_catalogue(), 4, ids=ids, part_ids=star_ids
         )
+
+
+def test_subfind_members_warns_without_groups(tmp_path):
+    """Test we warn and take the leading particles without group data."""
+    from synthesizer.load_data.load_camels import _subfind_members
+
+    # Write a catalogue cut down to just the subhalo lengths (2 and 3 stars)
+    path = tmp_path / "groups.hdf5"
+    with h5py.File(path, "w") as hf:
+        lens = np.zeros((2, 6), dtype=np.int32)
+        lens[:, 4] = [2, 3]
+        hf["Subhalo/SubhaloLenType"] = lens
+
+    # We should be told about the assumption and get the first 5 particles
+    with pytest.warns(RuntimeWarning, match="no group information"):
+        indices = _subfind_members(path, 4, None)
+    assert indices == slice(0, 5)
+
+
+def test_subfind_members_warns_without_ids(tmp_path):
+    """Test we warn when assuming the snapshot is group ordered."""
+    from synthesizer.load_data.load_camels import _subfind_members
+
+    # Write a full catalogue with one group holding one subhalo of 3 stars,
+    # but without any IDs
+    path = tmp_path / "groups.hdf5"
+    with h5py.File(path, "w") as hf:
+        lens = np.zeros((1, 6), dtype=np.int32)
+        lens[:, 4] = 3
+        hf["Subhalo/SubhaloLenType"] = lens
+        hf["Group/GroupLenType"] = lens
+        hf["Subhalo/SubhaloGrNr"] = np.zeros(1, dtype=np.int32)
+        hf["Group/GroupFirstSub"] = np.zeros(1, dtype=np.int32)
+
+    # We should be told about the assumption and get the group ordered stars
+    with pytest.warns(RuntimeWarning, match="assumed to be group ordered"):
+        indices = _subfind_members(path, 4, None)
+    assert np.array_equal(indices, [0, 1, 2])

@@ -250,7 +250,10 @@ def load_CAMELS_IllustrisTNG(
         dtm (float):
             dust-to-metals ratio to apply to all gas particles
         physical (bool):
-            Should the coordinates be converted to physical?
+            Should the lengths (coordinates, smoothing lengths and
+            centres) be converted from comoving to physical? The factor of
+            h is always removed, so they come out in comoving kpc when
+            this is False.
         age_lookup (bool):
             Create a lookup table for ages
         age_lookup_delta_a (float):
@@ -435,7 +438,10 @@ def load_CAMELS_Astrid(
         dtm (float):
             dust to metals ratio for all gas particles
         physical (bool):
-            Should properties be converted to physical?
+            Should the lengths (coordinates, smoothing lengths and
+            centres) be converted from comoving to physical? The factor of
+            h is always removed, so they come out in comoving kpc when
+            this is False.
         age_lookup (bool):
             Create a lookup table for ages
         age_lookup_delta_a (float):
@@ -595,7 +601,10 @@ def load_CAMELS_Simba(
         dtm (float):
             dust to metals ratio for all gas particles
         physical (bool):
-            Should properties be converted to physical?
+            Should the lengths (coordinates, smoothing lengths and
+            centres) be converted from comoving to physical? The factor of
+            h is always removed, so they come out in comoving kpc when
+            this is False.
         age_lookup (bool):
             Create a lookup table for ages
         age_lookup_delta_a (float):
