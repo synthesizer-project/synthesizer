@@ -8,13 +8,18 @@ from unyt import amu
 
 from synthesizer import exceptions
 from synthesizer.emission_models.transformers.transformer import Transformer
+from synthesizer.emissions.line import LineCollection
 from synthesizer.emissions.sed import Sed
 from synthesizer.synth_warnings import warn
 from synthesizer.utils.operation_timers import timed
 
 
 class DopplerBroadening(Transformer):
-    """A transformer that applies Doppler broadening to a Sed."""
+    """A transformer that applies Doppler broadening to a Sed.
+
+    Lines are returned unchanged, since broadening spreads out a line without
+    changing its luminosity.
+    """
 
     def __init__(self, sigma_v_attr="sigma_v"):
         """Initialise the Doppler broadening transformer.
@@ -47,7 +52,7 @@ class DopplerBroadening(Transformer):
         """Apply Doppler broadening to the emission.
 
         Args:
-            emission (Sed):
+            emission (Sed/LineCollection):
                 The emission to transform.
             emitter (Stars/Gas/BlackHole/Galaxy):
                 The object emitting the emission.
@@ -62,8 +67,14 @@ class DopplerBroadening(Transformer):
                 Doppler broadening does not currently use threaded kernels.
 
         Returns:
-            Sed: The broadened emission.
+            Sed/LineCollection:
+                The broadened spectra, or a copy of the lines.
         """
+        # Broadening doesn't change the luminosity of a line. This has to be a
+        # copy since the model may go on to scale its lines in place.
+        if isinstance(emission, LineCollection):
+            return emission.scale(1.0)
+
         # Broadening still runs through the existing serial Sed helpers, so if
         # the caller asked for multiple threads we should say plainly that this
         # transformer will ignore that request.
@@ -74,10 +85,11 @@ class DopplerBroadening(Transformer):
             )
 
         # Ensure we have an Sed to work on (this transformation is not defined
-        # for other emission types)
+        # for any other emission types)
         if not isinstance(emission, Sed):
             raise exceptions.InconsistentArguments(
-                "DopplerBroadening can only be applied to Sed objects."
+                "DopplerBroadening can only be applied to a Sed or "
+                "LineCollection."
             )
 
         # Ensure no wavelength mask is provided, this is unsupported for
@@ -103,7 +115,11 @@ class DopplerBroadening(Transformer):
 
 
 class ThermalBroadening(Transformer):
-    """A transformer that applies thermal broadening to a Sed."""
+    """A transformer that applies thermal broadening to a Sed.
+
+    Lines are returned unchanged, since broadening spreads out a line without
+    changing its luminosity.
+    """
 
     def __init__(
         self,
@@ -160,7 +176,7 @@ class ThermalBroadening(Transformer):
         """Apply thermal broadening to the emission.
 
         Args:
-            emission (Sed):
+            emission (Sed/LineCollection):
                 The emission to transform.
             emitter (Stars/Gas/BlackHole/Galaxy):
                 The object emitting the emission.
@@ -175,8 +191,14 @@ class ThermalBroadening(Transformer):
                 Thermal broadening does not currently use threaded kernels.
 
         Returns:
-            Sed: The broadened emission.
+            Sed/LineCollection:
+                The broadened spectra, or a copy of the lines.
         """
+        # Broadening doesn't change the luminosity of a line. This has to be a
+        # copy since the model may go on to scale its lines in place.
+        if isinstance(emission, LineCollection):
+            return emission.scale(1.0)
+
         # As above, this transformer does not yet have a threaded execution
         # path, so warn when the caller explicitly asks for one.
         if nthreads != 1:
@@ -186,10 +208,11 @@ class ThermalBroadening(Transformer):
             )
 
         # Ensure we have an Sed to work on (this transformation is not defined
-        # for other emission types)
+        # for any other emission types)
         if not isinstance(emission, Sed):
             raise exceptions.InconsistentArguments(
-                "ThermalBroadening can only be applied to Sed objects."
+                "ThermalBroadening can only be applied to a Sed or "
+                "LineCollection."
             )
 
         # Ensure no wavelength mask is provided, this is unsupported for

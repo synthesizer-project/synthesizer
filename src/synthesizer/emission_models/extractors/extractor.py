@@ -419,6 +419,25 @@ class ParticleExtractorBase(Extractor):
 
         return tuple(extracted), weight
 
+    def _check_has_velocities(self, emitter):
+        """Check the emitter is of a type which can have velocities.
+
+        Args:
+            emitter (Stars/BlackHoles/Gas):
+                The emitter object.
+
+        Raises:
+            InconsistentArguments:
+                If it's a parametric emitter.
+        """
+        if not hasattr(emitter, "_velocities"):
+            raise exceptions.InconsistentArguments(
+                "Velocity shifted spectra were requested (vel_shift=True) but "
+                f"a parametric {emitter.__class__.__name__} has no "
+                "velocities. Use a particle based emitter or set "
+                "vel_shift=False on the model."
+            )
+
     def _check_particle_count(self, name, value, emitter):
         """Check there is a single value or one for each particle.
 
@@ -871,6 +890,7 @@ class DopplerShiftedParticleExtractor(ParticleExtractorBase):
                 The integrated spectra.
         """
         out_dtype = resolve_out_dtype(out_dtype)
+        self._check_has_velocities(emitter)
         with timer("DopplerShiftedParticleExtractor.generate_lnu.setup"):
             # Check we actually have to do the calculation
             if emitter.nparticles == 0:
@@ -1029,6 +1049,7 @@ class IntegratedDopplerShiftedParticleExtractor(ParticleExtractorBase):
                 The integrated spectra.
         """
         out_dtype = resolve_out_dtype(out_dtype)
+        self._check_has_velocities(emitter)
         with timer(
             "IntegratedDopplerShiftedParticleExtractor.generate_lnu.setup",
         ):
