@@ -509,3 +509,18 @@ def test_M96_paths_match_paper(m96):
             ),
             batch[i],
         )
+
+
+def test_A24_damping_wing_is_centred_on_lyman_alpha():
+    """The Asada25 CGM damping wing must peak at the Lyman-alpha centre."""
+    from unyt import angstrom
+
+    from synthesizer.emission_models.attenuation import Asada25
+
+    # Sample the rest frame around Lyman-alpha finely at z=8
+    z = 8.0
+    lam_rest = np.linspace(1205.0, 1230.0, 2501)
+    tau = Asada25().tau_cgm(1e21, z, lam_rest * (1 + z) * angstrom)
+
+    # The optical depth should peak at 1215.67 A
+    np.testing.assert_allclose(lam_rest[np.argmax(tau)], 1215.67, atol=0.02)

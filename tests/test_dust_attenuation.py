@@ -14,6 +14,8 @@ from synthesizer import exceptions
 from synthesizer.emission_models.transformers.dust_attenuation import (
     MWN18,
     DraineLiGrainCurves,
+    GrainModels,
+    ParametricLi08,
 )
 from synthesizer.grid import Grid
 
@@ -1188,3 +1190,50 @@ def test_mwn18_can_be_deep_copied():
     # The copy should give the same optical depths
     lam = np.array([1000.0, 5500.0, 20000.0]) * angstrom
     np.testing.assert_array_equal(copied.get_tau(lam), curve.get_tau(lam))
+
+
+def test_mwn18_holds_its_edge_values_outside_the_table():
+    """MWN18 must not extrapolate its spline beyond the tabulated curve."""
+    curve = MWN18()
+
+    # Where does the table start and end?
+    lam_min = curve.data["mw_df_lam"].min()
+    lam_max = curve.data["mw_df_lam"].max()
+
+    # Evaluate the curve at the table edges and well beyond them
+    lam = np.array([lam_min / 10, lam_min, lam_max, lam_max * 3]) * angstrom
+    tau = curve.get_tau(lam)
+    tau_at_lam = curve.get_tau_at_lam(lam)
+
+    # Beyond the table we should get the edge values, never a negative
+    # optical depth
+    np.testing.assert_allclose(tau[0], tau[1])
+    np.testing.assert_allclose(tau[3], tau[2])
+    np.testing.assert_allclose(tau_at_lam[0], tau_at_lam[1])
+    np.testing.assert_allclose(tau_at_lam[3], tau_at_lam[2])
+    assert np.all(tau >= 0)
+
+
+def test_grain_models_zda04_can_be_built():
+    """The ZDA04 grain model must be constructible with its listed submodel."""
+    curve = GrainModels("ZDA04", "MWRV31")
+
+    # The curve is normalised to the V band
+    np.testing.assert_allclose(curve.get_tau(5500 * angstrom), 1.0)
+
+
+def test_parametric_li08_uses_the_parameters_it_is_given():
+    """ParametricLi08 must use its slopes and bump when no model is named."""
+    lam = np.array([2175.0]) * angstrom
+
+    # The MW parameters passed by hand should match the MW template
+    custom = ParametricLi08(14.4, 6.52, 2.04, 0.0519)
+    np.testing.assert_allclose(
+        custom.get_tau(lam), ParametricLi08(model="MW").get_tau(lam)
+    )
+
+    # And with no arguments at all we still get the Calzetti template
+    np.testing.assert_allclose(
+        ParametricLi08().get_tau(lam),
+        ParametricLi08(model="Calzetti").get_tau(lam),
+    )
