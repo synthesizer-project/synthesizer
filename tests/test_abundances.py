@@ -179,3 +179,15 @@ def test_numpy_integer_abundance_is_used():
     # negative power)
     abund = Abundances(metallicity=0.01, abundances={"N": np.int64(-4)})
     assert np.isclose(abund.total["N"], -4.0)
+
+
+def test_fully_fixed_metals_are_accepted():
+    """Fixing every metal leaves nothing to scale and is not an error."""
+    # Fix every metal to the values of an existing pattern
+    original = Abundances(metallicity=0.01)
+    fixed = {e: original.total[e] for e in original.metals}
+
+    # With nothing left to scale we should just get the pattern back
+    restored = Abundances(metallicity=0.01, abundances=fixed)
+    for e in original.metals:
+        assert np.isclose(restored.total[e], original.total[e])

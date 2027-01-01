@@ -444,8 +444,11 @@ class Abundances:
             ) / (mass_in_scaled_metals * (self.metallicity - 1))
 
             # Is there any room left for the rest? (if not the scaling is
-            # negative and we'd silently get NaN abundances)
-            if not (np.isfinite(scaling) and scaling > 0):
+            # negative and we'd silently get NaN abundances). If every metal
+            # is fixed there is nothing to scale and so nothing to check.
+            if len(scaled_metals) > 0 and not (
+                np.isfinite(scaling) and scaling > 0
+            ):
                 raise exceptions.InconsistentArguments(
                     "No scaling of the remaining metals can recover the "
                     f"requested metallicity ({self.metallicity}). Either the "
