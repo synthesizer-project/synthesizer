@@ -919,7 +919,7 @@ class Sed:
         return self.bolometric_luminosity.value
 
     @accepts(nu=Hz)
-    def get_lnu_at_nu(self, nu, kind=False):
+    def get_lnu_at_nu(self, nu, kind="linear"):
         """Return lnu at a provided frequency using 1d interpolation.
 
         Args:
@@ -929,7 +929,7 @@ class Sed:
                 Interpolation kind, see scipy.interp1d docs for more
                 information. Possible values are 'linear', 'nearest',
                 'zero', 'slinear', 'quadratic', 'cubic', 'previous', and
-                'next'.
+                'next'. Default is 'linear'.
 
         Returns:
             unyt_array:
@@ -940,7 +940,7 @@ class Sed:
         ) * get_quantity_unit(self, "lnu")
 
     @accepts(lam=angstrom)
-    def get_lnu_at_lam(self, lam, kind=False):
+    def get_lnu_at_lam(self, lam, kind="linear"):
         """Return lnu at a provided wavelength.
 
         Args:
@@ -950,7 +950,7 @@ class Sed:
                 Interpolation kind, see scipy.interp1d docs for more
                 information. Possible values are 'linear', 'nearest',
                 'zero', 'slinear', 'quadratic', 'cubic', 'previous', and
-                'next'.
+                'next'. Default is 'linear'.
 
         Returns:
             luminosity (unyt-array):
@@ -1338,6 +1338,10 @@ class Sed:
         fnu_dtype = (
             self._lnu.dtype if out_dtype is None else np.dtype(out_dtype)
         )
+
+        # We are observing at 10 pc, so forget the redshift of any earlier
+        # get_fnu (resampling shifts the wavelengths by it)
+        self.redshift = 0
 
         # Set the observed wavelength and frequency
         self.obslam = self.lam
@@ -1753,6 +1757,7 @@ class Sed:
             self._fnu = self._fnu.astype(dtype)
         return self
 
+    @accepts(new_lam=angstrom)
     @timed("Sed.get_resampled_sed")
     def get_resampled_sed(self, resample_factor=None, new_lam=None):
         """Resample the spectra onto a new set of wavelength points.
@@ -1842,6 +1847,7 @@ class Sed:
 
         return sed
 
+    @accepts(new_observed_lam=angstrom)
     @timed("Sed.get_resampled_observed_sed")
     def get_resampled_observed_sed(self, new_observed_lam):
         """Resample the spectra onto a new set of observer frame wavelengths.
