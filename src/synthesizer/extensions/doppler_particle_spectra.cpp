@@ -74,9 +74,8 @@ static inline void add_shifted_emission(SpecReal lam_s, int ils, OutT value,
                                         std::vector<double> &accum) {
   /* How far between the two elements are we? This is outside the range 0 to 1
    * if we're beyond either end of the array. */
-  const OutT frac =
-      static_cast<OutT>((lam_s - wavelength[ils - 1]) /
-                        (wavelength[ils] - wavelength[ils - 1]));
+  const OutT frac = static_cast<OutT>((lam_s - wavelength[ils - 1]) /
+                                      (wavelength[ils] - wavelength[ils - 1]));
   const OutT one = static_cast<OutT>(1);
 
   if (frac < static_cast<OutT>(0)) {
