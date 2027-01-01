@@ -187,3 +187,24 @@ def test_subfind_members_warns_without_ids(tmp_path):
     with pytest.warns(RuntimeWarning, match="assumed to be group ordered"):
         indices = _subfind_members(path, 4, None)
     assert np.array_equal(indices, [0, 1, 2])
+
+
+def test_subfind_members_quiet_when_group_ordered(tmp_path, recwarn):
+    """Test we don't warn about IDs for a snapshot known to be ordered."""
+    from synthesizer.load_data.load_camels import _subfind_members
+
+    # Write a full catalogue with one group holding one subhalo of 3 stars,
+    # but without any IDs
+    path = tmp_path / "groups.hdf5"
+    with h5py.File(path, "w") as hf:
+        lens = np.zeros((1, 6), dtype=np.int32)
+        lens[:, 4] = 3
+        hf["Subhalo/SubhaloLenType"] = lens
+        hf["Group/GroupLenType"] = lens
+        hf["Subhalo/SubhaloGrNr"] = np.zeros(1, dtype=np.int32)
+        hf["Group/GroupFirstSub"] = np.zeros(1, dtype=np.int32)
+
+    # We know the ordering, so we should get the stars without a warning
+    indices = _subfind_members(path, 4, None, group_ordered=True)
+    assert np.array_equal(indices, [0, 1, 2])
+    assert len(recwarn) == 0

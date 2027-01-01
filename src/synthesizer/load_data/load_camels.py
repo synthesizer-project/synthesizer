@@ -56,7 +56,7 @@ def _read_part_ids(hf, ptype):
     return hf[f"PartType{ptype}/ParticleIDs"][:]
 
 
-def _subfind_members(group_file, ptype, part_ids):
+def _subfind_members(group_file, ptype, part_ids, group_ordered=False):
     """Find the snapshot indices of the particles bound to each subhalo.
 
     Args:
@@ -67,6 +67,9 @@ def _subfind_members(group_file, ptype, part_ids):
         part_ids (np.ndarray of int):
             IDs of the snapshot particles of this type, or None if the
             snapshot doesn't store them.
+        group_ordered (bool):
+            Is the snapshot known to be group ordered (e.g. IllustrisTNG)?
+            If so there's no need to warn when we can't match on IDs.
 
     Returns:
         indices (np.ndarray of int or slice):
@@ -90,8 +93,8 @@ def _subfind_members(group_file, ptype, part_ids):
         has_ids = part_ids is not None and "IDs" in hf and "ID" in hf["IDs"]
 
         # Without the IDs we can't check the ordering, so let the user know
-        # what we are assuming
-        if not has_ids:
+        # what we are assuming (unless we know the snapshot is group ordered)
+        if not has_ids and not group_ordered:
             warn(
                 "Particle IDs are missing from the snapshot or the Subfind "
                 "catalogue, so the snapshot is assumed to be group ordered. "
@@ -299,9 +302,14 @@ def load_CAMELS_IllustrisTNG(
         lens = hf["Subhalo/SubhaloLenType"][:]
         pos = hf["Subhalo/SubhaloPos"][:]  # kpc (comoving)
 
-    # Keep only the particles bound to subhaloes, in subhalo order
-    s_idx = _subfind_members(f"{_dir}/{group_name}", 4, star_ids)
-    g_idx = _subfind_members(f"{_dir}/{group_name}", 0, gas_ids)
+    # Keep only the particles bound to subhaloes, in subhalo order (the
+    # IllustrisTNG snapshots are group ordered so don't need the IDs)
+    s_idx = _subfind_members(
+        f"{_dir}/{group_name}", 4, star_ids, group_ordered=True
+    )
+    g_idx = _subfind_members(
+        f"{_dir}/{group_name}", 0, gas_ids, group_ordered=True
+    )
     form_time, coods, masses, imasses = (
         a[s_idx] for a in (form_time, coods, masses, imasses)
     )
