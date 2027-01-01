@@ -91,3 +91,23 @@ def test_load_bluetides(bluetides_folder):
         stars.smoothing_lengths.to("kpc").value,
         1.5 / 0.697 / 8.0,
     )
+
+
+def test_load_bluetides_last_group(bluetides_folder):
+    """Test the galaxy in the last FOF group gets all of its stars."""
+    galaxy = load_BlueTides(
+        "7",
+        bluetides_data_folder=bluetides_folder,
+        end_arr=2,
+        galaxy_bhid=[20],
+    )[0]
+    stars = galaxy.stars
+
+    # We should have the 2 stars from the second (and last) FOF group, which
+    # are the last 2 rows of the positions (in proper kpc)
+    assert stars.nparticles == 2
+    assert np.allclose(
+        stars.coordinates.to("kpc").value,
+        np.arange(15.0).reshape(5, 3)[3:] / 0.697 / 8.0,
+    )
+    assert np.allclose(stars.metallicities, 0.01)

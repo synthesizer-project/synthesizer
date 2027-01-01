@@ -207,15 +207,19 @@ class BlueTidesDataHolder:
 
         # Load stellar particle information
         self.metallicity_ind = pig.open("4/Metallicity")[
-            0 : StarOffset[offset_index[np.argmax(StarOffset[offset_index])]]
+            0 : StarOffset[
+                offset_index[np.argmax(StarOffset[offset_index])] + 1
+            ]
         ]
         self.star_formation_time_ind = pig.open("4/StarFormationTime")[
-            0 : StarOffset[offset_index[np.argmax(StarOffset[offset_index])]]
+            0 : StarOffset[
+                offset_index[np.argmax(StarOffset[offset_index])] + 1
+            ]
         ]
         self.position_ind = (
             pig.open("4/Position")[
                 0 : StarOffset[
-                    offset_index[np.argmax(StarOffset[offset_index])]
+                    offset_index[np.argmax(StarOffset[offset_index])] + 1
                 ]
             ]
             / self.hh
@@ -224,13 +228,15 @@ class BlueTidesDataHolder:
         self.velocity_ind = (
             pig.open("4/Velocity")[
                 0 : StarOffset[
-                    offset_index[np.argmax(StarOffset[offset_index])]
+                    offset_index[np.argmax(StarOffset[offset_index])] + 1
                 ]
             ]
             / self.hh
         )
         self.met_surface_densities_ind = sunset.open("4/MetSurfaceDensity")[
-            0 : StarOffset[offset_index[np.argmax(StarOffset[offset_index])]]
+            0 : StarOffset[
+                offset_index[np.argmax(StarOffset[offset_index])] + 1
+            ]
         ]
 
 
