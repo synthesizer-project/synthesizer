@@ -849,11 +849,18 @@ class MWN18(AttenuationLaw):
         # is 251 points, so typing it costs nothing, and the interpolator is
         # rebuilt on every call regardless.
         dtype = lam.dtype if lam.dtype.kind == "f" else np.dtype(np.float64)
+
+        # Outside the tabulated wavelengths we hold the curve at its edge
+        # values (extrapolating the spline sends the optical depth negative)
         func = interpolate.interp1d(
             np.asarray(self.data["mw_df_lam"][::-1], dtype=dtype),
             np.asarray(self.data["mw_df_chi"][::-1], dtype=dtype),
             kind=interp,
-            fill_value="extrapolate",
+            bounds_error=False,
+            fill_value=(
+                self.data["mw_df_chi"][-1],
+                self.data["mw_df_chi"][0],
+            ),
         )
         out = func(np.asarray(lam, dtype=dtype)) / dtype.type(self.tau_lam_v)
 
@@ -882,11 +889,17 @@ class MWN18(AttenuationLaw):
             float/array, float
                 The optical depth.
         """
+        # Outside the tabulated wavelengths we hold the curve at its edge
+        # values (extrapolating the spline sends the optical depth negative)
         func = interpolate.interp1d(
             self.data["mw_df_lam"][::-1],
             self.data["mw_df_chi"][::-1],
             kind=interp,
-            fill_value="extrapolate",
+            bounds_error=False,
+            fill_value=(
+                self.data["mw_df_chi"][-1],
+                self.data["mw_df_chi"][0],
+            ),
         )
         return func(lam)
 
@@ -1001,8 +1014,10 @@ class GrainModels(AttenuationLaw):
                 f"Available submodels are: "
                 f"{', '.join(available_models[model])}"
             )
-        # Initialise the grain model and its submodel
-        self.extmodel = getattr(grain_models, self.model)(self.submodel)
+        # Initialise the grain model and its submodel (dust_extinction only
+        # knows the ZDA04 curve by its own name for it, BARE-GR-S)
+        extname = "BARE-GR-S" if model == "ZDA04" else self.submodel
+        self.extmodel = getattr(grain_models, self.model)(extname)
 
     def __repr__(self):
         """Return a string representation of the GrainModels object."""
@@ -1172,7 +1187,7 @@ class ParametricLi08(AttenuationLaw):
         OPT_NIR_slope=7.56,
         FUV_slope=61.2,
         bump=0.0,
-        model="Calzetti",
+        model=None,
     ):
         """Initialise the dust curve.
 
@@ -1189,7 +1204,10 @@ class ParametricLi08(AttenuationLaw):
                 strength (-0.005< bump <0.06)
             model (str):
                 Fixing attenuation/extinction curve to one of the known
-                templates: MW, SMC, LMC, Calzetti
+                templates: MW, SMC, LMC, Calzetti. A template replaces
+                the slope and bump parameters above. Default is None, which
+                uses the parameters as given (their defaults are the
+                Calzetti template).
         """
         description = (
             "Parametric attenuation curve; with option"
