@@ -1807,12 +1807,29 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             if replace_model in model._parents:
                 model._parents.remove(replace_model)
             if model._is_combining and replace_model in model.combine:
+                # The replacement takes the old model's place (keeping the
+                # order and any repeats)
                 model._combine = tuple(
-                    m for m in model.combine if m.label != replace_model.label
+                    new_model if m is replace_model else m
+                    for m in model.combine
                 )
             if model._is_transforming and model.apply_to == replace_model:
                 model._apply_to = new_model
             model._replace_generator_dependency(replace_model, new_model)
+
+            # Are we scaling by the old model? (scalers are stored by label)
+            if replace_label in model._scale_by:
+                model._scale_by = tuple(
+                    new_model.label if s == replace_label else s
+                    for s in model._scale_by
+                )
+
+            # Related models are unpacked too, so the old model would sneak
+            # back into the tree if we left it here
+            if replace_model in model.related_models:
+                model.related_models.remove(replace_model)
+                model.related_models.add(new_model)
+
             if replace_label in model._models:
                 model._models.pop(replace_label)
 
