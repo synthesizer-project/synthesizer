@@ -17,28 +17,7 @@ Example usage::
 """
 
 from synthesizer.emission_models.base_model import EmissionModel
-from synthesizer.emission_models.parameters import ParameterList
-
-
-def _each_generator(generator):
-    """Iterate over the generators a generator argument stands for.
-
-    A generator argument is usually one generator, but it can also be a
-    declaration that the model should be varied over several of them, in which
-    case whatever is being set up has to be set up on each.
-
-    Args:
-        generator (Generator/ParameterList):
-            The generator, or a declaration listing several.
-
-    Returns:
-        list:
-            The generators.
-    """
-    if isinstance(generator, ParameterList):
-        return list(generator.values)
-
-    return [generator]
+from synthesizer.emission_models.utils import bind_generator
 
 
 class DustEmission(EmissionModel):
@@ -80,15 +59,14 @@ class DustEmission(EmissionModel):
             **kwargs (dict): Additional keyword arguments to pass to the
                 parent class.
         """
-        # Attach both models if they are not None to the dust emission
-        # generator. The generator can also be a declaration that it should be
-        # varied over several generators, in which case each of them needs the
-        # same wiring.
+        # If we have both models attach them to a copy of the dust emission
+        # generator, since the original could also be used by another model.
         if dust_lum_intrinsic is not None and dust_lum_attenuated is not None:
-            for generator in _each_generator(dust_emission_model):
-                generator.set_energy_balance(
-                    dust_lum_intrinsic, dust_lum_attenuated
-                )
+            dust_emission_model = bind_generator(
+                dust_emission_model,
+                intrinsic=dust_lum_intrinsic,
+                attenuated=dust_lum_attenuated,
+            )
         EmissionModel.__init__(
             self,
             grid=grid,

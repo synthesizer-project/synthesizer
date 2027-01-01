@@ -34,6 +34,7 @@ from synthesizer.emission_models.transformers import (
     DopplerBroadening,
     EscapingFraction,
 )
+from synthesizer.emission_models.utils import bind_generator
 from synthesizer.exceptions import (
     InconsistentParameter,
 )
@@ -845,7 +846,10 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
 
     def _make_torus(self, torus_emission_model, **kwargs):
         """Make the torus spectra."""
-        torus_emission_model.set_scaler(self.disc_incident_isotropic)
+        torus_emission_model = bind_generator(
+            torus_emission_model,
+            scaler=self.disc_incident_isotropic,
+        )
 
         return BlackHoleEmissionModel(
             label="torus",

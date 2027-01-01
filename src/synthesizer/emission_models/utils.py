@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -15,6 +16,7 @@ from synthesizer import exceptions
 from synthesizer.emission_models.parameters import (  # noqa: F401
     VARIATION_TYPES,
     ParameterFunction,
+    ParameterList,
 )
 from synthesizer.units import accepts
 from synthesizer.utils import (
@@ -86,6 +88,42 @@ def _apply_broadening_to_model(model, label, velocity_dispersion, kwargs):
     )
 
     return broadened
+
+
+def bind_generator(generator, scaler=None, intrinsic=None, attenuated=None):
+    """Get a copy of a generator which is scaled by the given models.
+
+    A generator holds the models it's scaled by, so binding the one passed by
+    the user would change any other model it's used in. The copy is shallow,
+    so any parameter arrays are still shared.
+
+    Args:
+        generator (Generator/ParameterList):
+            The generator, or a declaration that the model should be varied
+            over several (in which case each of them is copied).
+        scaler (EmissionModel):
+            The model to scale the emission by.
+        intrinsic (EmissionModel):
+            The model of the emission before it's absorbed, for energy balance.
+            Must be given with attenuated, in place of a scaler.
+        attenuated (EmissionModel):
+            The model of the emission after it's absorbed, for energy balance.
+
+    Returns:
+        Generator/ParameterList:
+            The copy.
+    """
+    bound = copy.copy(generator)
+    if isinstance(generator, ParameterList):
+        bound.values = [
+            bind_generator(value, scaler, intrinsic, attenuated)
+            for value in generator.values
+        ]
+    elif scaler is not None:
+        bound.set_scaler(scaler)
+    else:
+        bound.set_energy_balance(intrinsic, attenuated)
+    return bound
 
 
 def check_removed_overrides(**overrides):

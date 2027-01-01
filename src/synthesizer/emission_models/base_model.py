@@ -2417,6 +2417,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                     emitter,
                     nthreads,
                     out_dtype=out_dtype,
+                    this_mask=this_mask,
                 )
             except Exception as e:
                 if sys.version_info >= (3, 11):
@@ -2747,6 +2748,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                     particle_spectra,
                     out_dtype=out_dtype,
                     nthreads=nthreads,
+                    this_mask=this_mask,
                 )
             except Exception as e:
                 if sys.version_info >= (3, 11):

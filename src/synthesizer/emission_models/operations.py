@@ -10,7 +10,7 @@ These classes should not be used directly.
 import os
 
 import numpy as np
-from unyt import Hz, erg, s, unyt_array
+from unyt import Hz, Lsun, erg, s, unyt_array
 
 from synthesizer import exceptions
 from synthesizer.emission_models.extractors.extractor import (
@@ -33,6 +33,76 @@ from synthesizer.units import get_quantity_unit
 from synthesizer.utils.operation_timers import timed, timer
 from synthesizer.utils.precision import resolve_out_dtype
 from synthesizer.utils.util_funcs import as_contiguous
+
+
+def _get_contributors(model, emitter):
+    """Find what contributes to the emission of a model.
+
+    Args:
+        model (EmissionModel/str):
+            The model, or the label of an emission made by another model.
+        emitter (Stars/BlackHoles/Gas/Galaxy):
+            The emitter.
+
+    Returns:
+        np.ndarray/bool:
+            The particles (or the age and metallicity bins of a parametric
+            emitter) which contribute, or True if it could be any of them.
+    """
+    # We can't tell what went into an emission made by another model
+    if isinstance(model, str):
+        return True
+
+    # Follow the model back to the extractions
+    if model._is_transforming:
+        return _get_contributors(model.apply_to, emitter)
+    if model._is_combining:
+        contributors = False
+        for child in model.combine:
+            contributors = contributors | _get_contributors(child, emitter)
+        return contributors
+    if not model._is_extracting or len(model.masks) == 0:
+        return True
+
+    mask = None
+    for mask_dict in model.masks:
+        mask = emitter.get_mask(
+            **mask_dict, mask=mask, attr_override_obj=model
+        )
+    return mask
+
+
+def check_integrated_mask(this_model, emitter, this_mask):
+    """Check a mask selects everything in an integrated emission.
+
+    The particles have already been summed in an integrated emission, so it
+    can't be transformed for only some of them. The mask has no effect if it
+    selects everything which contributes to the emission, e.g. because the
+    emission was extracted with the same mask.
+
+    Args:
+        this_model (EmissionModel):
+            The model defining the transformation.
+        emitter (Stars/BlackHoles/Gas/Galaxy):
+            The emitter.
+        this_mask (np.ndarray):
+            The mask of the model.
+
+    Raises:
+        InconsistentArguments:
+            If the mask leaves out part of the emission.
+    """
+    if np.all(this_mask):
+        return
+    contributors = _get_contributors(this_model.apply_to, emitter)
+    if np.any(contributors & ~np.asarray(this_mask)):
+        raise exceptions.InconsistentArguments(
+            f"The mask on '{this_model.label}' only selects part of "
+            f"'{this_model._apply_to_label}', which has already been "
+            "integrated. Use per_particle=True to transform some of the "
+            "particles, or put the same mask on the model which extracts "
+            "the emission."
+        )
 
 
 def check_population_params(this_model, emitter, operator):
@@ -487,6 +557,57 @@ class Generation:
         # Attach the emission generation model
         self._generator = generator
 
+    def _get_template_luminosity(self, this_model, emitter, this_mask):
+        """Get the bolometric luminosity to scale a template by.
+
+        Args:
+            this_model (EmissionModel):
+                The model using the template, which can fix the luminosity.
+            emitter (Stars/BlackHoles/Galaxy):
+                The emitter to generate the emission for.
+            this_mask (np.ndarray):
+                The mask to apply to the emitter, or None.
+
+        Returns:
+            unyt_array:
+                The luminosity of each particle for a per particle model
+                (zero if it's masked out), otherwise their total.
+
+        Raises:
+            InconsistentArguments:
+                If there is neither a single luminosity nor one per particle.
+        """
+        luminosity = get_param(
+            "bolometric_luminosity",
+            this_model,
+            None,
+            emitter,
+            preserve_units=True,
+        )
+
+        # A plain number is in the units the emitter would use
+        if not isinstance(luminosity, unyt_array):
+            luminosity = luminosity * get_quantity_unit(
+                emitter, "bolometric_luminosity"
+            )
+
+        # A single value applies to every particle
+        nparticles = getattr(emitter, "nparticles", 1)
+        if luminosity.size not in (1, nparticles):
+            raise exceptions.InconsistentArguments(
+                f"bolometric_luminosity has {luminosity.size} values but the "
+                f"{emitter.__class__.__name__} has {nparticles} particles."
+            )
+        values = np.broadcast_to(luminosity.to_value(Lsun), (nparticles,))
+
+        # Masked out particles don't emit
+        if this_mask is not None:
+            values = np.where(this_mask, values, 0)
+
+        if not this_model.per_particle:
+            values = np.sum(values)
+        return unyt_array(values, Lsun)
+
     @timed("Generation._generate_spectra")
     def _generate_spectra(
         self,
@@ -498,6 +619,7 @@ class Generation:
         emitter,
         nthreads=1,
         out_dtype=None,
+        this_mask=None,
     ):
         """Generate the spectra for a given model.
 
@@ -520,6 +642,8 @@ class Generation:
                 The dtype of the generated spectra, passed to the generator
                 which produces its output at this precision. Defaults to the
                 global default output dtype.
+            this_mask (np.ndarray):
+                The mask to apply to the emitter. Only used by templates.
 
         Returns:
             dict:
@@ -557,7 +681,7 @@ class Generation:
             # If we have a template we need to generate the spectra
             # for each model
             sed = generator.get_spectra(
-                emitter.bolometric_luminosity,
+                self._get_template_luminosity(this_model, emitter, this_mask),
                 out_dtype=out_dtype,
             )
         else:
@@ -600,6 +724,7 @@ class Generation:
         particle_spectra,
         nthreads=1,
         out_dtype=None,
+        this_mask=None,
     ):
         """Generate the lines for a given model.
 
@@ -632,6 +757,8 @@ class Generation:
                 The dtype of the generated lines, passed to the generator
                 which produces its output at this precision. Defaults to the
                 global default output dtype.
+            this_mask (np.ndarray):
+                The mask to apply to the emitter. Only used by templates.
 
         Returns:
             dict:
@@ -673,7 +800,7 @@ class Generation:
             # If we have a template we need to generate the spectra
             # for each model
             spectra = generator.get_spectra(
-                emitter.bolometric_luminosity,
+                self._get_template_luminosity(this_model, emitter, this_mask),
                 out_dtype=out_dtype,
             )
             out_lines = LineCollection(
@@ -859,7 +986,8 @@ class Transformation:
         Raises:
             InconsistentArguments:
                 If an integrated model is given a parameter with one value
-                per population.
+                per population, or a mask which only selects some of the
+                particles in the emission.
         """
         # Get the spectra to apply dust to
         if this_model.per_particle:
@@ -914,6 +1042,16 @@ class Transformation:
             emitter, "get_population_mask"
         ):
             this_mask = emitter.get_population_mask(this_mask)
+
+        # An integrated emission can't be transformed for only some particles
+        if not this_model.per_particle and this_mask is not None:
+            if not np.any(this_mask):
+                # There is nothing to transform. This has to be a copy since
+                # the model may go on to scale it in place.
+                emissions[this_model.label] = apply_to.scale(1.0)
+                cache_model_params(this_model, emitter)
+                return emissions, particle_emissions
+            check_integrated_mask(this_model, emitter, this_mask)
 
         # Apply the transform to the emission
         emission = self.transformer._transform(

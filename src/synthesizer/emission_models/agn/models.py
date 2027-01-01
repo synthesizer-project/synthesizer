@@ -22,6 +22,7 @@ from synthesizer.emission_models.transformers import (
     CoveringFraction,
     EscapingFraction,
 )
+from synthesizer.emission_models.utils import bind_generator
 
 
 def _get_child_kwargs(kwargs):
@@ -559,7 +560,10 @@ class TorusEmission(BlackHoleEmissionModel):
                 label="disc_incident",
                 **_get_child_kwargs(kwargs),
             )
-        torus_emission_model.set_scaler(disc_incident)
+        torus_emission_model = bind_generator(
+            torus_emission_model,
+            scaler=disc_incident,
+        )
         BlackHoleEmissionModel.__init__(
             self,
             label=label,
