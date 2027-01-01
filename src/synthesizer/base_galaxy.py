@@ -3478,16 +3478,12 @@ class BaseGalaxy:
     def clear_weights(self):
         """Clear all cached grid weights.
 
-        This clears all grid weights calculated using different
-        methods from this base galaxy, and resets the
-        `_grid_weights` dictionary.
+        This clears the grid weights stored on each of the galaxy's
+        components.
         """
-        if self.stars is not None:
-            if hasattr(self.stars, "_grid_weights"):
-                self._grid_weights = {"cic": {}, "ngp": {}}
-        if self.black_holes is not None:
-            if hasattr(self.black_holes, "_grid_weights"):
-                self._grid_weights = {"cic": {}, "ngp": {}}
+        for component in (self.stars, self.gas, self.black_holes):
+            if component is not None:
+                component.clear_weights()
 
     def plot_spectroscopy(
         self,

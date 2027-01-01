@@ -51,14 +51,19 @@ def _get_region_kwargs(kwargs, region):
 
     Returns:
         dict:
-            The arguments, where ionisation_parameter and hydrogen_density
+            The arguments, where the ionisation parameter and hydrogen density
             use the region's value (e.g. ionisation_parameter_nlr) if only
-            that was passed.
+            that was passed. The BLR's column density is always used unless
+            another is passed.
     """
     region_kwargs = dict(kwargs)
     for param in ("ionisation_parameter", "hydrogen_density"):
         if f"{param}_{region}" in kwargs:
             region_kwargs.setdefault(param, f"{param}_{region}")
+
+    # Only BLR grids have a column density, which black holes always define
+    if region == "blr":
+        region_kwargs.setdefault("column_density", "column_density_blr")
     return region_kwargs
 
 

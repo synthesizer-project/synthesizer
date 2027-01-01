@@ -235,7 +235,7 @@ class Extractor(ABC):
         """Extract the line luminosities from the grid for the emitter."""
         pass
 
-    def _can_cache_grid_weights(self, model, mask):
+    def _can_cache_grid_weights(self, model, mask, emitter=None):
         """Check whether the emitter's stored grid weights can be used.
 
         The grid weights only depend on the emitter and the grid unless a
@@ -248,11 +248,17 @@ class Extractor(ABC):
                 The emission model object.
             mask (np.ndarray of bool):
                 The mask applied to the emitter, or None.
+            emitter (Stars/BlackHoles/Gas):
+                The emitter, which may not store its grid weights.
 
         Returns:
             bool:
                 True if the stored grid weights can be reused and stored.
         """
+        # Some emitters (e.g. black holes) never store their weights
+        if not getattr(emitter, "_cache_grid_weights", True):
+            return False
+
         # Masked weights are always specific to the extraction
         if mask is not None:
             return False
@@ -509,7 +515,7 @@ class IntegratedParticleExtractor(ParticleExtractorBase):
                 nthreads = os.cpu_count()
 
             # Get the grid_weights if they exist and can be reused
-            if self._can_cache_grid_weights(model, mask):
+            if self._can_cache_grid_weights(model, mask, emitter):
                 grid_weights = emitter._grid_weights.get(
                     grid_assignment_method.lower(),
                     {},
@@ -541,7 +547,7 @@ class IntegratedParticleExtractor(ParticleExtractorBase):
         # If the grid weights can be reused then lets store them in case
         # we can make use of them later
         if (
-            self._can_cache_grid_weights(model, mask)
+            self._can_cache_grid_weights(model, mask, emitter)
             and self._grid.grid_name
             not in emitter._grid_weights[grid_assignment_method.lower()]
         ):
@@ -628,7 +634,7 @@ class IntegratedParticleExtractor(ParticleExtractorBase):
                 nthreads = os.cpu_count()
 
             # Get the grid_weights if they exist and can be reused
-            if self._can_cache_grid_weights(model, mask):
+            if self._can_cache_grid_weights(model, mask, emitter):
                 grid_weights = emitter._grid_weights.get(
                     grid_assignment_method.lower(),
                     {},
@@ -683,7 +689,7 @@ class IntegratedParticleExtractor(ParticleExtractorBase):
         # If the grid weights can be reused then lets store them in case
         # we can make use of them later
         if (
-            self._can_cache_grid_weights(model, mask)
+            self._can_cache_grid_weights(model, mask, emitter)
             and self._grid.grid_name
             not in emitter._grid_weights[grid_assignment_method.lower()]
         ):
@@ -1087,7 +1093,7 @@ class ParticleExtractor(ParticleExtractorBase):
         # spectra; the integrated machinery is cheaper than reducing the full
         # per-particle spectra array.
         emitter_attr_names = (*self._emitter_attributes, self._weight_label)
-        if self._can_cache_grid_weights(model, mask):
+        if self._can_cache_grid_weights(model, mask, emitter):
             grid_weights = emitter._grid_weights.get(
                 grid_assignment_method.lower(),
                 {},
@@ -1137,7 +1143,7 @@ class ParticleExtractor(ParticleExtractorBase):
         # If the grid weights can be reused then lets store them in case
         # we can make use of them later.
         if (
-            self._can_cache_grid_weights(model, mask)
+            self._can_cache_grid_weights(model, mask, emitter)
             and self._grid.grid_name
             not in emitter._grid_weights[grid_assignment_method.lower()]
         ):
@@ -1282,7 +1288,7 @@ class ParticleExtractor(ParticleExtractorBase):
         # integrated line spectra are computed through the integrated machinery
         # rather than by reducing the per-particle line arrays.
         emitter_attr_names = (*self._emitter_attributes, self._weight_label)
-        if self._can_cache_grid_weights(model, mask):
+        if self._can_cache_grid_weights(model, mask, emitter):
             grid_weights = emitter._grid_weights.get(
                 grid_assignment_method.lower(),
                 {},
@@ -1370,7 +1376,7 @@ class ParticleExtractor(ParticleExtractorBase):
         # If the grid weights can be reused then lets store them in case
         # we can make use of them later.
         if (
-            self._can_cache_grid_weights(model, mask)
+            self._can_cache_grid_weights(model, mask, emitter)
             and self._grid.grid_name
             not in emitter._grid_weights[grid_assignment_method.lower()]
         ):

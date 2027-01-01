@@ -106,7 +106,7 @@ class TestUnifiedAGNParameters:
         ("param", "value"),
         [
             ("hydrogen_density_blr", 1e10 / cm**3),
-            ("hydrogen_density_nlr", 1e6 / cm**3),
+            ("hydrogen_density_nlr", 1e3 / cm**3),
             ("ionisation_parameter_blr", 0.02),
             ("ionisation_parameter_nlr", 0.05),
             ("covering_fraction_blr", 0.5),

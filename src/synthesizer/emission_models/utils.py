@@ -492,8 +492,8 @@ def get_linear_axis_value(axis_name, units, model, emitter):
     parameters, then the emitter). For a log10 axis the linear value is
     preferred and converted to the axis' units before anything is logged, so
     a value given with units (e.g. a density in m**-3 on a cm**-3 axis) is
-    placed correctly, and a log10 attribute cached on the emitter by an
-    earlier lookup can't shadow a later change to the linear value.
+    placed correctly, and a log10 attribute of the emitter can't shadow a
+    later change to the linear value.
 
     Args:
         axis_name (str):
@@ -709,9 +709,9 @@ def get_param(
             _visited=_visited,
         )
         if value is not None:
-            # Attach this to the emitter so we don't have to do this again
+            # This isn't stored on the emitter, where it would outlive a
+            # change to the value it came from
             value = np.log10(value)
-            setattr(emitter, param, value)
 
     # Lets just check we don't have the singular/plural version of the
     # parameter if we still have nothing

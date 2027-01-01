@@ -61,15 +61,16 @@ class BlackHole(BlackholesComponent):
         bolometric_luminosity=None,
         metallicity=None,
         ionisation_parameter_blr=0.1,
-        hydrogen_density_blr=1e9 / cm**3,
+        hydrogen_density_blr=None,
         covering_fraction_blr=0.1,
-        velocity_dispersion_blr=2000 * km / s,
+        velocity_dispersion_blr=None,
         ionisation_parameter_nlr=0.01,
-        hydrogen_density_nlr=1e4 / cm**3,
+        hydrogen_density_nlr=None,
         covering_fraction_nlr=0.1,
-        velocity_dispersion_nlr=500 * km / s,
-        theta_torus=10 * deg,
+        velocity_dispersion_nlr=None,
+        theta_torus=None,
         fesc=None,
+        column_density_blr=23.0,
         **kwargs,
     ):
         """Intialise the BlackHole instance.
@@ -101,23 +102,31 @@ class BlackHole(BlackholesComponent):
             ionisation_parameter_blr (np.ndarray of float):
                 The ionisation parameter of the broad line region.
             hydrogen_density_blr (np.ndarray of float):
-                The hydrogen density of the broad line region.
+                The hydrogen density of the broad line region. Defaults to
+                1e9 cm^-3.
             covering_fraction_blr (np.ndarray of float):
                 The covering fraction of the broad line region (effectively
                 the escape fraction).
             velocity_dispersion_blr (np.ndarray of float):
-                The velocity dispersion of the broad line region.
+                The velocity dispersion of the broad line region. Defaults
+                to 2000 km/s.
             ionisation_parameter_nlr (np.ndarray of float):
                 The ionisation parameter of the narrow line region.
             hydrogen_density_nlr (np.ndarray of float):
-                The hydrogen density of the narrow line region.
+                The hydrogen density of the narrow line region. Defaults to
+                1e4 cm^-3.
             covering_fraction_nlr (np.ndarray of float):
                 The covering fraction of the narrow line region (effectively
                 the escape fraction).
             velocity_dispersion_nlr (np.ndarray of float):
-                The velocity dispersion of the narrow line region.
+                The velocity dispersion of the narrow line region. Defaults
+                to 500 km/s.
             theta_torus (np.ndarray of float):
-                The angle of the torus.
+                The angle of the torus. Defaults to 10 degrees.
+            column_density_blr (np.ndarray of float):
+                The log10 of the hydrogen column density of the broad line
+                region in cm^-2. Only used by grids with a column density
+                axis.
             fesc (np.ndarray of float):
                 The escape fraction of the black hole. If None then the
                 escape fraction is set to 0.0.
@@ -146,6 +155,7 @@ class BlackHole(BlackholesComponent):
             covering_fraction_nlr=covering_fraction_nlr,
             velocity_dispersion_nlr=velocity_dispersion_nlr,
             theta_torus=theta_torus,
+            column_density_blr=column_density_blr,
             **kwargs,
         )
 

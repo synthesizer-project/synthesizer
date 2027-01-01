@@ -32,6 +32,27 @@ from synthesizer.units import Quantity, accepts
 from synthesizer.utils import scalar_to_array
 
 
+def _alias(name):
+    """Make a property which is another name for an attribute.
+
+    Args:
+        name (str):
+            The name of the attribute.
+
+    Returns:
+        property:
+            The property, which reads and sets the attribute.
+    """
+
+    def getter(self):
+        return getattr(self, name)
+
+    def setter(self, value):
+        setattr(self, name, value)
+
+    return property(getter, setter, doc=f"Another name for {name}.")
+
+
 class BlackHoles(Particles, BlackholesComponent):
     """The particle BlackHoles class.
 
@@ -58,6 +79,19 @@ class BlackHoles(Particles, BlackholesComponent):
 
     # Define quantities
     smoothing_lengths = Quantity("spatial")
+
+    # The properties are stored under their singular names, shared with the
+    # parametric BlackHole. These plural names read and set the same values.
+    masses = _alias("mass")
+    _masses = _alias("_mass")
+    accretion_rates = _alias("accretion_rate")
+    accretion_rates_eddington = _alias("accretion_rate_eddington")
+    epsilons = _alias("epsilon")
+    metallicities = _alias("metallicity")
+    spins = _alias("spin")
+    inclinations = _alias("inclination")
+    bolometric_luminosities = _alias("bolometric_luminosity")
+    blue_bump_temperatures = _alias("blue_bump_temperature")
 
     @accepts(
         masses=Msun.in_base("galactic"),
@@ -90,17 +124,18 @@ class BlackHoles(Particles, BlackholesComponent):
         smoothing_lengths=None,
         centre=None,
         ionisation_parameter_blr=0.1,
-        hydrogen_density_blr=1e9 / cm**3,
+        hydrogen_density_blr=None,
         covering_fraction_blr=0.1,
-        velocity_dispersion_blr=2000 * km / s,
+        velocity_dispersion_blr=None,
         ionisation_parameter_nlr=0.01,
-        hydrogen_density_nlr=1e4 / cm**3,
+        hydrogen_density_nlr=None,
         covering_fraction_nlr=0.1,
-        velocity_dispersion_nlr=500 * km / s,
-        theta_torus=10 * deg,
+        velocity_dispersion_nlr=None,
+        theta_torus=None,
         tau_v=None,
         fesc=None,
         kernel_gamma=1.0,
+        column_density_blr=23.0,
         **kwargs,
     ):
         """Intialise the BlackHoles instance.
@@ -147,23 +182,31 @@ class BlackHoles(Particles, BlackholesComponent):
             ionisation_parameter_blr (np.ndarray of float):
                 The ionisation parameter of the broad line region.
             hydrogen_density_blr (np.ndarray of float):
-                The hydrogen density of the broad line region.
+                The hydrogen density of the broad line region. Defaults to
+                1e9 cm^-3.
             covering_fraction_blr (np.ndarray of float):
                 The covering fraction of the broad line region (effectively
                 the escape fraction).
             velocity_dispersion_blr (np.ndarray of float):
-                The velocity dispersion of the broad line region.
+                The velocity dispersion of the broad line region. Defaults
+                to 2000 km/s.
             ionisation_parameter_nlr (np.ndarray of float):
                 The ionisation parameter of the narrow line region.
             hydrogen_density_nlr (np.ndarray of float):
-                The hydrogen density of the narrow line region.
+                The hydrogen density of the narrow line region. Defaults to
+                1e4 cm^-3.
             covering_fraction_nlr (np.ndarray of float):
                 The covering fraction of the narrow line region (effectively
                 the escape fraction).
             velocity_dispersion_nlr (np.ndarray of float):
-                The velocity dispersion of the narrow line region.
+                The velocity dispersion of the narrow line region. Defaults
+                to 500 km/s.
             theta_torus (np.ndarray of float):
-                The angle of the torus.
+                The angle of the torus. Defaults to 10 degrees.
+            column_density_blr (np.ndarray of float):
+                The log10 of the hydrogen column density of the broad line
+                region in cm^-2. Only used by grids with a column density
+                axis.
             tau_v (np.ndarray of float):
                 The optical depth of the dust model.
             fesc (np.ndarray of float):
@@ -180,6 +223,12 @@ class BlackHoles(Particles, BlackholesComponent):
         spins = scalar_to_array(spins)
         metallicities = scalar_to_array(metallicities)
         smoothing_lengths = scalar_to_array(smoothing_lengths)
+
+        # The luminosities are given by a kwarg, which can have either name
+        if "bolometric_luminosities" in kwargs:
+            kwargs["bolometric_luminosity"] = kwargs.pop(
+                "bolometric_luminosities"
+            )
 
         # Instantiate parents
         Particles.__init__(
@@ -213,33 +262,13 @@ class BlackHoles(Particles, BlackholesComponent):
             covering_fraction_nlr=covering_fraction_nlr,
             velocity_dispersion_nlr=velocity_dispersion_nlr,
             theta_torus=theta_torus,
+            column_density_blr=column_density_blr,
             **kwargs,
         )
 
         # Set a front facing clone of the number of particles with clearer
         # naming
         self.nbh = self.nparticles
-
-        # Make pointers to the singular black hole attributes for consistency
-        # in the backend
-        for singular, plural in [
-            ("mass", "masses"),
-            ("accretion_rate", "accretion_rates"),
-            ("metallicity", "metallicities"),
-            ("spin", "spins"),
-            ("inclination", "inclinations"),
-            ("bolometric_luminosity", "bolometric_luminosities"),
-            ("accretion_rate_eddington", "accretion_rates_eddington"),
-            ("epsilon", "epsilons"),
-        ]:
-            setattr(self, plural, getattr(self, singular))
-
-        # blue_bump_temperature is an optional kwarg, so link the singular
-        # and plural versions to whichever was passed (or calculated)
-        if getattr(self, "blue_bump_temperatures", None) is not None:
-            self.blue_bump_temperature = self.blue_bump_temperatures
-        elif getattr(self, "blue_bump_temperature", None) is not None:
-            self.blue_bump_temperatures = self.blue_bump_temperature
 
         # Set the smoothing lengths
         self.smoothing_lengths = smoothing_lengths
@@ -254,9 +283,6 @@ class BlackHoles(Particles, BlackholesComponent):
         self.inclination = (
             np.random.uniform(low=0.0, high=np.pi / 2.0, size=self.nbh) * rad
         )
-
-        self.inclination.convert_to_units("rad")
-        self.cosine_inclination = np.cos(self.inclination.ndview)
 
     def calculate_ionising_luminosity(self):
         """Calculates the ionising luminosity of the blackhole(s).

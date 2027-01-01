@@ -304,6 +304,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             cosine_inclination=0.5,
             hydrogen_density="hydrogen_density_blr",
             ionisation_parameter="ionisation_parameter_blr",
+            column_density="column_density_blr",
             **kwargs,
         )
 
@@ -322,6 +323,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             extract="incident",
             hydrogen_density="hydrogen_density_blr",
             ionisation_parameter="ionisation_parameter_blr",
+            column_density="column_density_blr",
             **kwargs,
         )
 
@@ -332,6 +334,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             extract="incident",
             hydrogen_density="hydrogen_density_blr",
             ionisation_parameter="ionisation_parameter_blr",
+            column_density="column_density_blr",
             mask_attr="torus_edgeon_cond",
             torus_edgeon_cond=torus_edgeon_handler,
             mask_thresh=90 * deg,
@@ -379,6 +382,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             extract="transmitted",
             hydrogen_density="hydrogen_density_blr",
             ionisation_parameter="ionisation_parameter_blr",
+            column_density="column_density_blr",
             mask_attr="torus_edgeon_cond",
             torus_edgeon_cond=torus_edgeon_handler,
             mask_thresh=90 * deg,
@@ -405,6 +409,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             cosine_inclination=0.5,
             hydrogen_density="hydrogen_density_blr",
             ionisation_parameter="ionisation_parameter_blr",
+            column_density="column_density_blr",
             **kwargs,
         )
 
@@ -746,6 +751,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             cosine_inclination=0.5,
             hydrogen_density="hydrogen_density_blr",
             ionisation_parameter="ionisation_parameter_blr",
+            column_density="column_density_blr",
             **kwargs,
         )
 
@@ -770,6 +776,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             cosine_inclination=0.5,
             hydrogen_density="hydrogen_density_blr",
             ionisation_parameter="ionisation_parameter_blr",
+            column_density="column_density_blr",
             **kwargs,
         )
 
