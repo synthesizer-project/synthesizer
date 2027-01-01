@@ -2,10 +2,12 @@
 
 import numpy as np
 import pytest
-from unyt import Mpc, Msun, km, rad, s, unyt_array
+from astropy.cosmology import Planck18
+from unyt import Mpc, Msun, Myr, km, rad, s, unyt_array
 
 from synthesizer import exceptions
 from synthesizer.particle.particles import CoordinateGenerator, Particles
+from synthesizer.particle.stars import Stars
 from synthesizer.units import Quantity
 
 
@@ -69,9 +71,9 @@ class TestParticlesCentreAndRadii:
         """Compute correct mass-weighted centre."""
         sp = simple_parts
         sp.calculate_centre_of_mass()
-        # calculate_centre_of_mass sets attribute 'center'
+        # calculate_centre_of_mass sets attribute 'centre'
         expected = np.array([1 / 3, 4 / 3, 0.0])
-        np.testing.assert_allclose(sp.center, expected)
+        np.testing.assert_allclose(sp.centre.to_value(Mpc), expected)
 
     def test_get_radii_success(self, simple_parts):
         """get_radii should return distance norms and store to sp.radii."""
@@ -287,22 +289,40 @@ class TestParticlesProjection:
         assert coords.shape[0] == smls.shape[0]
         assert coords.units == rad and smls.units == rad
 
+    def test_redshift_zero_puts_closest_particle_at_10_pc(self):
+        """At redshift 0 the nearest particle sits 10 pc from the observer."""
+        # Two particles 10 pc off axis, one in front of the centre and one
+        # behind it
+        coords = np.array([[1.0e-5, 0.0, -1.0], [1.0e-5, 0.0, 1.0]]) * Mpc
+        sp = Stars(
+            initial_masses=np.ones(2) * Msun,
+            ages=np.ones(2) * Myr,
+            metallicities=np.full(2, 0.01),
+            coordinates=coords,
+            redshift=0.0,
+            centre=np.zeros(3) * Mpc,
+        )
+
+        # 10 pc off axis at a distance of 10 pc is 45 degrees
+        ang = sp.get_projected_angular_coordinates(cosmo=Planck18)
+        assert ang[0, 0].to_value(rad) == pytest.approx(np.pi / 4)
+
 
 class TestParticlesRotation:
     """Tests for rotation methods including edge-on and face-on."""
 
     @pytest.fixture
     def simple_parts(self):
-        """Create a simple Particles instance with one particle."""
-        coords = np.array([[1.0, 0.0, 0.0]]) * Mpc
-        vels = np.array([[0.0, 1.0, 0.0]]) * (km / s)
+        """Create a simple Particles instance with a rotating pair."""
+        coords = np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]) * Mpc
+        vels = np.array([[0.0, 1.0, 0.0], [0.0, -1.0, 0.0]]) * (km / s)
         return Particles(
             coordinates=coords,
             velocities=vels,
-            masses=np.ones(1) * Msun,
+            masses=np.ones(2) * Msun,
             redshift=0.1,
             softening_lengths=0.01 * Mpc,
-            nparticles=1,
+            nparticles=2,
             centre=np.zeros(3) * Mpc,
         )
 
@@ -329,16 +349,16 @@ class TestParticlesAngularMomentum:
 
     @pytest.fixture
     def simple_parts(self):
-        """Create a simple Particles instance with one particle."""
-        coords = np.array([[1.0, 0.0, 0.0]]) * Mpc
-        vels = np.array([[0.0, 1.0, 0.0]]) * (km / s)
+        """Create a simple Particles instance with a rotating pair."""
+        coords = np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]) * Mpc
+        vels = np.array([[0.0, 1.0, 0.0], [0.0, -1.0, 0.0]]) * (km / s)
         return Particles(
             coordinates=coords,
             velocities=vels,
-            masses=np.ones(1) * Msun,
+            masses=np.ones(2) * Msun,
             redshift=0.1,
             softening_lengths=0.01 * Mpc,
-            nparticles=1,
+            nparticles=2,
             centre=np.zeros(3) * Mpc,
         )
 
@@ -354,6 +374,36 @@ class TestParticlesAngularMomentum:
         expected = np.sum(manual, axis=0)
         out = sp.angular_momentum.to_value("Mpc*Msun*km/s")
         assert np.allclose(out, expected)
+
+    def test_angular_momentum_ignores_offset_and_bulk_motion(
+        self, simple_parts
+    ):
+        """Measure angular momentum about the centre in the rest frame."""
+        sp = simple_parts
+        expected = sp.angular_momentum.to_value("Mpc*Msun*km/s")
+
+        # Move the whole system away from the origin and give it a bulk
+        # velocity, as we would find in a simulation box
+        offset = np.array([20.0, 30.0, 50.0]) * Mpc
+        moved = Particles(
+            coordinates=sp.coordinates + offset,
+            velocities=sp.velocities
+            + np.array([100.0, -200.0, 150.0]) * (km / s),
+            masses=sp.masses,
+            redshift=0.1,
+            softening_lengths=0.01 * Mpc,
+            nparticles=2,
+            centre=offset,
+        )
+
+        # Neither should change the angular momentum
+        out = moved.angular_momentum.to_value("Mpc*Msun*km/s")
+        np.testing.assert_allclose(out, expected, atol=1e-8)
+
+        # And face-on should therefore put the rotation axis along z
+        moved.rotate_face_on()
+        out = moved.angular_momentum.to_value("Mpc*Msun*km/s")
+        np.testing.assert_allclose(out, [0.0, 0.0, -2.0], atol=1e-8)
 
     @pytest.mark.parametrize("attr", ["coordinates", "velocities", "masses"])
     def test_angular_momentum_missing_attr_raises(self, simple_parts, attr):
@@ -392,6 +442,15 @@ class TestParticlesMasking:
         assert m1.tolist() == [False, True, True]
         m2 = sp.get_mask("dummy", 10.0, ">", mask=m1)
         assert m2.tolist() == [False, False, True]
+
+    def test_get_mask_plain_number_attribute(self, simple_parts):
+        """get_mask should expand a plain Python number attribute."""
+        sp = simple_parts
+        sp.dummy = 0.3
+
+        # We should get one value per particle, not an error
+        mask = sp.get_mask("dummy", 0.1, ">")
+        assert mask.tolist() == [True, True, True]
 
     def test_get_mask_none_attribute_raises(self, simple_parts):
         """get_mask should raise if attribute is None."""
