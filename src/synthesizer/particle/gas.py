@@ -164,7 +164,8 @@ class Gas(Particles, Component):
                 The centre of the galaxy in simulation length units.
             metallicity_floor (float):
                 The metallicity floor when using log properties (only matters
-                for baryons). This is used to avoid log(0) errors.
+                for baryons). This is used to avoid log(0) errors. It is
+                applied to the metallicities array passed in, in place.
             tau_v (float):
                 The dust optical depth in the V band.
             **kwargs (dict):

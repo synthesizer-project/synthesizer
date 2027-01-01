@@ -1336,6 +1336,19 @@ class LineCollection:
             lum_units,
             cont_units,
         )
+        # We can't scale in place if we don't own our arrays (e.g. lines
+        # taken straight from a Grid share the Grid's arrays read only)
+        if inplace and not (
+            self._luminosity.flags.writeable
+            and self._continuum.flags.writeable
+        ):
+            raise exceptions.InconsistentArguments(
+                "These lines can't be scaled in place because their arrays "
+                "are read only (lines taken straight from a Grid share the "
+                "Grid's arrays). Use inplace=False to get a scaled copy "
+                "instead."
+            )
+
         # In-place scaling can hand the existing buffers down as outputs.
         out_lum = self._luminosity if inplace else None
         out_cont = self._continuum if inplace else None

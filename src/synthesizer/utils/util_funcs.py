@@ -95,37 +95,6 @@ def get_distance_in_cm(distance_pc=10.0):
     return (distance_pc * pc).to_value(cm)
 
 
-def ensure_array_buffer(obj, attr_name, shape_like, dtype=None):
-    """Return a reusable ndarray buffer on ``obj`` matching ``shape_like``.
-
-    Args:
-        obj (object):
-            Object on which the buffer attribute is stored.
-        attr_name (str):
-            Name of the ndarray attribute to reuse or create.
-        shape_like (np.ndarray):
-            Array whose shape (and, when dtype is None, dtype) define the
-            required buffer.
-        dtype (np.dtype, optional):
-            The dtype for the buffer. Defaults to shape_like's dtype.
-
-    Returns:
-        np.ndarray:
-            Reusable buffer with the same shape as ``shape_like`` at the
-            requested dtype.
-    """
-    target_dtype = shape_like.dtype if dtype is None else np.dtype(dtype)
-    buffer = getattr(obj, attr_name, None)
-    if (
-        buffer is None
-        or buffer.shape != shape_like.shape
-        or buffer.dtype != target_dtype
-    ):
-        buffer = np.empty(shape_like.shape, dtype=target_dtype)
-        setattr(obj, attr_name, buffer)
-    return buffer
-
-
 def rebin_1d(arr, resample_factor, func=np.sum):
     """Rebin a 1D array.
 

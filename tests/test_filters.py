@@ -229,6 +229,33 @@ class TestFilterCollectionAddition:
         for f in fc_combined:
             assert np.sum(f.t > 0) > 0
 
+    def test_add_filter_collection_with_shared_codes(self):
+        """Test adding filters we already have doesn't list them twice."""
+        lam = np.linspace(1000, 6000, 500) * angstrom
+        tophat_dict = {
+            "U": {"lam_eff": 2000 * angstrom, "lam_fwhm": 300 * angstrom},
+            "V": {"lam_eff": 3000 * angstrom, "lam_fwhm": 300 * angstrom},
+        }
+        extra_dict = {
+            "V": {"lam_eff": 3000 * angstrom, "lam_fwhm": 300 * angstrom},
+            "K": {"lam_eff": 5000 * angstrom, "lam_fwhm": 300 * angstrom},
+        }
+        fc1 = FilterCollection(tophat_dict=tophat_dict, new_lam=lam)
+        fc2 = FilterCollection(tophat_dict=extra_dict, new_lam=lam)
+
+        # Add a collection sharing one of our filter codes
+        fc_combined = fc1 + fc2
+
+        # Each filter should be listed once
+        assert fc_combined.filter_codes == ["U", "V", "K"]
+        assert fc_combined.nfilters == len(fc_combined) == 3
+        assert len(fc_combined.pivot_lams) == 3
+
+        # The same goes for a single filter we already hold
+        fc_combined = fc_combined + fc2["K"]
+        assert fc_combined.filter_codes == ["U", "V", "K"]
+        assert fc_combined.nfilters == 3
+
 
 class TestFilterCreation:
     """Tests for Filter creation and basic functionality."""
