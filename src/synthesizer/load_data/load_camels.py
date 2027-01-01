@@ -27,10 +27,89 @@ from synthesizer.exceptions import UnmetDependency
 from synthesizer.load_data.utils import (
     age_lookup_table,
     get_begin_end_pointers,
+    get_subfind_particle_indices,
     lookup_age,
 )
+from synthesizer.synth_warnings import warn
 
 from ..particle.galaxy import Galaxy
+
+
+def _read_part_ids(hf, ptype):
+    """Read the IDs of the snapshot particles of a type, if they are stored.
+
+    Args:
+        hf (h5py.File):
+            The open snapshot file.
+        ptype (int):
+            The particle type.
+
+    Returns:
+        part_ids (np.ndarray of int):
+            IDs of the snapshot particles of this type, or None if the
+            snapshot doesn't store them.
+    """
+    # Not every snapshot keeps the IDs (without them we have to assume the
+    # snapshot is group ordered)
+    if "ParticleIDs" not in hf[f"PartType{ptype}"]:
+        return None
+    return hf[f"PartType{ptype}/ParticleIDs"][:]
+
+
+def _subfind_members(group_file, ptype, part_ids, group_ordered=False):
+    """Find the snapshot indices of the particles bound to each subhalo.
+
+    Args:
+        group_file (string):
+            Path to the Subfind catalogue.
+        ptype (int):
+            The particle type.
+        part_ids (np.ndarray of int):
+            IDs of the snapshot particles of this type, or None if the
+            snapshot doesn't store them.
+        group_ordered (bool):
+            Is the snapshot known to be group ordered (e.g. IllustrisTNG)?
+            If so there's no need to warn when we can't match on IDs.
+
+    Returns:
+        indices (np.ndarray of int or slice):
+            Snapshot indices of the bound particles, in subhalo order.
+    """
+    with h5py.File(group_file, "r") as hf:
+        # Do we have the group information? If not (e.g. a catalogue cut
+        # down to just the subhaloes) all we can do is assume the snapshot
+        # holds the subhalo particles one after another
+        if "Group" not in hf:
+            warn(
+                "The Subfind catalogue has no group information, so the "
+                "subhalo particles are assumed to be the first ones in the "
+                "snapshot, one subhalo after another. Are you sure the "
+                "snapshot is ordered like this?"
+            )
+            return slice(0, int(hf["Subhalo/SubhaloLenType"][:, ptype].sum()))
+
+        # We can only match on IDs if both the catalogue and the snapshot
+        # have them, otherwise the snapshot is assumed to be group ordered
+        has_ids = part_ids is not None and "IDs" in hf and "ID" in hf["IDs"]
+
+        # Without the IDs we can't check the ordering, so let the user know
+        # what we are assuming (unless we know the snapshot is group ordered)
+        if not has_ids and not group_ordered:
+            warn(
+                "Particle IDs are missing from the snapshot or the Subfind "
+                "catalogue, so the snapshot is assumed to be group ordered. "
+                "If it isn't (e.g. CAMELS Simba or Astrid) the subhaloes "
+                "will be given the wrong particles."
+            )
+        return get_subfind_particle_indices(
+            hf["Subhalo/SubhaloLenType"][:],
+            hf["Group/GroupLenType"][:],
+            hf["Subhalo/SubhaloGrNr"][:],
+            hf["Group/GroupFirstSub"][:],
+            ptype,
+            ids=hf["IDs/ID"][:] if has_ids else None,
+            part_ids=part_ids,
+        )
 
 
 def _load_CAMELS(
@@ -174,7 +253,10 @@ def load_CAMELS_IllustrisTNG(
         dtm (float):
             dust-to-metals ratio to apply to all gas particles
         physical (bool):
-            Should the coordinates be converted to physical?
+            Should the lengths (coordinates, smoothing lengths and
+            centres) be converted from comoving to physical? The factor of
+            h is always removed, so they come out in comoving kpc when
+            this is False.
         age_lookup (bool):
             Create a lookup table for ages
         age_lookup_delta_a (float):
@@ -198,6 +280,7 @@ def load_CAMELS_IllustrisTNG(
         h = hf["Header"].attrs["HubbleParam"]
         Om0 = hf["Header"].attrs["Omega0"]
 
+        star_ids = _read_part_ids(hf, 4)
         form_time = hf["PartType4/GFM_StellarFormationTime"][:]
         coods = hf["PartType4/Coordinates"][:]  # kpc (comoving)
         masses = hf["PartType4/Masses"][:]
@@ -206,6 +289,7 @@ def load_CAMELS_IllustrisTNG(
         metallicity = hf["PartType4/GFM_Metallicity"][:]
         hsml = hf["PartType4/SubfindHsml"][:]
 
+        gas_ids = _read_part_ids(hf, 0)
         g_sfr = hf["PartType0/StarFormationRate"][:]
         g_masses = hf["PartType0/Masses"][:]
         g_metals = hf["PartType0/GFM_Metallicity"][:]
@@ -218,6 +302,24 @@ def load_CAMELS_IllustrisTNG(
         lens = hf["Subhalo/SubhaloLenType"][:]
         pos = hf["Subhalo/SubhaloPos"][:]  # kpc (comoving)
 
+    # Keep only the particles bound to subhaloes, in subhalo order (the
+    # IllustrisTNG snapshots are group ordered so don't need the IDs)
+    s_idx = _subfind_members(
+        f"{_dir}/{group_name}", 4, star_ids, group_ordered=True
+    )
+    g_idx = _subfind_members(
+        f"{_dir}/{group_name}", 0, gas_ids, group_ordered=True
+    )
+    form_time, coods, masses, imasses = (
+        a[s_idx] for a in (form_time, coods, masses, imasses)
+    )
+    _metals, metallicity, hsml = (
+        a[s_idx] for a in (_metals, metallicity, hsml)
+    )
+    g_sfr, g_masses, g_metals, g_coods, g_hsml = (
+        a[g_idx] for a in (g_sfr, g_masses, g_metals, g_coods, g_hsml)
+    )
+
     """
     remove wind particles
     """
@@ -226,18 +328,9 @@ def load_CAMELS_IllustrisTNG(
     if verbose:
         print("Wind particles:", np.sum(mask))
 
-    # change len indexes
-    for m in np.where(mask)[0]:
-        # create array of end indexes
-        cum_lens = np.append(0, np.cumsum(lens[:, 4]))
-
-        # which halo does this wind particle belong to?
-        which_halo = np.where(m < cum_lens)[0]
-
-        # check we're not at the end of the array
-        if len(which_halo) > 0:
-            # reduce the length of *this* halo
-            lens[which_halo[0] - 1, 4] -= 1
+    # reduce the length of the subhaloes containing wind particles
+    subhalo = np.repeat(np.arange(len(lens)), lens[:, 4])
+    lens[:, 4] = np.bincount(subhalo[~mask], minlength=len(lens))
 
     # filter particle arrays
     imasses = imasses[~mask]
@@ -257,13 +350,14 @@ def load_CAMELS_IllustrisTNG(
     s_oxygen = _metals[:, 4]
     s_hydrogen = 1.0 - np.sum(_metals[:, 1:], axis=1)
 
-    # Convert comoving coordinates to physical kpc
-    if physical:
-        coods *= scale_factor
-        g_coods *= scale_factor
-        hsml *= scale_factor
-        g_hsml *= scale_factor
-        pos *= scale_factor
+    # Convert the lengths from comoving kpc/h to kpc (the h always comes
+    # out, the scale factor only goes in if we want physical lengths)
+    length_conv = scale_factor / h if physical else 1.0 / h
+    coods *= length_conv
+    g_coods *= length_conv
+    hsml *= length_conv
+    g_hsml *= length_conv
+    pos *= length_conv
 
     # convert formation times to ages
     cosmo = FlatLambdaCDM(H0=h * 100, Om0=Om0)
@@ -352,7 +446,10 @@ def load_CAMELS_Astrid(
         dtm (float):
             dust to metals ratio for all gas particles
         physical (bool):
-            Should properties be converted to physical?
+            Should the lengths (coordinates, smoothing lengths and
+            centres) be converted from comoving to physical? The factor of
+            h is always removed, so they come out in comoving kpc when
+            this is False.
         age_lookup (bool):
             Create a lookup table for ages
         age_lookup_delta_a (float):
@@ -376,15 +473,18 @@ def load_CAMELS_Astrid(
         h = hf["Header"].attrs["HubbleParam"][0]
         Om0 = hf["Header"].attrs["Omega0"][0]
 
+        star_ids = _read_part_ids(hf, 4)
         form_time = hf["PartType4/GFM_StellarFormationTime"][:]
         coods = hf["PartType4/Coordinates"][:]  # kpc (comoving)
         masses = hf["PartType4/Masses"][:]
 
-        imasses = np.ones(len(masses)) * 1.27e-4
+        # Not stored: each gas element (1.27e-3) spawns four star particles
+        imasses = np.ones(len(masses)) * 1.27e-3 / 4
 
         _metals = hf["PartType4/GFM_Metals"][:]
         metallicity = hf["PartType4/GFM_Metallicity"][:]
 
+        gas_ids = _read_part_ids(hf, 0)
         g_sfr = hf["PartType0/StarFormationRate"][:]
         g_masses = hf["PartType0/Masses"][:]
         g_metals = hf["PartType0/GFM_Metallicity"][:]
@@ -426,12 +526,26 @@ def load_CAMELS_Astrid(
         lens = hf["Subhalo/SubhaloLenType"][:]
         pos = hf["Subhalo/SubhaloPos"][:]  # kpc (comoving)
 
-    # Convert comoving coordinates to physical kpc
-    if physical:
-        coods *= scale_factor
-        g_coods *= scale_factor
-        g_hsml *= scale_factor
-        pos *= scale_factor
+    # Keep only the particles bound to subhaloes, in subhalo order
+    s_idx = _subfind_members(f"{_dir}/{group_name}", 4, star_ids)
+    g_idx = _subfind_members(f"{_dir}/{group_name}", 0, gas_ids)
+    ages, coods, masses, imasses = (
+        a[s_idx] for a in (ages, coods, masses, imasses)
+    )
+    metallicity, s_oxygen, s_hydrogen = (
+        a[s_idx] for a in (metallicity, s_oxygen, s_hydrogen)
+    )
+    star_forming, g_masses, g_metals, g_coods, g_hsml = (
+        a[g_idx] for a in (star_forming, g_masses, g_metals, g_coods, g_hsml)
+    )
+
+    # Convert the lengths from comoving kpc/h to kpc (the h always comes
+    # out, the scale factor only goes in if we want physical lengths)
+    length_conv = scale_factor / h if physical else 1.0 / h
+    coods *= length_conv
+    g_coods *= length_conv
+    g_hsml *= length_conv
+    pos *= length_conv
 
     # Cast all particle arrays to a common (user-controlled) dtype to avoid
     # mixed-precision errors in downstream kernels.
@@ -495,7 +609,10 @@ def load_CAMELS_Simba(
         dtm (float):
             dust to metals ratio for all gas particles
         physical (bool):
-            Should properties be converted to physical?
+            Should the lengths (coordinates, smoothing lengths and
+            centres) be converted from comoving to physical? The factor of
+            h is always removed, so they come out in comoving kpc when
+            this is False.
         age_lookup (bool):
             Create a lookup table for ages
         age_lookup_delta_a (float):
@@ -519,6 +636,7 @@ def load_CAMELS_Simba(
         h = hf["Header"].attrs["HubbleParam"]
         Om0 = hf["Header"].attrs["Omega0"]
 
+        star_ids = _read_part_ids(hf, 4)
         form_time = hf["PartType4/StellarFormationTime"][:]
         coods = hf["PartType4/Coordinates"][:]  # kpc (comoving)
         masses = hf["PartType4/Masses"][:]
@@ -527,6 +645,7 @@ def load_CAMELS_Simba(
         )  # * hf['Header'].attrs['MassTable'][1]
         _metals = hf["PartType4/Metallicity"][:]
 
+        gas_ids = _read_part_ids(hf, 0)
         g_sfr = hf["PartType0/StarFormationRate"][:]
         g_masses = hf["PartType0/Masses"][:]
         g_metals = hf["PartType0/Metallicity"][:][:, 0]
@@ -569,12 +688,26 @@ def load_CAMELS_Simba(
         lens = hf["Subhalo/SubhaloLenType"][:]
         pos = hf["Subhalo/SubhaloPos"][:]  # kpc (comoving)
 
-    # Convert comoving coordinates to physical kpc
-    if physical:
-        coods *= scale_factor
-        g_coods *= scale_factor
-        g_hsml *= scale_factor
-        pos *= scale_factor
+    # Keep only the particles bound to subhaloes, in subhalo order
+    s_idx = _subfind_members(f"{_dir}/{group_name}", 4, star_ids)
+    g_idx = _subfind_members(f"{_dir}/{group_name}", 0, gas_ids)
+    ages, coods, masses, imasses = (
+        a[s_idx] for a in (ages, coods, masses, imasses)
+    )
+    metallicity, s_oxygen, s_hydrogen = (
+        a[s_idx] for a in (metallicity, s_oxygen, s_hydrogen)
+    )
+    star_forming, g_masses, g_metals, g_coods, g_hsml = (
+        a[g_idx] for a in (star_forming, g_masses, g_metals, g_coods, g_hsml)
+    )
+
+    # Convert the lengths from comoving kpc/h to kpc (the h always comes
+    # out, the scale factor only goes in if we want physical lengths)
+    length_conv = scale_factor / h if physical else 1.0 / h
+    coods *= length_conv
+    g_coods *= length_conv
+    g_hsml *= length_conv
+    pos *= length_conv
 
     # Cast all particle arrays to a common (user-controlled) dtype to avoid
     # mixed-precision errors in downstream kernels.
