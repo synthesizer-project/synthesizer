@@ -93,7 +93,10 @@ def flux_to_luminosity(flux, cosmo, redshift):
 
     The conversion is done using the formula:
 
-            L = F * 4 * pi * D_L**2 / (1 + z)
+            L = F * 4 * pi * D_L**2
+
+    Note that there is no factor of (1 + z) here, that only applies to
+    flux densities (see fnu_to_lnu).
 
     The result will be in units of erg / s.
 
@@ -119,9 +122,6 @@ def flux_to_luminosity(flux, cosmo, redshift):
 
     # Calculate the luminosity in interim units
     lum = flux * 4 * np.pi * lum_dist**2
-
-    # And redshift
-    lum /= 1 + redshift
 
     return convert_in_place(lum, erg / s)
 

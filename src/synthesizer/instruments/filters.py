@@ -45,6 +45,8 @@ from synthesizer.units import (
     Quantity,
     accepts,
     deepcopy_with_shared_units,
+    has_units,
+    unyt_to_ndview,
 )
 from synthesizer.utils.ascii_table import TableFormatter
 from synthesizer.utils.integrate import (
@@ -253,9 +255,6 @@ class FilterCollection:
         self.filters = {}
         self.filter_codes = []
         self._batch_cache = FilterCache()
-
-        # Attribute for looping
-        self._current_ind = 0
 
         # Ensure we haven't been passed both a path and parameters
         if path is not None:
@@ -719,26 +718,14 @@ class FilterCollection:
         """Iterate over the filters in the collection.
 
         Overload iteration to allow simple looping over filter objects,
-        combined with __next__ this enables for f in FilterCollection syntax
+        this enables for f in FilterCollection syntax. Each loop gets its
+        own iterator, so leaving a loop early or nesting loops is safe.
+
+        Returns:
+            generator:
+                A fresh iterator over the filters in filter_codes order.
         """
-        return self
-
-    def __next__(self):
-        """Return the next filter in the collection.
-
-        Overload iteration to allow simple looping over filter objects,
-        combined with __iter__ this enables for f in FilterCollection syntax
-        """
-        # Check we haven't finished
-        if self._current_ind >= self.nfilters:
-            self._current_ind = 0
-            raise StopIteration
-        else:
-            # Increment index
-            self._current_ind += 1
-
-            # Return the filter
-            return self.filters[self.filter_codes[self._current_ind - 1]]
+        return (self.filters[code] for code in self.filter_codes)
 
     def __ne__(self, other_filters):
         """Test if two FilterCollections are not equal.
@@ -1221,8 +1208,12 @@ class FilterCollection:
 
         Args:
             arr (np.ndarray): Array with wavelength/frequency on final axis.
-            lam (np.ndarray): Wavelength grid.
-            nu (np.ndarray): Frequency grid.
+            lam (unyt_array/np.ndarray): Wavelength grid. Converted to
+                Angstrom in place if it has units, otherwise assumed to
+                already be in Angstrom.
+            nu (unyt_array/np.ndarray): Frequency grid. Converted to Hz in
+                place if it has units, otherwise assumed to already be in
+                Hz.
             nthreads (int): Number of threads.
             integration_method (str): Integration method.
             out_dtype (np.dtype): Requested floating-point dtype for the
@@ -1251,13 +1242,20 @@ class FilterCollection:
             xs = np.asarray((c / self.lam).to("Hz").value, dtype=input_dtype)
             space = "nu"
 
-        # Frequencies provided, xs will be frequency values in Hz
+        # Frequencies provided, xs will be frequency values in Hz (if they
+        # came with units we convert them in place, without units we assume
+        # they are already in Hz)
         elif nu is not None:
+            if has_units(nu):
+                nu = unyt_to_ndview(nu, Hz)
             xs = np.asarray(nu, dtype=input_dtype)
             space = "nu"
 
         # Wavelengths provided, xs will be wavelength values in Angstrom
+        # (again converted in place if they came with units)
         else:
+            if has_units(lam):
+                lam = unyt_to_ndview(lam, angstrom)
             xs = np.asarray(lam, dtype=input_dtype)
             space = "lam"
 
@@ -2002,11 +2000,17 @@ class Filter:
 
         # Otherwise, use the explicit min and max
 
-        # Define this top hat filters wavelength array (+/- 1000 Angstrom)
-        # if it hasn't been provided
+        # How much zero transmission do we want either side of the filter?
+        # (1000 Angstrom, or the filter's own width if it is narrower than
+        # that, otherwise the fixed number of points can't resolve it)
+        pad = np.min([1000, self._lam_max - self._lam_min])
+
+        # Define this top hat filters wavelength array if it hasn't been
+        # provided (we never start below half the minimum wavelength, a
+        # grid starting at 0 Angstrom gives NaN pivot and mean wavelengths)
         lam = np.linspace(
-            np.max([0, self._lam_min - 1000]),
-            self._lam_max + 1000,
+            np.max([self._lam_min / 2, self._lam_min - pad]),
+            self._lam_max + pad,
             1000,
         )
 

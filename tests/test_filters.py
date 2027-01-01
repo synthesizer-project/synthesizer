@@ -1352,6 +1352,31 @@ class TestFilterCollectionBatching:
         assert len(nu_keys) > 0
         assert "denominators" in fc._batch_cache[nu_keys[0]]
 
+    def test_apply_filters_converts_lam_and_nu_units(self, lam_linear):
+        """Test that apply_filters honours the units of lam and nu.
+
+        Args:
+            lam_linear (unyt_array):
+                A linearly spaced wavelength array in Angstrom.
+        """
+        tophat_dict = {
+            "f1": {"lam_eff": 2500 * angstrom, "lam_fwhm": 500 * angstrom},
+            "f2": {"lam_eff": 3500 * angstrom, "lam_fwhm": 500 * angstrom},
+        }
+        fc = FilterCollection(tophat_dict=tophat_dict, new_lam=lam_linear)
+
+        # A flat spectrum should give 1 in every filter whatever the units
+        # of the grid we hand over
+        arr = np.ones(lam_linear.size)
+
+        # Wavelengths in microns rather than Angstrom
+        lam_um = unyt_array(lam_linear.value / 1e4, units="um")
+        np.testing.assert_allclose(fc.apply_filters(arr, lam=lam_um), 1.0)
+
+        # Frequencies in GHz rather than Hz
+        nu_ghz = unyt_array((c / lam_linear).to("Hz").value / 1e9, units="GHz")
+        np.testing.assert_allclose(fc.apply_filters(arr, nu=nu_ghz), 1.0)
+
 
 class TestFilterCollectionEdgeCases:
     """Tests for edge cases and error handling."""
@@ -1388,6 +1413,60 @@ class TestFilterCollectionEdgeCases:
 
         with pytest.raises(exceptions.InconsistentWavelengths):
             filt._interpolate_wavelength(new_lam=new_lam)
+
+    def test_iteration_survives_early_exit_and_nesting(self, lam_linear):
+        """Test that each loop over a FilterCollection starts afresh.
+
+        Args:
+            lam_linear (unyt_array):
+                A linearly spaced wavelength array in Angstrom.
+        """
+        tophat_dict = {
+            "f1": {"lam_eff": 2000 * angstrom, "lam_fwhm": 300 * angstrom},
+            "f2": {"lam_eff": 3000 * angstrom, "lam_fwhm": 300 * angstrom},
+            "f3": {"lam_eff": 4000 * angstrom, "lam_fwhm": 300 * angstrom},
+        }
+        fc = FilterCollection(tophat_dict=tophat_dict, new_lam=lam_linear)
+
+        # Leave a loop early, the next loop should still see every filter
+        for _ in fc:
+            break
+        assert [f.filter_code for f in fc] == ["f1", "f2", "f3"]
+
+        # Nested loops should each run over every filter
+        pairs = [(f.filter_code, g.filter_code) for f in fc for g in fc]
+        assert len(pairs) == 9
+
+    def test_top_hat_below_1000_angstrom_has_finite_properties(self):
+        """Test that a top hat starting below 1000 Angstrom isn't NaN."""
+        filt = Filter(
+            "lyc",
+            lam_min=800 * angstrom,
+            lam_max=912 * angstrom,
+        )
+
+        # The grid must not reach 0 Angstrom (that is what made these NaN)
+        assert filt._original_lam[0] > 0
+        np.testing.assert_allclose(filt.pivwv().value, 855.4, rtol=1e-3)
+        assert np.isfinite(filt.meanwv().value)
+        assert np.isfinite(filt.bandw().value)
+
+    @pytest.mark.parametrize("width", [10, 5, 3, 2])
+    def test_narrow_top_hat_has_requested_width(self, width):
+        """Test that a narrow top hat is resolved by its default grid.
+
+        Args:
+            width (float):
+                The width of the top hat in Angstrom.
+        """
+        filt = Filter(
+            "narrow",
+            lam_min=5000 * angstrom,
+            lam_max=(5000 + width) * angstrom,
+        )
+
+        # The rectangular width should be the width we asked for
+        np.testing.assert_allclose(filt.rectw(), width, rtol=1e-2)
 
 
 class TestSVOEffectiveArea:
