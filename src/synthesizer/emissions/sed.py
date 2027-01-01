@@ -2269,7 +2269,10 @@ class Sed:
         dx = x_uniform[1] - x_uniform[0]
         n_uniform = len(x_uniform)
         half = n_uniform // 2
-        kernel_x = (np.arange(n_uniform) - half) * dx
+
+        # The kernel needs an odd length so that it peaks at its centre,
+        # otherwise the convolution shifts the spectra by one element
+        kernel_x = np.arange(1 - half, half) * dx
 
         def get_kernel(this_sigma_v):
             """Get the log-lambda broadening kernel."""
@@ -2346,10 +2349,12 @@ class Sed:
         )
         new_flat_lnu[~flat_mask] = flat_lnu[~flat_mask]
 
-        # spectres always returns float64, so restore the input precision
-        new_lnu = new_flat_lnu.astype(self._lnu.dtype, copy=False).reshape(
-            self._lnu.shape,
-        ) * get_quantity_unit(self, "lnu")
+        # spectres always returns float64 and not always in C order, so restore
+        # the input precision and the order needed by the C extensions
+        new_lnu = np.ascontiguousarray(
+            new_flat_lnu,
+            dtype=self._lnu.dtype,
+        ).reshape(self._lnu.shape) * get_quantity_unit(self, "lnu")
 
         # Return new Sed or modify in place
         if inplace:

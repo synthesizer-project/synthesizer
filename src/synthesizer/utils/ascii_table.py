@@ -45,8 +45,9 @@ class TableFormatter:
         # Attach the object
         self.obj = obj
 
-        # Get the object's attributes
-        self.attributes = vars(obj)
+        # Get the object's attributes (without adding its properties to the
+        # object itself below)
+        self.attributes = dict(vars(obj))
 
         # Update with property attributes
         for name, member in inspect.getmembers(type(obj)):

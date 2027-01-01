@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -15,6 +16,7 @@ from synthesizer import exceptions
 from synthesizer.emission_models.parameters import (  # noqa: F401
     VARIATION_TYPES,
     ParameterFunction,
+    ParameterList,
 )
 from synthesizer.units import accepts
 from synthesizer.utils import (
@@ -88,6 +90,42 @@ def _apply_broadening_to_model(model, label, velocity_dispersion, kwargs):
     return broadened
 
 
+def bind_generator(generator, scaler=None, intrinsic=None, attenuated=None):
+    """Get a copy of a generator which is scaled by the given models.
+
+    A generator holds the models it's scaled by, so binding the one passed by
+    the user would change any other model it's used in. The copy is shallow,
+    so any parameter arrays are still shared.
+
+    Args:
+        generator (Generator/ParameterList):
+            The generator, or a declaration that the model should be varied
+            over several (in which case each of them is copied).
+        scaler (EmissionModel):
+            The model to scale the emission by.
+        intrinsic (EmissionModel):
+            The model of the emission before it's absorbed, for energy balance.
+            Must be given with attenuated, in place of a scaler.
+        attenuated (EmissionModel):
+            The model of the emission after it's absorbed, for energy balance.
+
+    Returns:
+        Generator/ParameterList:
+            The copy.
+    """
+    bound = copy.copy(generator)
+    if isinstance(generator, ParameterList):
+        bound.values = [
+            bind_generator(value, scaler, intrinsic, attenuated)
+            for value in generator.values
+        ]
+    elif scaler is not None:
+        bound.set_scaler(scaler)
+    else:
+        bound.set_energy_balance(intrinsic, attenuated)
+    return bound
+
+
 def check_removed_overrides(**overrides):
     """Raise an error if any removed get_spectra/get_lines override is set.
 
@@ -145,6 +183,71 @@ def cache_param(
     """
     # Cache the parameter value on the emitter
     emitter.model_param_cache.setdefault(model_label, {})[param] = value
+
+
+def get_absent_models(models, emitters):
+    """Get the models a galaxy can't emit because it lacks a component.
+
+    These are the models of any component the galaxy doesn't have, and any
+    galaxy models which only depend on those.
+
+    Args:
+        models (iterable of EmissionModel):
+            The models to check.
+        emitters (dict):
+            The emitters, keyed by name. Components the galaxy doesn't have
+            are None.
+
+    Returns:
+        set of str:
+            The labels of the absent models.
+    """
+    missing = {name for name, emitter in emitters.items() if emitter is None}
+    if len(missing) == 0:
+        return set()
+    absent = {model.label for model in models if model.emitter in missing}
+
+    # Keep looking until we stop finding galaxy models which only depend on
+    # absent models (strings are existing emissions, which aren't absent)
+    found = True
+    while found:
+        found = False
+        for model in models:
+            if model.label in absent or model.emitter != "galaxy":
+                continue
+            reuses = isinstance(model.apply_to, str) or any(
+                isinstance(other, str) for other in (model.combine or ())
+            )
+            if (
+                not reuses
+                and len(model._children) > 0
+                and all(child.label in absent for child in model._children)
+            ):
+                absent.add(model.label)
+                found = True
+    return absent
+
+
+def remove_absent_from_cache(absent, emitters):
+    """Remove absent models from the combinations cached on a galaxy.
+
+    Images and data cubes are combined following the cached combinations, and
+    there are none of the absent models.
+
+    Args:
+        absent (set of str):
+            The labels of the absent models (see get_absent_models).
+        emitters (dict):
+            The emitters, keyed by name.
+    """
+    galaxy = emitters.get("galaxy", None)
+    if len(absent) == 0 or galaxy is None:
+        return
+    for params in galaxy.model_param_cache.values():
+        if "combine" in params:
+            params["combine"] = [
+                label for label in params["combine"] if label not in absent
+            ]
 
 
 def cache_model_params(
@@ -337,12 +440,15 @@ def check_per_particle_params(params, nparticles, target):
     return per_particle
 
 
-def get_emitter_scaling(scaler, emitter, emission, per_particle):
-    """Get the attribute of an emitter to scale an emission by.
+def get_emitter_scaling(scaler, model, emitter, emission, per_particle):
+    """Get the parameter to scale an emission by.
 
     Args:
         scaler (str):
-            The name of the attribute.
+            The name of the attribute of the emitter. A value fixed on the
+            model takes precedence, as for any other parameter.
+        model (EmissionModel):
+            The model being scaled.
         emitter (Stars/BlackHoles/Galaxy):
             The emitter holding the attribute.
         emission (Sed/LineCollection):
@@ -359,9 +465,12 @@ def get_emitter_scaling(scaler, emitter, emission, per_particle):
             If the attribute has several values which don't fit the emission.
     """
     # A Quantity is scaled by its value without units
-    scaling = getattr(emitter, f"_{scaler}", None)
-    if scaling is None:
-        scaling = getattr(emitter, scaler)
+    if get_fixed_param_name(scaler, model) is not None:
+        scaling = get_param(scaler, model, None, emitter)
+    else:
+        scaling = getattr(emitter, f"_{scaler}", None)
+        if scaling is None:
+            scaling = getattr(emitter, scaler)
 
     # A single value can scale anything
     if np.size(scaling) == 1:
@@ -441,6 +550,70 @@ def get_fixed_param_name(param, model):
     return None
 
 
+def _get_alias_model(alias, model, visited):
+    """Get the model to resolve an alias on, if it fixes the alias itself.
+
+    A fixed parameter can name another parameter (e.g. "hydrogen_density"
+    fixed to "hydrogen_density_blr") which the model may fix too. A name
+    we're already resolving is only looked up on the emitter, so a parameter
+    fixed to its own name (e.g. tau_v="tau_v") reads the emitter's value.
+
+    Args:
+        alias (str):
+            The parameter the alias points at.
+        model (EmissionModel):
+            The model holding the alias, or None.
+        visited (set):
+            The names already being resolved.
+
+    Returns:
+        EmissionModel:
+            The model if it fixes the alias, or None to only use the emitter.
+    """
+    fixed_name = get_fixed_param_name(alias, model)
+    return None if fixed_name is None or fixed_name in visited else model
+
+
+def check_mask_units(attr_name, attr, thresh):
+    """Check a masking attribute and its threshold can be compared.
+
+    Args:
+        attr_name (str):
+            The name of the attribute, for the error message.
+        attr (float/np.ndarray/unyt_array):
+            The value of the attribute.
+        thresh (float/np.ndarray/unyt_array):
+            The threshold.
+
+    Returns:
+        tuple:
+            The attribute and the threshold, without any dimensionless units.
+
+    Raises:
+        InconsistentArguments:
+            If only one of them has units.
+    """
+    # Strip dimensionless units since they are inconsequential
+    if hasattr(attr, "units") and attr.units.is_dimensionless:
+        attr = attr.ndview
+    if hasattr(thresh, "units") and thresh.units.is_dimensionless:
+        thresh = thresh.ndview
+
+    # If only one value has units throw an error
+    if hasattr(attr, "units") and not hasattr(thresh, "units"):
+        raise exceptions.InconsistentArguments(
+            f"Masking attribute ({attr_name}) has units "
+            f"but threshold does not ({thresh})."
+        )
+    elif not hasattr(attr, "units") and hasattr(thresh, "units"):
+        raise exceptions.InconsistentArguments(
+            f"Masking attribute ({attr_name}) does not have units "
+            f"but threshold has ({thresh})."
+        )
+
+    return attr, thresh
+
+
 def get_linear_axis_name(axis_name):
     """Get the name of a grid axis without any log10 prefix.
 
@@ -462,8 +635,8 @@ def get_linear_axis_value(axis_name, units, model, emitter):
     parameters, then the emitter). For a log10 axis the linear value is
     preferred and converted to the axis' units before anything is logged, so
     a value given with units (e.g. a density in m**-3 on a cm**-3 axis) is
-    placed correctly, and a log10 attribute cached on the emitter by an
-    earlier lookup can't shadow a later change to the linear value.
+    placed correctly, and a log10 attribute of the emitter can't shadow a
+    later change to the linear value.
 
     Args:
         axis_name (str):
@@ -534,7 +707,8 @@ def get_param(
         4. Object (any object)
 
     If we find a string value this should mean the parameter points to another
-    attribute, so we will recursively look for that attribute.
+    parameter, so we will recursively look for that parameter on the model and
+    then the emitter.
 
     Args:
         param (str):
@@ -601,9 +775,10 @@ def get_param(
             # An alias points at the attribute holding the linear value, so
             # follow it to that value first
             if isinstance(value, str):
+                visited = _visited | {param, fixed_name}
                 value = get_param(
                     value,
-                    None,
+                    _get_alias_model(value, model, visited),
                     None,
                     emitter,
                     default=default,
@@ -632,8 +807,8 @@ def get_param(
     elif obj is not None and hasattr(obj, param):
         value = getattr(obj, param)
 
-    # Do we need to recursively look for the parameter? (We know we're only
-    # looking on the emitter at this point)
+    # Do we need to recursively look for the parameter? (The name can point at
+    # another parameter fixed on the model, or an attribute of the emitter)
     if value is not None and isinstance(value, str):
         # Check for cycles before following this alias
         if value in _visited:
@@ -648,7 +823,7 @@ def get_param(
         new_visited = _visited | {param}
         value = get_param(
             value,
-            None,
+            _get_alias_model(value, model, new_visited | {fixed_name}),
             None,
             emitter,
             default=default,
@@ -677,9 +852,9 @@ def get_param(
             _visited=_visited,
         )
         if value is not None:
-            # Attach this to the emitter so we don't have to do this again
+            # This isn't stored on the emitter, where it would outlive a
+            # change to the value it came from
             value = np.log10(value)
-            setattr(emitter, param, value)
 
     # Lets just check we don't have the singular/plural version of the
     # parameter if we still have nothing

@@ -383,11 +383,13 @@ class SpectralCube(ImagingBase):
         # Add the data cube arrays together
         new_cube.arr = self.arr + other.arr
 
-        # Add the attached seds
-        new_cube.sed = self.sed + other.sed
+        # Add the attached seds. The cubes can hold different particles, so
+        # only their integrated spectra can be added.
+        new_cube.sed = self.sed.sum() + other.sed.sum()
 
-        # Set the quantity
+        # Set the quantity and its units
         new_cube.quantity = self.quantity
+        new_cube.units = self.units
 
         return new_cube
 

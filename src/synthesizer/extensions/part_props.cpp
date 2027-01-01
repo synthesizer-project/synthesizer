@@ -140,6 +140,23 @@ Particles::Particles(PyArrayObject *np_weights, PyArrayObject *np_velocities,
     return;
   }
 
+  /* Make sure the weights and properties are long enough to be read for every
+   * particle. A property (but not the weights) can instead hold a single value
+   * shared by every particle. The velocities are checked separately below. */
+  for (int i = 0; i < float_count; i++) {
+    const npy_intp size = PyArray_SIZE(float_arrays[i]);
+    const bool is_shared = size == 1 && float_arrays[i] != np_weights_;
+    if (float_arrays[i] == np_velocities_ || is_shared || size >= npart) {
+      continue;
+    }
+    PyErr_Format(PyExc_IndexError,
+                 "[Particles.__init__]: Array '%s' has %ld entries but %d "
+                 "particles were requested.",
+                 float_names[i], static_cast<long>(size), npart);
+    toc("Particles.__init__");
+    return;
+  }
+
   if (np_velocities_ != NULL &&
       reinterpret_cast<PyObject *>(np_velocities_) != Py_None) {
     velocity_ndim_ = PyArray_NDIM(np_velocities_);

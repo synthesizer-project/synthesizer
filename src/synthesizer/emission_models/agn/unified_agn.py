@@ -34,6 +34,7 @@ from synthesizer.emission_models.transformers import (
     DopplerBroadening,
     EscapingFraction,
 )
+from synthesizer.emission_models.utils import bind_generator
 from synthesizer.exceptions import (
     InconsistentParameter,
 )
@@ -62,6 +63,33 @@ torus_edgeon_handler = ParameterFunction(
 )
 
 
+def get_transmission_fraction_escape(
+    covering_fraction_blr, covering_fraction_nlr
+):
+    """Get the fraction of the disc emission which misses the line regions.
+
+    Args:
+        covering_fraction_blr (float/np.ndarray of float):
+            The covering fraction of the BLR.
+        covering_fraction_nlr (float/np.ndarray of float):
+            The covering fraction of the NLR.
+
+    Returns:
+        float/np.ndarray of float:
+            The fraction of the disc emission which escapes.
+    """
+    return 1.0 - covering_fraction_blr - covering_fraction_nlr
+
+
+# Wrap the above in a ParameterFunction, so it uses covering fractions fixed on
+# the model
+transmission_fraction_escape_handler = ParameterFunction(
+    func=get_transmission_fraction_escape,
+    sets="transmission_fraction_escape",
+    func_args=["covering_fraction_blr", "covering_fraction_nlr"],
+)
+
+
 class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
     """An emission model that defines the Unified AGN model with no dust.
 
@@ -79,9 +107,13 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
         disc_averaged_without_torus (BlackHoleEmissionModel):
             The inclination averaged observed disc ignoring the torus.
         disc_transmitted_nlr (BlackHoleEmissionModel):
-            The disc spectrum transmitted through the NLR
+            The disc spectrum transmitted through the NLR, weighted by
+            its covering fraction (or for the black holes it's selected for
+            if disc_transmission is "random").
         disc_transmitted_blr (BlackHoleEmissionModel):
-            The disc spectrum transmitted through the BLR
+            The disc spectrum transmitted through the BLR, weighted by
+            its covering fraction (or for the black holes it's selected for
+            if disc_transmission is "random").
         disc_transmitted (BlackHoleEmissionModel):
             The disc transmitted emission
         disc_transmitted_weighted_combination (BlackHoleEmissionModel):
@@ -156,6 +188,19 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
                     "not passed as a keyword argument to the emission model."
                 )
 
+        # The black hole's transmission fractions follow from its own covering
+        # fractions, so any fixed on the model need their own.
+        fixes_covering = any(
+            f"covering_fraction_{region}" in kwargs
+            for region in ("nlr", "blr")
+        )
+        if fixes_covering and disc_transmission == "random":
+            raise exceptions.InconsistentArguments(
+                "Covering fractions must be set on the blackhole object when "
+                "disc_transmission='random', since that is where each "
+                "sightline is drawn."
+            )
+
         # Get the incident isotropic disc emission model
         self.disc_incident_isotropic = self._make_disc_incident_isotropic(
             nlr_grid,
@@ -193,6 +238,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
         # Get the weighted_combination transmitted disc spectrum
         self.disc_transmitted_weighted_combination = (
             self._make_disc_transmitted_weighted_combination(
+                fixes_covering=fixes_covering,
                 **kwargs,
             )
         )
@@ -263,6 +309,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             cosine_inclination=0.5,
             hydrogen_density="hydrogen_density_blr",
             ionisation_parameter="ionisation_parameter_blr",
+            column_density="column_density_blr",
             **kwargs,
         )
 
@@ -281,6 +328,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             extract="incident",
             hydrogen_density="hydrogen_density_blr",
             ionisation_parameter="ionisation_parameter_blr",
+            column_density="column_density_blr",
             **kwargs,
         )
 
@@ -291,6 +339,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             extract="incident",
             hydrogen_density="hydrogen_density_blr",
             ionisation_parameter="ionisation_parameter_blr",
+            column_density="column_density_blr",
             mask_attr="torus_edgeon_cond",
             torus_edgeon_cond=torus_edgeon_handler,
             mask_thresh=90 * deg,
@@ -338,6 +387,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             extract="transmitted",
             hydrogen_density="hydrogen_density_blr",
             ionisation_parameter="ionisation_parameter_blr",
+            column_density="column_density_blr",
             mask_attr="torus_edgeon_cond",
             torus_edgeon_cond=torus_edgeon_handler,
             mask_thresh=90 * deg,
@@ -364,6 +414,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             cosine_inclination=0.5,
             hydrogen_density="hydrogen_density_blr",
             ionisation_parameter="ionisation_parameter_blr",
+            column_density="column_density_blr",
             **kwargs,
         )
 
@@ -376,13 +427,34 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
 
     def _make_disc_transmitted_weighted_combination(
         self,
+        fixes_covering=False,
         **kwargs,
     ):
         """Calculate the weighted_combination disc spectrum.
 
         Note: when the viewing angle (inlination) meets the torus criteria
         it is always blocked.
+
+        Args:
+            fixes_covering (bool):
+                Whether the model fixes a covering fraction, in which case
+                the transmission fractions are derived from the covering
+                fractions rather than read from the black hole.
+            **kwargs: Any additional keyword arguments to pass to the
+                BlackHoleEmissionModel.
         """
+        fractions = {}
+        if fixes_covering:
+            fractions = {
+                "escape": transmission_fraction_escape_handler,
+                "nlr": "covering_fraction_nlr",
+                "blr": "covering_fraction_blr",
+            }
+        fixed = {
+            path: {f"transmission_fraction_{path}": fraction, **kwargs}
+            for path, fraction in fractions.items()
+        }
+
         # Now calculate the disc_escaped emission using this transmission
         # fraction.
         disc_escaped_weighted = BlackHoleEmissionModel(
@@ -391,7 +463,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             transformer=CoveringFraction(
                 covering_attrs=("transmission_fraction_escape",)
             ),
-            **kwargs,
+            **fixed.get("escape", kwargs),
         )
 
         # Now calculate the disc_transmitted_nlr emission using this
@@ -402,7 +474,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             transformer=CoveringFraction(
                 covering_attrs=("transmission_fraction_nlr",)
             ),
-            **kwargs,
+            **fixed.get("nlr", kwargs),
         )
 
         # Now calculate the disc_transmitted_blr emission using this
@@ -413,8 +485,13 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             transformer=CoveringFraction(
                 covering_attrs=("transmission_fraction_blr",)
             ),
-            **kwargs,
+            **fixed.get("blr", kwargs),
         )
+
+        # Attach these, they're replaced below if the disc is transmitted
+        # through a randomly selected region instead
+        self.disc_transmitted_nlr = disc_transmitted_nlr_weighted
+        self.disc_transmitted_blr = disc_transmitted_blr_weighted
 
         # Now combine the three different components to produce the total.
         disc_transmitted_averaged = BlackHoleEmissionModel(
@@ -684,6 +761,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             cosine_inclination=0.5,
             hydrogen_density="hydrogen_density_blr",
             ionisation_parameter="ionisation_parameter_blr",
+            column_density="column_density_blr",
             **kwargs,
         )
 
@@ -708,6 +786,7 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             cosine_inclination=0.5,
             hydrogen_density="hydrogen_density_blr",
             ionisation_parameter="ionisation_parameter_blr",
+            column_density="column_density_blr",
             **kwargs,
         )
 
@@ -776,7 +855,10 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
 
     def _make_torus(self, torus_emission_model, **kwargs):
         """Make the torus spectra."""
-        torus_emission_model.set_scaler(self.disc_incident_isotropic)
+        torus_emission_model = bind_generator(
+            torus_emission_model,
+            scaler=self.disc_incident_isotropic,
+        )
 
         return BlackHoleEmissionModel(
             label="torus",

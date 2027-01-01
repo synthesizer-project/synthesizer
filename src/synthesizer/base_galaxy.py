@@ -572,7 +572,10 @@ class BaseGalaxy:
 
         For any combined spectra all components with a valid spectra will be
         combined and stored in Galaxy.spectra under the same key, but only if
-        there are instances of a spectra containing that name to combine.
+        more than one component has it. Each component contributes the
+        spectra with that label or, if it has none, with that label prefixed
+        by the component ("stellar_", "blackhole_", "black_hole_", "agn_" or
+        "gas_").
 
         Possible combined spectra are:
             - "total"
@@ -583,21 +586,26 @@ class BaseGalaxy:
         """
         # Get the spectra we have on the components to combine
         spectra = {"total": [], "intrinsic": [], "emergent": []}
-        for key in spectra:
-            if self.stars is not None:
-                for component_key in self.stars.spectra:
-                    if key in component_key:
-                        spectra[key].append(self.stars.spectra[component_key])
-            if self.black_holes is not None:
-                for component_key in self.black_holes.spectra:
-                    if key in component_key:
-                        spectra[key].append(
-                            self.black_holes.spectra[component_key]
-                        )
-            if self.gas is not None:
-                for component_key in self.gas.spectra:
-                    if key in component_key:
-                        spectra[key].append(self.gas.spectra[component_key])
+        components = {
+            "stellar": self.stars,
+            "blackhole": self.black_holes,
+            "gas": self.gas,
+        }
+        for key, found in spectra.items():
+            for name, component in components.items():
+                if component is None:
+                    continue
+
+                # Use the spectra with this label, or this label prefixed by
+                # the component. Anything else containing it is only a part
+                # of the component's emission (e.g. "young_intrinsic").
+                labels = [key, f"{name}_{key}"]
+                if name == "blackhole":
+                    labels.extend([f"black_hole_{key}", f"agn_{key}"])
+                for label in labels:
+                    if label in component.spectra:
+                        found.append(component.spectra[label])
+                        break
 
         # Now combine all spectra that have more than one contributing
         # component.
@@ -640,6 +648,10 @@ class BaseGalaxy:
                 A PhotometryCollection object containing the luminosity
                 photometry in each filter in filters.
         """
+        # A single label can be passed on its own
+        if isinstance(limit_to, str):
+            limit_to = [limit_to]
+
         # Split labels for each component or the whole galaxy if we have
         # a limit to list
         if limit_to is not None:
@@ -761,6 +773,10 @@ class BaseGalaxy:
                 A PhotometryCollection object containing the flux photometry
                 in each filter in filters.
         """
+        # A single label can be passed on its own
+        if isinstance(limit_to, str):
+            limit_to = [limit_to]
+
         # Split labels for each component or the whole galaxy if we have
         # a limit to list
         if limit_to is not None:
@@ -1330,6 +1346,13 @@ class BaseGalaxy:
             # Skip models we aren't saving
             if not model.save:
                 continue
+
+            # Skip components we don't have, they emit nothing
+            if (model.emitter == "stellar" and self.stars is None) or (
+                model.emitter == "blackhole" and self.black_holes is None
+            ):
+                continue
+
             if model.emitter == "galaxy":
                 self.spectra[model.label] = spectra[model.label]
             elif model.emitter == "stellar":
@@ -1454,6 +1477,13 @@ class BaseGalaxy:
             # Skip models we aren't saving
             if not model.save:
                 continue
+
+            # Skip components we don't have, they emit nothing
+            if (model.emitter == "stellar" and self.stars is None) or (
+                model.emitter == "blackhole" and self.black_holes is None
+            ):
+                continue
+
             if model.emitter == "galaxy":
                 self.lines[model.label] = lines[model.label]
             elif model.emitter == "stellar":
@@ -3478,16 +3508,12 @@ class BaseGalaxy:
     def clear_weights(self):
         """Clear all cached grid weights.
 
-        This clears all grid weights calculated using different
-        methods from this base galaxy, and resets the
-        `_grid_weights` dictionary.
+        This clears the grid weights stored on each of the galaxy's
+        components.
         """
-        if self.stars is not None:
-            if hasattr(self.stars, "_grid_weights"):
-                self._grid_weights = {"cic": {}, "ngp": {}}
-        if self.black_holes is not None:
-            if hasattr(self.black_holes, "_grid_weights"):
-                self._grid_weights = {"cic": {}, "ngp": {}}
+        for component in (self.stars, self.gas, self.black_holes):
+            if component is not None:
+                component.clear_weights()
 
     def plot_spectroscopy(
         self,

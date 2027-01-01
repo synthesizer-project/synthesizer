@@ -23,6 +23,7 @@ from synthesizer.emission_models.generators.generator import Generator
 from synthesizer.emission_models.utils import (
     check_per_particle_params,
     get_emission_label,
+    get_param,
     get_per_particle_params,
 )
 from synthesizer.units import Units, accepts
@@ -418,7 +419,8 @@ class DustEmission(Generator):
             nu (unyt_array):
                 The frequencies at which to evaluate the emission.
             redshift (float):
-                The redshift for any CMB heating.
+                The redshift for any CMB heating. Within an emission model
+                this is taken from the model or emitter unless it's given.
             emitter (Stars/Gas/BlackHole):
                 The object emitting the emission (None outside a model).
             model (EmissionModel):
@@ -434,8 +436,22 @@ class DustEmission(Generator):
         Raises:
             InconsistentArguments:
                 If a parameter holds one value per particle but the model
-                isn't per particle, or doesn't hold one value per particle.
+                isn't per particle, or doesn't hold one value per particle, or
+                if there is no redshift for the CMB heating.
         """
+        # CMB heating depends on the redshift of whatever is emitting
+        if model is not None and self.do_cmb_heating and not redshift:
+            try:
+                redshift = get_param("redshift", model, None, emitter)
+            except exceptions.MissingAttribute as e:
+                raise exceptions.InconsistentArguments(
+                    "CMB heating (do_cmb_heating=True) needs a redshift, but "
+                    f"the {emitter.__class__.__name__} doesn't have one."
+                ) from e
+
+        # There can be a redshift for each particle, like any other parameter
+        params = {**params, "redshift": redshift}
+
         if model is None:
             per_particle = get_per_particle_params(params)
         elif model.per_particle:
@@ -455,7 +471,6 @@ class DustEmission(Generator):
         # broadcasts them against the frequencies
         return self._emission_per_luminosity(
             nu,
-            redshift,
             **{
                 key: np.reshape(value, (-1, 1))
                 if key in per_particle

@@ -299,14 +299,15 @@ class TestGetParamLogged:
         result = get_param("log10test_emitter_attr", model, None, emitter)
         assert np.isclose(result, np.log10(100.0))
 
-    def test_get_param_log10_caches_on_emitter(self):
-        """Test that log10 value is cached on emitter."""
+    def test_get_param_log10_follows_emitter(self):
+        """Test the log10 value follows a change to the linear value."""
         model = MockModel()
         emitter = MockEmitter()
 
         get_param("log10test_emitter_attr", model, None, emitter)
-        assert hasattr(emitter, "log10test_emitter_attr")
-        assert np.isclose(emitter.log10test_emitter_attr, np.log10(100.0))
+        emitter.test_emitter_attr = 1000.0
+        result = get_param("log10test_emitter_attr", model, None, emitter)
+        assert np.isclose(result, 3.0)
 
     def test_get_param_log10_array(self):
         """Test log10 with array values."""

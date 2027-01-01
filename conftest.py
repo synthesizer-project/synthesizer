@@ -312,7 +312,9 @@ def bimodal_pacman_emission_model(test_grid):
 @pytest.fixture
 def template_emission_model_bh(test_template):
     """Return a TemplateEmission object."""
-    return TemplateEmission(test_template, emitter="blackhole")
+    return TemplateEmission(
+        test_template, emitter="blackhole", per_particle=True
+    )
 
 
 # ================================= IGMS ======================================

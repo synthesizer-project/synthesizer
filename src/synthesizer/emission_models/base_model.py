@@ -59,9 +59,11 @@ from synthesizer.emission_models.parameters import VARIATION_TYPES
 from synthesizer.emission_models.transformers import DopplerBroadening
 from synthesizer.emission_models.utils import (
     check_removed_overrides,
+    get_absent_models,
     get_emitter_scaling,
+    remove_absent_from_cache,
 )
-from synthesizer.emissions import LineCollection
+from synthesizer.emissions import LineCollection, Sed
 from synthesizer.emissions.utils import alias_to_line_id
 from synthesizer.synth_warnings import deprecated, warn
 from synthesizer.units import Quantity, deepcopy_with_shared_units
@@ -1902,7 +1904,10 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 mask_group = masks.create_group(f"mask_{ind}")
                 mask_group.attrs["attr"] = mask["attr"]
                 mask_group.attrs["op"] = mask["op"]
-                mask_group.attrs["thresh"] = mask["thresh"]
+                stored, units = hdf5_attr_value(mask["thresh"])
+                mask_group.attrs["thresh"] = stored
+                if units is not None:
+                    mask_group.attrs["thresh_units"] = units
 
         # Save the fixed parameters
         if len(self.fixed_parameters) > 0:
@@ -1919,7 +1924,10 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                         f"for '{key}' on model '{self.label}' to HDF5. Call "
                         "expand_models() on the root model first."
                     )
-                fixed_parameters.attrs[key] = value
+                stored, units = hdf5_attr_value(value)
+                fixed_parameters.attrs[key] = stored
+                if units is not None:
+                    fixed_parameters.attrs[f"{key}_units"] = units
 
         # Save what makes this model a variant, if it is one, so the file
         # records which parameters produced it rather than leaving its label as
@@ -2094,6 +2102,10 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             # Get the emitter
             emitter = emitters[this_model.emitter]
 
+            # A component the galaxy doesn't have has nothing to reuse
+            if emitter is None:
+                continue
+
             # Get the emitter emissions
             emitter_emissions = getattr(emitter, emission_type)
             emitter_particle_emissions = getattr(
@@ -2266,9 +2278,8 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 cont=np.zeros(grid.nlines) * erg / s / Hz,
             )
 
-            # Mirror the subsetting done after extraction (only subset when
-            # fewer lines were requested than the grid holds)
-            if len(line_ids) < lines.nlines:
+            # Mirror the subsetting done after extraction
+            if line_ids is not None and list(line_ids) != list(lines.line_ids):
                 lines = lines[line_ids]
 
             return lines.lam
@@ -2280,6 +2291,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
         self,
         this_model,
         emission_model,
+        absent,
         emitters,
         spectra,
         particle_spectra,
@@ -2301,6 +2313,8 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 The model to generate the spectra for.
             emission_model (EmissionModel):
                 The (overridden copy of the) root emission model.
+            absent (set of str):
+                The labels of the models the galaxy lacks the component for.
             emitters (dict):
                 The emitters to generate the spectra for, keyed by emitter
                 name.
@@ -2335,6 +2349,14 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 f"Active EmissionModel '{this_model.label}' requires "
                 f"missing emitter '{this_model.emitter}'."
             )
+
+        # A component the galaxy doesn't have emits nothing
+        if label in absent:
+            spectra[label] = Sed(
+                self.lam,
+                lnu=np.zeros(len(self.lam), dtype=out_dtype) * erg / s / Hz,
+            )
+            return
 
         # Get the emitter for this model now that it is ready to execute.
         emitter = emitters[this_model.emitter]
@@ -2417,6 +2439,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                     emitter,
                     nthreads,
                     out_dtype=out_dtype,
+                    this_mask=this_mask,
                 )
             except Exception as e:
                 if sys.version_info >= (3, 11):
@@ -2437,7 +2460,11 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             to_scale = scale_from[label]
             if hasattr(emitter, scaler):
                 scaling = get_emitter_scaling(
-                    scaler, emitter, to_scale, this_model.per_particle
+                    scaler,
+                    this_model,
+                    emitter,
+                    to_scale,
+                    this_model.per_particle,
                 )
             elif scaler in spectra:
                 # Compute the scaling against another generated spectrum.
@@ -2546,8 +2573,12 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
 
         # Before we do anything else, check that we have the emitters needed by
         # the active models in the queued execution graph.
+        # A galaxy doesn't need every component, those it lacks emit nothing.
+        absent = get_absent_models(queue.models.values(), emitters)
         for model in queue.models.values():
-            if emitters.get(model.emitter, None) is None:
+            if model.emitter not in emitters or (
+                self.label in absent and emitters[model.emitter] is None
+            ):
                 raise exceptions.InconsistentArguments(
                     f"Missing emitter '{model.emitter}' required by active "
                     f"EmissionModel '{model.label}'."
@@ -2567,6 +2598,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             functools.partial(
                 self._process_single_model_spectra,
                 emission_model=self,
+                absent=absent,
                 emitters=emitters,
                 spectra=spectra,
                 particle_spectra=particle_spectra,
@@ -2582,6 +2614,8 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             nthreads=nthreads,
         )
 
+        remove_absent_from_cache(absent, emitters)
+
         # Apply any post processing functions to the surviving emissions.
         for func in self._post_processing:
             spectra = func(spectra, emitters, self)
@@ -2594,6 +2628,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
         self,
         this_model,
         emission_model,
+        absent,
         emitters,
         line_ids,
         line_lams,
@@ -2618,6 +2653,8 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 The model to generate the lines for.
             emission_model (EmissionModel):
                 The (overridden copy of the) root emission model.
+            absent (set of str):
+                The labels of the models the galaxy lacks the component for.
             emitters (dict):
                 The emitters to generate the lines for, keyed by emitter
                 name.
@@ -2658,6 +2695,17 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                 f"Active EmissionModel '{this_model.label}' requires "
                 f"missing emitter '{this_model.emitter}'."
             )
+
+        # A component the galaxy doesn't have emits nothing
+        if label in absent:
+            empty = np.zeros(len(line_lams), dtype=out_dtype)
+            lines[label] = LineCollection(
+                line_ids=line_ids,
+                lam=line_lams,
+                lum=empty * erg / s,
+                cont=empty * erg / s / Hz,
+            )
+            return
 
         # Get the emitter for this model now that it is ready to execute.
         emitter = emitters[this_model.emitter]
@@ -2743,6 +2791,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                     particle_spectra,
                     out_dtype=out_dtype,
                     nthreads=nthreads,
+                    this_mask=this_mask,
                 )
             except Exception as e:
                 if sys.version_info >= (3, 11):
@@ -2763,6 +2812,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                     # per particle lines and then integrate them again
                     scaling = get_emitter_scaling(
                         scaler,
+                        this_model,
                         emitter,
                         particle_lines[label]
                         if this_model.per_particle
@@ -2870,8 +2920,12 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
 
         # Before we do anything else, check that we have the emitters needed by
         # the active models in the queued execution graph.
+        # A galaxy doesn't need every component, those it lacks emit nothing.
+        absent = get_absent_models(queue.models.values(), emitters)
         for model in queue.models.values():
-            if emitters.get(model.emitter, None) is None:
+            if model.emitter not in emitters or (
+                self.label in absent and emitters[model.emitter] is None
+            ):
                 raise exceptions.InconsistentArguments(
                     f"Missing emitter '{model.emitter}' required by active "
                     f"EmissionModel '{model.label}'."
@@ -2925,6 +2979,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             functools.partial(
                 self._process_single_model_lines,
                 emission_model=self,
+                absent=absent,
                 emitters=emitters,
                 line_ids=line_ids,
                 line_lams=line_lams,
@@ -2942,6 +2997,8 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             nr_model_threads=nr_model_threads,
             nthreads=nthreads,
         )
+
+        remove_absent_from_cache(absent, emitters)
 
         # Apply any post processing functions to the surviving emissions.
         with timer("EmissionModel._get_lines.post_processing"):

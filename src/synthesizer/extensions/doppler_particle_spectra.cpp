@@ -49,6 +49,54 @@ int get_upper_lam_bin(SpecReal lambda, const SpecReal *grid_wavelengths,
 }
 
 /**
+ * @brief Add the emission of a shifted wavelength element to the elements
+ * either side of it.
+ *
+ * Emission shifted past either end of the wavelength array is lost, except for
+ * the share of the end element from emission within one element's width of it
+ * (the same share it would have if the array carried on with that spacing).
+ *
+ * @tparam SpecReal The spectral floating-point type.
+ * @tparam OutT The floating-point type of the emission.
+ *
+ * @param lam_s: The shifted wavelength.
+ * @param ils: The index of the element above the shifted wavelength, clamped
+ * to between 1 and nlam - 1.
+ * @param value: The emission to add.
+ * @param wavelength: The wavelength array.
+ * @param nlam: The number of wavelength elements.
+ * @param accum: The spectrum to add the emission to.
+ */
+template <typename SpecReal, typename OutT>
+static inline void add_shifted_emission(SpecReal lam_s, int ils, OutT value,
+                                        const SpecReal *wavelength,
+                                        size_t nlam,
+                                        std::vector<double> &accum) {
+  /* How far between the two elements are we? This is outside the range 0 to 1
+   * if we're beyond either end of the array. */
+  const OutT frac = static_cast<OutT>((lam_s - wavelength[ils - 1]) /
+                                      (wavelength[ils] - wavelength[ils - 1]));
+  const OutT one = static_cast<OutT>(1);
+
+  if (frac < static_cast<OutT>(0)) {
+    if (frac > -one) {
+      accum[0] += static_cast<double>((one + frac) * value);
+    }
+    return;
+  }
+  if (frac > one && static_cast<size_t>(ils) == nlam - 1) {
+    if (frac < static_cast<OutT>(2)) {
+      accum[nlam - 1] +=
+          static_cast<double>((static_cast<OutT>(2) - frac) * value);
+    }
+    return;
+  }
+
+  accum[ils - 1] += static_cast<double>((one - frac) * value);
+  accum[ils] += static_cast<double>(frac * value);
+}
+
+/**
  * @brief This calculates particle spectra using a cloud in cell approach.
  * This is the parallel version of the function that accounts for Doppler
  * shift.
@@ -193,13 +241,9 @@ static void compute_doppler_particle_seds_impl(GridProps *grid_props,
             continue;
           }
 
-          const SpecReal lam_s = shifted_wavelengths[il];
-          const OutT frac_s =
-              static_cast<OutT>((lam_s - wavelength[ils - 1]) /
-                                (wavelength[ils] - wavelength[ils - 1]));
-          p_spec_accum[ils - 1] +=
-              static_cast<double>((static_cast<OutT>(1) - frac_s) * total);
-          p_spec_accum[ils] += static_cast<double>(frac_s * total);
+          add_shifted_emission<SpecReal, OutT>(shifted_wavelengths[il], ils,
+                                               total, wavelength, nlam,
+                                               p_spec_accum);
         }
         for (size_t ilam = 0; ilam < nlam; ++ilam) {
           p_spec[ilam] += static_cast<OutT>(p_spec_accum[ilam]);
@@ -271,17 +315,10 @@ static void compute_doppler_particle_seds_impl(GridProps *grid_props,
             continue;
           }
 
-          const SpecReal shifted_lambda = shifted_wavelengths[ilam];
-          const OutT frac_shifted = static_cast<OutT>(
-              (shifted_lambda - wavelength[ilam_shifted - 1]) /
-              (wavelength[ilam_shifted] - wavelength[ilam_shifted - 1]));
-          const OutT grid_spectra_value =
-              static_cast<OutT>(cell_spectra[ilam]) * weight;
-
-          p_spec_accum[ilam_shifted - 1] += static_cast<double>(
-              (static_cast<OutT>(1) - frac_shifted) * grid_spectra_value);
-          p_spec_accum[ilam_shifted] +=
-              static_cast<double>(frac_shifted * grid_spectra_value);
+          add_shifted_emission<SpecReal, OutT>(
+              shifted_wavelengths[ilam], ilam_shifted,
+              static_cast<OutT>(cell_spectra[ilam]) * weight, wavelength, nlam,
+              p_spec_accum);
         }
         for (size_t ilam = 0; ilam < nlam; ++ilam) {
           p_spec[ilam] += static_cast<OutT>(p_spec_accum[ilam]);

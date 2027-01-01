@@ -49,8 +49,6 @@ Example::
     )
 """
 
-from copy import deepcopy
-
 from unyt import dimensionless
 
 from synthesizer.emission_models.attenuation import Calzetti2000, PowerLaw
@@ -71,7 +69,10 @@ from synthesizer.emission_models.stellar.models import (
     ReprocessedEmission,
     TransmittedEmission,
 )
-from synthesizer.emission_models.utils import _apply_broadening_to_model
+from synthesizer.emission_models.utils import (
+    _apply_broadening_to_model,
+    bind_generator,
+)
 
 
 class PacmanEmissionNoEscapedNoDust(StellarEmissionModel):
@@ -281,7 +282,11 @@ class PacmanEmissionNoEscapedWithDust(EmissionModel):
             tau_v=tau_v,
             **kwargs,
         )
-        dust_emission.set_energy_balance(reprocessed, attenuated)
+        dust_emission = bind_generator(
+            dust_emission,
+            intrinsic=reprocessed,
+            attenuated=attenuated,
+        )
         dust_emission_model = DustEmission(
             label="dust_emission",
             dust_emission_model=dust_emission,
@@ -565,7 +570,11 @@ class PacmanEmissionWithEscapedWithDust(StellarEmissionModel):
             escaped=escaped,
             **kwargs,
         )
-        dust_emission.set_energy_balance(reprocessed, attenuated)
+        dust_emission = bind_generator(
+            dust_emission,
+            intrinsic=reprocessed,
+            attenuated=attenuated,
+        )
         dust_emission_model = DustEmission(
             label="dust_emission",
             dust_emission_model=dust_emission,
@@ -1329,8 +1338,10 @@ class BimodalPacmanEmissionNoEscapedWithDust(EmissionModel):
         emergent = attenuated
 
         # Create the dust emission models
-        dust_emission_birth.set_energy_balance(
-            young_reprocessed, young_attenuated_nebular
+        dust_emission_birth = bind_generator(
+            dust_emission_birth,
+            intrinsic=young_reprocessed,
+            attenuated=young_attenuated_nebular,
         )
         young_dust_emission_birth = DustEmission(
             label="young_dust_emission_birth",
@@ -1338,12 +1349,14 @@ class BimodalPacmanEmissionNoEscapedWithDust(EmissionModel):
             emitter="galaxy" if not stellar_dust else "stellar",
             **kwargs,
         )
-        dust_emission_ism.set_energy_balance(
-            young_attenuated_nebular, young_attenuated_ism
+        dust_emission_ism_young = bind_generator(
+            dust_emission_ism,
+            intrinsic=young_attenuated_nebular,
+            attenuated=young_attenuated_ism,
         )
         young_dust_emission_ism = DustEmission(
             label="young_dust_emission_ism",
-            dust_emission_model=dust_emission_ism,
+            dust_emission_model=dust_emission_ism_young,
             emitter="galaxy" if not stellar_dust else "stellar",
             **kwargs,
         )
@@ -1353,9 +1366,10 @@ class BimodalPacmanEmissionNoEscapedWithDust(EmissionModel):
             emitter="galaxy" if not stellar_dust else "stellar",
             **kwargs,
         )
-        dust_emission_ism_old = deepcopy(dust_emission_ism)
-        dust_emission_ism_old.set_energy_balance(
-            old_reprocessed, old_attenuated
+        dust_emission_ism_old = bind_generator(
+            dust_emission_ism,
+            intrinsic=old_reprocessed,
+            attenuated=old_attenuated,
         )
         old_dust_emission = DustEmission(
             label="old_dust_emission",
@@ -2144,8 +2158,10 @@ class BimodalPacmanEmissionWithEscapedWithDust(StellarEmissionModel):
         )
 
         # Create the dust emission models
-        dust_emission_birth.set_energy_balance(
-            young_reprocessed, young_attenuated_nebular
+        dust_emission_birth = bind_generator(
+            dust_emission_birth,
+            intrinsic=young_reprocessed,
+            attenuated=young_attenuated_nebular,
         )
         young_dust_emission_birth = DustEmission(
             label="young_dust_emission_birth",
@@ -2153,12 +2169,14 @@ class BimodalPacmanEmissionWithEscapedWithDust(StellarEmissionModel):
             emitter="galaxy" if not stellar_dust else "stellar",
             **kwargs,
         )
-        dust_emission_ism.set_energy_balance(
-            young_attenuated_nebular, young_attenuated_ism
+        dust_emission_ism_young = bind_generator(
+            dust_emission_ism,
+            intrinsic=young_attenuated_nebular,
+            attenuated=young_attenuated_ism,
         )
         young_dust_emission_ism = DustEmission(
             label="young_dust_emission_ism",
-            dust_emission_model=dust_emission_ism,
+            dust_emission_model=dust_emission_ism_young,
             emitter="galaxy" if not stellar_dust else "stellar",
             **kwargs,
         )
@@ -2168,9 +2186,10 @@ class BimodalPacmanEmissionWithEscapedWithDust(StellarEmissionModel):
             emitter="galaxy" if not stellar_dust else "stellar",
             **kwargs,
         )
-        dust_emission_ism_old = deepcopy(dust_emission_ism)
-        dust_emission_ism_old.set_energy_balance(
-            old_reprocessed, old_attenuated
+        dust_emission_ism_old = bind_generator(
+            dust_emission_ism,
+            intrinsic=old_reprocessed,
+            attenuated=old_attenuated,
         )
         old_dust_emission = DustEmission(
             label="old_dust_emission",

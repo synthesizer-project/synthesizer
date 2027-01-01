@@ -23,6 +23,8 @@ from unyt import Hz, Unit, c, erg, s, unyt_array, unyt_quantity
 
 from synthesizer import exceptions
 from synthesizer.emission_models.utils import (
+    get_fixed_param_name,
+    get_linear_axis_value,
     get_param,
 )
 from synthesizer.emissions import LineCollection, Sed
@@ -233,7 +235,7 @@ class Extractor(ABC):
         """Extract the line luminosities from the grid for the emitter."""
         pass
 
-    def _can_cache_grid_weights(self, model, mask):
+    def _can_cache_grid_weights(self, model, mask, emitter=None):
         """Check whether the emitter's stored grid weights can be used.
 
         The grid weights only depend on the emitter and the grid unless a
@@ -246,11 +248,17 @@ class Extractor(ABC):
                 The emission model object.
             mask (np.ndarray of bool):
                 The mask applied to the emitter, or None.
+            emitter (Stars/BlackHoles/Gas):
+                The emitter, which may not store its grid weights.
 
         Returns:
             bool:
                 True if the stored grid weights can be reused and stored.
         """
+        # Some emitters (e.g. black holes) never store their weights
+        if not getattr(emitter, "_cache_grid_weights", True):
+            return False
+
         # Masked weights are always specific to the extraction
         if mask is not None:
             return False
@@ -313,7 +321,7 @@ class ParticleExtractorBase(Extractor):
     """
 
     @timed("ParticleExtractorBase.get_emitter_attrs")
-    def get_emitter_attrs(self, emitter, model):
+    def get_emitter_attrs(self, emitter, model, mask=None):
         """Get the attributes from the emitter.
 
         Args:
@@ -321,10 +329,18 @@ class ParticleExtractorBase(Extractor):
                 The emitter object.
             model (EmissionModel):
                 The emission model object.
+            mask (np.ndarray of bool):
+                The mask applied to the particles, or None. Only used to
+                ignore masked particles when looking for NaNs.
 
         Returns:
             tuple
                 The extracted attributes and the weight variable.
+
+        Raises:
+            InconsistentArguments:
+                If an attribute or the weights have neither a single value
+                nor one per particle.
         """
         # Set up a list to store the extracted attributes
         extracted = []
@@ -335,8 +351,18 @@ class ParticleExtractorBase(Extractor):
             self._axes_units,
             self._log_emitter_attr,
         ):
-            # Get the attribute from the emitter
-            value = get_param(axis, model, None, emitter, preserve_units=True)
+            # A linear value fixed on the model for a logged axis has to be
+            # in the axis' units before it's logged
+            fixed_name = get_fixed_param_name(axis, model)
+            if log and fixed_name is not None and "log10" not in fixed_name:
+                value = np.log10(
+                    get_linear_axis_value(axis, units, model, emitter)
+                )
+            else:
+                # Otherwise get the attribute from the emitter or model
+                value = get_param(
+                    axis, model, None, emitter, preserve_units=True
+                )
 
             # Convert the units if necessary
             if isinstance(value, (unyt_array, unyt_quantity)):
@@ -364,29 +390,131 @@ class ParticleExtractorBase(Extractor):
             # we have a 1D array for everything we are returning
             value = np.atleast_1d(value)
 
+            # Make sure the value can be used for these particles
+            self._check_particle_count(axis, value, emitter)
+            self._warn_if_nan(axis, value, emitter, mask)
+
             # Append the extracted value to the list
             extracted.append(value)
 
+        # Also extract the weight variable. The extension requires the weights
+        # and attributes to share a dtype, so any weights we have to make get
+        # the precision of the per-particle attributes.
+        per_particle = [v for v in extracted if v.size > 1]
+        dtype = np.result_type(*(per_particle or extracted))
+        weight = self._get_emitter_weights(emitter, model, dtype=dtype)
+
         # Single values (e.g. scalar defaults like ionisation_parameter_blr
         # or fixed model parameters) are broadcast to every particle. Give
-        # them the precision of the per-particle attributes so they don't
-        # break the extension's shared-dtype requirement.
-        per_particle = [v for v in extracted if v.size > 1]
-        if per_particle and len(per_particle) < len(extracted):
-            dtype = np.result_type(*per_particle)
-            extracted = [
-                v.astype(dtype, copy=False) if v.size == 1 else v
-                for v in extracted
-            ]
-
-        # Also extract the weight variable, at the same precision as the
-        # extracted attributes if we have to make unit weights (the extension
-        # requires the weights and attributes to share a dtype)
-        weight = self._get_emitter_weights(
-            emitter, model, dtype=np.result_type(*extracted)
-        )
+        # them the precision of the per-particle attributes too, or of the
+        # weights if there are none (e.g. there is only one particle).
+        if not per_particle:
+            weight_dtype = np.asarray(weight).dtype
+            if np.issubdtype(weight_dtype, np.floating):
+                dtype = weight_dtype
+        extracted = [
+            v.astype(dtype, copy=False) if v.size == 1 else v
+            for v in extracted
+        ]
 
         return tuple(extracted), weight
+
+    def _check_has_velocities(self, emitter):
+        """Check the emitter is of a type which can have velocities.
+
+        Args:
+            emitter (Stars/BlackHoles/Gas):
+                The emitter object.
+
+        Raises:
+            InconsistentArguments:
+                If it's a parametric emitter.
+        """
+        if not hasattr(emitter, "_velocities"):
+            raise exceptions.InconsistentArguments(
+                "Velocity shifted spectra were requested (vel_shift=True) but "
+                f"a parametric {emitter.__class__.__name__} has no "
+                "velocities. Use a particle based emitter or set "
+                "vel_shift=False on the model."
+            )
+
+    def _check_particle_count(self, name, value, emitter):
+        """Check there is a single value or one for each particle.
+
+        Args:
+            name (str):
+                The name of the values, for the error message.
+            value (np.ndarray):
+                The values.
+            emitter (Stars/BlackHoles/Gas):
+                The emitter object.
+
+        Raises:
+            InconsistentArguments:
+                If there is any other number of values.
+        """
+        nparticles = getattr(emitter, "nparticles", None)
+        if nparticles is None or np.size(value) in (1, nparticles):
+            return
+        raise exceptions.InconsistentArguments(
+            f"{name} has {np.size(value)} values but the "
+            f"{emitter.__class__.__name__} has {nparticles} particles. It "
+            "must have a single value or one for each particle."
+        )
+
+    def _warn_if_nan(self, name, value, emitter, mask):
+        """Warn if any particle being extracted has a NaN attribute.
+
+        A NaN can't be placed on the grid, but the extension puts it at an edge
+        and so returns an emission which looks reasonable.
+
+        Args:
+            name (str):
+                The name of the attribute.
+            value (np.ndarray):
+                The values of the attribute.
+            emitter (Stars/BlackHoles/Gas):
+                The emitter object.
+            mask (np.ndarray of bool):
+                The mask applied to the particles, or None.
+        """
+        # The minimum is NaN if anything is, and finding it needs no new array
+        if value.size == 0:
+            return
+        with np.errstate(invalid="ignore"):
+            if not np.isnan(np.min(value)):
+                return
+
+        # Ignore any particles which aren't being used
+        is_nan = np.isnan(value)
+        if mask is not None and value.size > 1:
+            is_nan = is_nan & mask
+        if np.any(is_nan):
+            warn(
+                f"{np.sum(is_nan)} of the {value.size} values of {name} on "
+                f"the {emitter.__class__.__name__} are NaN. These are placed "
+                "at the edge of the grid, so the emission will be wrong. "
+                "Remove these particles or mask them out."
+            )
+
+    def _get_weight_unit(self, emitter):
+        """Get the unit the emitter stores the weight variable in.
+
+        Args:
+            emitter (Stars/BlackHoles/Gas):
+                The emitter object.
+
+        Returns:
+            unyt.Unit:
+                The unit, or None if the emitter stores it without one.
+        """
+        name = self._weight_var
+        for alias in (name, depluralize(name), pluralize(name)):
+            try:
+                return get_quantity_unit(emitter, alias)
+            except AttributeError:
+                continue
+        return None
 
     def _get_emitter_weights(self, emitter, model, dtype=np.float64):
         """Get the weights the grid is weighted by for the emitter.
@@ -397,12 +525,18 @@ class ParticleExtractorBase(Extractor):
             model (EmissionModel):
                 The emission model object.
             dtype (np.dtype):
-                The dtype of the unit weights made when the grid has no
-                weight variable.
+                The dtype of any weights we have to make, i.e. unit weights
+                when the grid has no weight variable, or a single value
+                repeated for each particle.
 
         Returns:
             np.ndarray/float:
                 The weights, without units.
+
+        Raises:
+            InconsistentArguments:
+                If the weights have neither a single value nor one per
+                particle.
         """
         if self._weight_var in [None, "None"]:
             # If no weight variable is provided, use a weight of 1.0
@@ -410,12 +544,31 @@ class ParticleExtractorBase(Extractor):
                 weight = np.ones(emitter.nparticles, dtype=dtype)
             else:
                 weight = 1.0
-        else:
-            weight = get_param(self._weight_var, model, None, emitter)
+            return weight
 
-        # Remove the units from the weight if necessary
+        weight = get_param(
+            self._weight_var, model, None, emitter, preserve_units=True
+        )
+
+        # Remove the units from the weight if necessary. A weight fixed on the
+        # model can have any units, so put it in those the emitter would use.
         if isinstance(weight, (unyt_array, unyt_quantity)):
-            weight = weight.ndview
+            unit = self._get_weight_unit(emitter)
+            if unit is None or weight.units == unit:
+                weight = weight.ndview
+            else:
+                weight = weight.to_value(unit)
+
+        # Without any particles there's nothing to weight
+        nparticles = getattr(emitter, "nparticles", None)
+        if not nparticles:
+            return weight
+
+        # The extension needs a weight for every particle, so repeat a single
+        # value
+        self._check_particle_count(self._weight_var, weight, emitter)
+        if np.ndim(weight) == 0 or np.size(weight) != nparticles:
+            weight = np.full(nparticles, np.ravel(weight)[0], dtype=dtype)
 
         return weight
 
@@ -490,6 +643,7 @@ class IntegratedParticleExtractor(ParticleExtractorBase):
             extracted, weight = self.get_emitter_attrs(
                 emitter,
                 model,
+                mask=mask,
             )
 
             # If nthreads is -1 then use all available threads
@@ -497,7 +651,7 @@ class IntegratedParticleExtractor(ParticleExtractorBase):
                 nthreads = os.cpu_count()
 
             # Get the grid_weights if they exist and can be reused
-            if self._can_cache_grid_weights(model, mask):
+            if self._can_cache_grid_weights(model, mask, emitter):
                 grid_weights = emitter._grid_weights.get(
                     grid_assignment_method.lower(),
                     {},
@@ -529,7 +683,7 @@ class IntegratedParticleExtractor(ParticleExtractorBase):
         # If the grid weights can be reused then lets store them in case
         # we can make use of them later
         if (
-            self._can_cache_grid_weights(model, mask)
+            self._can_cache_grid_weights(model, mask, emitter)
             and self._grid.grid_name
             not in emitter._grid_weights[grid_assignment_method.lower()]
         ):
@@ -609,6 +763,7 @@ class IntegratedParticleExtractor(ParticleExtractorBase):
             extracted, weight = self.get_emitter_attrs(
                 emitter,
                 model,
+                mask=mask,
             )
 
             # If nthreads is -1 then use all available threads
@@ -616,7 +771,7 @@ class IntegratedParticleExtractor(ParticleExtractorBase):
                 nthreads = os.cpu_count()
 
             # Get the grid_weights if they exist and can be reused
-            if self._can_cache_grid_weights(model, mask):
+            if self._can_cache_grid_weights(model, mask, emitter):
                 grid_weights = emitter._grid_weights.get(
                     grid_assignment_method.lower(),
                     {},
@@ -671,7 +826,7 @@ class IntegratedParticleExtractor(ParticleExtractorBase):
         # If the grid weights can be reused then lets store them in case
         # we can make use of them later
         if (
-            self._can_cache_grid_weights(model, mask)
+            self._can_cache_grid_weights(model, mask, emitter)
             and self._grid.grid_name
             not in emitter._grid_weights[grid_assignment_method.lower()]
         ):
@@ -735,6 +890,7 @@ class DopplerShiftedParticleExtractor(ParticleExtractorBase):
                 The integrated spectra.
         """
         out_dtype = resolve_out_dtype(out_dtype)
+        self._check_has_velocities(emitter)
         with timer("DopplerShiftedParticleExtractor.generate_lnu.setup"):
             # Check we actually have to do the calculation
             if emitter.nparticles == 0:
@@ -787,6 +943,7 @@ class DopplerShiftedParticleExtractor(ParticleExtractorBase):
             extracted, weight = self.get_emitter_attrs(
                 emitter,
                 model,
+                mask=mask,
             )
 
             # Get the emitter velocities
@@ -892,6 +1049,7 @@ class IntegratedDopplerShiftedParticleExtractor(ParticleExtractorBase):
                 The integrated spectra.
         """
         out_dtype = resolve_out_dtype(out_dtype)
+        self._check_has_velocities(emitter)
         with timer(
             "IntegratedDopplerShiftedParticleExtractor.generate_lnu.setup",
         ):
@@ -916,6 +1074,7 @@ class IntegratedDopplerShiftedParticleExtractor(ParticleExtractorBase):
             extracted, weight = self.get_emitter_attrs(
                 emitter,
                 model,
+                mask=mask,
             )
 
             # Get the emitter velocities
@@ -1064,6 +1223,7 @@ class ParticleExtractor(ParticleExtractorBase):
             extracted, weight = self.get_emitter_attrs(
                 emitter,
                 model,
+                mask=mask,
             )
 
             # If nthreads is -1 then use all available threads
@@ -1075,7 +1235,7 @@ class ParticleExtractor(ParticleExtractorBase):
         # spectra; the integrated machinery is cheaper than reducing the full
         # per-particle spectra array.
         emitter_attr_names = (*self._emitter_attributes, self._weight_label)
-        if self._can_cache_grid_weights(model, mask):
+        if self._can_cache_grid_weights(model, mask, emitter):
             grid_weights = emitter._grid_weights.get(
                 grid_assignment_method.lower(),
                 {},
@@ -1125,7 +1285,7 @@ class ParticleExtractor(ParticleExtractorBase):
         # If the grid weights can be reused then lets store them in case
         # we can make use of them later.
         if (
-            self._can_cache_grid_weights(model, mask)
+            self._can_cache_grid_weights(model, mask, emitter)
             and self._grid.grid_name
             not in emitter._grid_weights[grid_assignment_method.lower()]
         ):
@@ -1255,6 +1415,7 @@ class ParticleExtractor(ParticleExtractorBase):
             extracted, weight = self.get_emitter_attrs(
                 emitter,
                 model,
+                mask=mask,
             )
 
             # If nthreads is -1 then use all available threads
@@ -1270,7 +1431,7 @@ class ParticleExtractor(ParticleExtractorBase):
         # integrated line spectra are computed through the integrated machinery
         # rather than by reducing the per-particle line arrays.
         emitter_attr_names = (*self._emitter_attributes, self._weight_label)
-        if self._can_cache_grid_weights(model, mask):
+        if self._can_cache_grid_weights(model, mask, emitter):
             grid_weights = emitter._grid_weights.get(
                 grid_assignment_method.lower(),
                 {},
@@ -1358,7 +1519,7 @@ class ParticleExtractor(ParticleExtractorBase):
         # If the grid weights can be reused then lets store them in case
         # we can make use of them later.
         if (
-            self._can_cache_grid_weights(model, mask)
+            self._can_cache_grid_weights(model, mask, emitter)
             and self._grid.grid_name
             not in emitter._grid_weights[grid_assignment_method.lower()]
         ):

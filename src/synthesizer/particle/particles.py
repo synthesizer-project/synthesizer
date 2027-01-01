@@ -13,7 +13,7 @@ from numpy.random import multivariate_normal
 from unyt import Mpc, Msun, km, pc, rad, s, unyt_array
 
 from synthesizer import exceptions
-from synthesizer.emission_models.utils import get_param
+from synthesizer.emission_models.utils import check_mask_units, get_param
 from synthesizer.particle.utils import calculate_smoothing_lengths, rotate
 from synthesizer.synth_warnings import warn
 from synthesizer.units import (
@@ -353,6 +353,55 @@ class Particles:
 
         return projected_smoothing_lengths * rad
 
+    def _slice_particles(self, value, part_slice):
+        """Slice a value if it has an entry for each particle.
+
+        Args:
+            value (Any):
+                The value.
+            part_slice (slice):
+                The particles to keep.
+
+        Returns:
+            Any:
+                A view of the entries of these particles, or the value itself
+                if it isn't an array with an entry for each particle.
+        """
+        shape = getattr(value, "shape", ())
+        if shape != () and shape[0] == self.nparticles:
+            return value[part_slice]
+        return value
+
+    def _get_split_kwargs(self, kwargs, part_slice):
+        """Get the constructor arguments for a child made by split.
+
+        Child classes can override this if their attributes don't all map onto
+        constructor arguments.
+
+        Args:
+            kwargs (dict):
+                The arguments collected from the attributes of this object.
+            part_slice (slice):
+                The particles in the child.
+
+        Returns:
+            dict:
+                The arguments to make the child with.
+        """
+        return kwargs
+
+    def _set_split_state(self, child, part_slice):
+        """Copy what isn't a constructor argument to a child made by split.
+
+        There is nothing to copy by default.
+
+        Args:
+            child (Particles):
+                The child.
+            part_slice (slice):
+                The particles in the child.
+        """
+
     def split(self, max_npart):
         """Split a particle component into chunks.
 
@@ -376,7 +425,6 @@ class Particles:
 
         children = []
         start = 0
-        nparticles = self.nparticles
 
         # Introspect the child constructor so we can rebuild children from
         # sliced constructor inputs rather than copying the parent object.
@@ -401,14 +449,13 @@ class Particles:
                 if not hasattr(self, name):
                     continue
 
+                # The centre is a single position, even with 3 particles
                 value = getattr(self, name)
-                if hasattr(value, "shape") and value.shape != ():
-                    if value.shape[0] == nparticles:
-                        kwargs[name] = value[part_slice]
-                    else:
-                        kwargs[name] = value
-                else:
-                    kwargs[name] = value
+                kwargs[name] = (
+                    value
+                    if name == "centre"
+                    else self._slice_particles(value, part_slice)
+                )
 
             # Then pass through any extra keyword-style attributes that should
             # survive the split, again slicing particle-shaped arrays to views
@@ -458,17 +505,14 @@ class Particles:
                 ):
                     continue
 
-                if hasattr(value, "shape") and value.shape != ():
-                    if value.shape[0] == nparticles:
-                        kwargs[key] = value[part_slice]
-                    else:
-                        kwargs[key] = value
-                else:
-                    kwargs[key] = value
+                kwargs[key] = self._slice_particles(value, part_slice)
 
             # Reconstruct the child from constructor inputs only, ensuring the
             # split object starts with fresh output containers.
-            child = self.__class__(**kwargs)
+            child = self.__class__(
+                **self._get_split_kwargs(kwargs, part_slice)
+            )
+            self._set_split_state(child, part_slice)
 
             children.append(child)
             start = stop
@@ -673,29 +717,14 @@ class Particles:
                     "particle object."
                 ) from e
 
-        # Strip dimensionless units since they are inconsequential
-        if hasattr(attr, "units") and attr.units.is_dimensionless:
-            attr = attr.ndview
-        if hasattr(thresh, "units") and thresh.units.is_dimensionless:
-            thresh = thresh.ndview
-
         # Ensure the attribute is not None
         if attr is None:
             raise exceptions.MissingMaskAttribute(
                 f"Masking attribute ({attr_str}) not found on particle object."
             )
 
-        # If only one value has units throw an error
-        if hasattr(attr, "units") and not hasattr(thresh, "units"):
-            raise exceptions.InconsistentArguments(
-                f"Masking attribute ({attr_str}) has units "
-                f"but threshold does not ({thresh})."
-            )
-        elif not hasattr(attr, "units") and hasattr(thresh, "units"):
-            raise exceptions.InconsistentArguments(
-                f"Masking attribute ({attr_str}) does not have units "
-                f"but threshold has ({thresh})."
-            )
+        # Make sure the attribute and threshold can be compared
+        attr, thresh = check_mask_units(attr_str, attr, thresh)
 
         # If we only have a scalar attribute we need to expand it to a
         # nparticle array
