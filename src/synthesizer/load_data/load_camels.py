@@ -839,7 +839,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
 
     with h5py.File(f"{_dir}/{snap_name}", "r") as hf:
         # Load star particle information
-        star_ids = _read_part_ids(hf, 4)
+        star_ids = hf["PartType4/ParticleIDs"][:]
         form_time = hf["PartType4/BirthScaleFactors"][:]
         coods = hf["PartType4/Coordinates"][:]
         masses = hf["PartType4/Masses"][:]
@@ -849,7 +849,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
         hsml = hf["PartType4/SmoothingLengths"][:]
 
         # Load gas particle information
-        gas_ids = _read_part_ids(hf, 0)
+        gas_ids = hf["PartType0/ParticleIDs"][:]
         g_sfr = hf["PartType0/StarFormationRates"][:]
         g_masses = hf["PartType0/Masses"][:]
         g_metals = hf["PartType0/SmoothedMetalMassFractions"][:]

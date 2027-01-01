@@ -163,7 +163,7 @@ def test_subfind_members_warns_without_groups(tmp_path):
         hf["Subhalo/SubhaloLenType"] = lens
 
     # We should be told about the assumption and get the first 5 particles
-    with pytest.warns(RuntimeWarning, match="no group information"):
+    with pytest.warns(RuntimeWarning, match=r"no\s+group\s+information"):
         indices = _subfind_members(path, 4, None)
     assert indices == slice(0, 5)
 
@@ -184,7 +184,9 @@ def test_subfind_members_warns_without_ids(tmp_path):
         hf["Group/GroupFirstSub"] = np.zeros(1, dtype=np.int32)
 
     # We should be told about the assumption and get the group ordered stars
-    with pytest.warns(RuntimeWarning, match="assumed to be group ordered"):
+    with pytest.warns(
+        RuntimeWarning, match=r"assumed\s+to\s+be\s+group\s+ordered"
+    ):
         indices = _subfind_members(path, 4, None)
     assert np.array_equal(indices, [0, 1, 2])
 

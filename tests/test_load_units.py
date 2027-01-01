@@ -396,6 +396,7 @@ def test_camels_loaders_match_members_on_ids(tmp_path, flavour):
     # Each subhalo should hold exactly its own members (masses are stored
     # in 1e10 Msun / h)
     conv = 1e5 / HUBBLE
+    assert len(gals) == 2
     for gal, stars, gas in zip(gals, ([10, 11], [12]), ([20], [21])):
         np.testing.assert_allclose(
             gal.stars.current_masses.to_value("Msun"),
