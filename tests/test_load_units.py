@@ -323,3 +323,85 @@ def test_illustris_loader_removes_h(tmp_path, monkeypatch, physical):
 
     # And its lengths should be in kpc
     _assert_lengths(galaxies[0], _length_conv(physical))
+
+
+@pytest.mark.parametrize("flavour", ["IllustrisTNG", "Astrid", "Simba"])
+def test_camels_loaders_match_members_on_ids(tmp_path, flavour):
+    """Test the CAMELS loaders find subhalo members by ID when they can.
+
+    The snapshot is written out of group order (and with an unbound star),
+    so the right particles only come out if the IDs are matched.
+
+    Args:
+        tmp_path (pathlib.Path):
+            A temporary directory to write the fake snapshot to.
+        flavour (str):
+            Which CAMELS suite's loader to test.
+    """
+    from synthesizer.load_data import load_camels
+
+    # Astrid stores its header values as arrays
+    wrap = np.atleast_1d if flavour == "Astrid" else np.float64
+
+    # The snapshot order of the particles (the mass of each one is set by
+    # its ID so we can tell them apart)
+    star_ids = np.array([13, 12, 11, 10])
+    gas_ids = np.array([21, 20])
+
+    with h5py.File(tmp_path / "snap.hdf5", "w") as hf:
+        # Write the header
+        header = hf.create_group("Header")
+        header.attrs["Time"] = wrap(SCALE_FACTOR)
+        header.attrs["Redshift"] = wrap(1.0 / SCALE_FACTOR - 1.0)
+        header.attrs["HubbleParam"] = wrap(HUBBLE)
+        header.attrs["Omega0"] = wrap(0.3)
+
+        # Write the stars and gas, with the datasets of every flavour
+        for ptype, ids in ((4, star_ids), (0, gas_ids)):
+            n = len(ids)
+            grp = hf.create_group(f"PartType{ptype}")
+            grp["ParticleIDs"] = ids
+            grp["Coordinates"] = np.tile(CENTRE, (n, 1))
+            grp["Masses"] = ids * 1e-5
+            grp["SubfindHsml"] = np.ones(n)
+            grp["GFM_Metallicity"] = np.full(n, 0.01)
+            grp["Metallicity"] = np.full((n, 11), 0.01)
+        hf["PartType4/GFM_InitialMass"] = star_ids * 1e-5
+        hf["PartType4/GFM_StellarFormationTime"] = np.full(4, 0.4)
+        hf["PartType4/StellarFormationTime"] = np.full(4, 0.4)
+        hf["PartType4/GFM_Metals"] = np.full((4, 10), 0.01)
+        hf["PartType0/SmoothingLength"] = np.ones(2)
+        hf["PartType0/StarFormationRate"] = np.zeros(2)
+
+    # Write a catalogue of one group holding two subhaloes (2 stars and 1
+    # gas particle, then 1 of each) with star 13 left unbound. The member
+    # IDs go subhalo by subhalo in type blocks, unbound particles last.
+    with h5py.File(tmp_path / "groups.hdf5", "w") as hf:
+        hf["Subhalo/SubhaloLenType"] = np.array(
+            [[1, 0, 0, 0, 2, 0], [1, 0, 0, 0, 1, 0]]
+        )
+        hf["Subhalo/SubhaloPos"] = np.tile(CENTRE, (2, 1))
+        hf["Subhalo/SubhaloGrNr"] = np.array([0, 0])
+        hf["Group/GroupLenType"] = np.array([[2, 0, 0, 0, 4, 0]])
+        hf["Group/GroupFirstSub"] = np.array([0])
+        hf["IDs/ID"] = np.array([20, 10, 11, 21, 12, 13])
+
+    # Load the galaxies
+    gals = getattr(load_camels, f"load_CAMELS_{flavour}")(
+        _dir=str(tmp_path),
+        snap_name="snap.hdf5",
+        group_name="groups.hdf5",
+    )
+
+    # Each subhalo should hold exactly its own members (masses are stored
+    # in 1e10 Msun / h)
+    conv = 1e5 / HUBBLE
+    for gal, stars, gas in zip(gals, ([10, 11], [12]), ([20], [21])):
+        np.testing.assert_allclose(
+            gal.stars.current_masses.to_value("Msun"),
+            np.array(stars) * conv,
+            rtol=1e-6,
+        )
+        np.testing.assert_allclose(
+            gal.gas.masses.to_value("Msun"), np.array(gas) * conv, rtol=1e-6
+        )
