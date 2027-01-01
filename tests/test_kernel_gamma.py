@@ -257,3 +257,20 @@ def test_calculate_smoothing_lengths_warns_for_h():
         calculate_smoothing_lengths(
             unyt_array(coords, "Mpc"), kernel_gamma=1.4
         )
+
+
+def test_calculate_smoothing_lengths_with_few_particles():
+    """Test too few particles for the neighbour search gives finite lengths."""
+    from synthesizer.particle.utils import calculate_smoothing_lengths
+
+    # Fewer particles than the 16 neighbours the defaults search for
+    coords = np.random.default_rng(9).uniform(0.0, 1.0, (5, 3))
+
+    # We should be told the search has been limited to what we have
+    with pytest.warns(RuntimeWarning, match="Only 5 source particles"):
+        smls = calculate_smoothing_lengths(unyt_array(coords, "Mpc"))
+
+    # The lengths should reach the furthest particle (times the speedup
+    # correction) rather than being infinite
+    dists = np.linalg.norm(coords[:, None, :] - coords[None, :, :], axis=-1)
+    np.testing.assert_allclose(smls.value, dists.max(axis=1) * 2 ** (1 / 3))

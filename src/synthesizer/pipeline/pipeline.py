@@ -1695,7 +1695,7 @@ class Pipeline:
             kernel_threshold (float):
                 The threshold of the kernel. Default is 1.0.
             kappa (float):
-                The dust opacity coefficient in units of Msun / pc**2. Default
+                The dust opacity coefficient in units of pc**2 / Msun. Default
                 is 0.0795.
             tau_v_attr (str):
                 The name of the attribute to store the V-band optical depth.

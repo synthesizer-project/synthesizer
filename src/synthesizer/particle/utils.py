@@ -93,7 +93,9 @@ def calculate_smoothing_lengths(
             returns the kernel support radius, as Synthesizer expects.
             (default: 1.0)
         num_neighbours (int, optional):
-            The number of neighbours to encompass.
+            The number of neighbours to encompass. If there are fewer source
+            particles than this, it is capped at the number available (with
+            a warning).
         speedup_fac (int, optional):
             A parameter that neighbours is divided by to provide a speed-up
             by only searching for a lower number of neighbours. For example,
@@ -153,6 +155,20 @@ def calculate_smoothing_lengths(
     # dimension
     neighbours_search: int = max(1, num_neighbours // speedup_fac)
     hsml_correction_fac_speedup: float = (speedup_fac) ** (1 / dimension)
+
+    # Do we have enough sources to find that many neighbours? (if not the
+    # tree would hand back infinite distances, so we search for as many as
+    # we have instead)
+    nsources: int = source_values.shape[0]
+    if neighbours_search > nsources:
+        warn(
+            f"Only {nsources} source particles are available but "
+            f"{neighbours_search} neighbours were requested "
+            f"(num_neighbours={num_neighbours} // "
+            f"speedup_fac={speedup_fac}). Searching for {nsources} "
+            "neighbours instead."
+        )
+        neighbours_search = nsources
 
     # We create a lot of data doing this, so we want to do it in small chunks
     # such that we keep the memory from filling up - "this seems to be a
