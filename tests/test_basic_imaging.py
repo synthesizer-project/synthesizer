@@ -949,6 +949,90 @@ class TestImageCollectionResampling:
         assert np.array_equal(collection.npix, original_npix)
         assert collection.resolution == original_resolution
 
+    @pytest.mark.parametrize(
+        "npix, factor",
+        [(101, 0.5), (100, 1 / 3), (100, 1.5), (100, 0.4), (100, 0.5)],
+    )
+    def test_resample_conserves_flux(self, npix, factor):
+        """Test resampling conserves flux whatever the factor and shape.
+
+        Args:
+            npix (int):
+                The number of pixels along each axis of the image.
+            factor (float):
+                The resampling factor.
+        """
+        # Make a uniform image (the spline is exact for these, so the total
+        # flux should be too)
+        img = Image(
+            resolution=0.1 * kpc,
+            fov=0.1 * npix * kpc,
+            img=np.ones((npix, npix), dtype=float),
+        )
+
+        # Resample it, including through the interpolated branches
+        img.resample(factor)
+
+        # We should have exactly what we started with
+        np.testing.assert_allclose(img.arr.sum(), npix**2)
+
+
+class TestImageCollectionOrdering:
+    """Tests for the filter ordering of derived image collections."""
+
+    def make_collection(self, filter_codes):
+        """Make a collection of uniform images.
+
+        Args:
+            filter_codes (list of str):
+                The filter codes to make images for.
+
+        Returns:
+            ImageCollection:
+                The collection with one image per filter code.
+        """
+        return ImageCollection(
+            resolution=0.1 * kpc,
+            fov=1.0 * kpc,
+            imgs={
+                f: Image(
+                    resolution=0.1 * kpc,
+                    fov=1.0 * kpc,
+                    img=np.ones((10, 10), dtype=float),
+                )
+                for f in filter_codes
+            },
+        )
+
+    def test_add_keeps_filter_order(self):
+        """Test adding collections keeps the first collection's order."""
+        # Enough filters that a set would almost never keep this order
+        codes = [f"filter_{i}" for i in range(20)]
+
+        # Add two collections with the same filters
+        combined = self.make_collection(codes) + self.make_collection(codes)
+
+        # The order should be the one we put in
+        assert combined.filter_codes == codes
+        assert list(combined.imgs.keys()) == codes
+
+    def test_observatory_selection_can_be_iterated(self):
+        """Test selecting an observatory gives a usable collection."""
+        # Make a collection spanning two observatories
+        collection = self.make_collection(
+            ["JWST/NIRCam.F090W", "JWST/NIRCam.F150W", "HST/WFC3.F160W"]
+        )
+
+        # Select the images for one of them
+        jwst = collection["JWST"]
+
+        # The filter codes should match the keys so we can loop over it
+        assert jwst.filter_codes == ["NIRCam.F090W", "NIRCam.F150W"]
+        assert [img for img in jwst] == [
+            collection["JWST/NIRCam.F090W"],
+            collection["JWST/NIRCam.F150W"],
+        ]
+
 
 class TestNoiseFromSNR:
     """Tests for Image.apply_noise_from_snr."""
@@ -973,3 +1057,65 @@ class TestNoiseFromSNR:
         expected_std = (10.0 / 5) / np.sqrt(n_pix)
 
         assert np.isclose(np.std(noisy.noise_arr), expected_std, rtol=0.01)
+
+
+class TestSignalInAperture:
+    """Tests for the inputs to Image.get_signal_in_aperture."""
+
+    @pytest.fixture
+    def image(self):
+        """Return a small image with a different value in every pixel."""
+        arr = np.arange(100, dtype=np.float64).reshape(10, 10)
+        return Image(
+            resolution=1 * kpc,
+            fov=10 * kpc,
+            img=arr * erg / s / Hz,
+        )
+
+    def test_bad_centres_raise(self, image):
+        """A centre the C++ can't read raises rather than crashing."""
+        # Integers, lists and the wrong number of elements are all no good
+        for cent in (np.array([5, 5]), [5.0, 5.0]):
+            with pytest.raises(TypeError):
+                image.get_signal_in_aperture(2 * kpc, cent)
+        with pytest.raises(ValueError):
+            image.get_signal_in_aperture(2 * kpc, np.array([5.0]))
+
+    def test_single_precision(self, image):
+        """Single precision images and centres are read as they are."""
+        # Get the signal with everything in double precision
+        expected = image.get_signal_in_aperture(2 * kpc, np.array([5.0, 5.0]))
+
+        # A single precision centre should give the same answer
+        cent = np.array([5.0, 5.0], dtype=np.float32)
+        signal = image.get_signal_in_aperture(2 * kpc, cent)
+        assert np.isclose(signal.value, expected.value)
+
+        # And so should a single precision image
+        image.arr = image.arr.astype(np.float32)
+        signal = image.get_signal_in_aperture(2 * kpc, cent)
+        assert np.isclose(signal.value, expected.value)
+
+    def test_small_aperture_off_the_image(self, image):
+        """A sub-pixel aperture off the image has no signal in it."""
+        signal = image.get_signal_in_aperture(
+            0.3 * kpc, np.array([50.5, 50.5])
+        )
+        assert signal.value == 0.0
+
+    def test_small_aperture_on_the_image(self, image):
+        """A sub-pixel aperture gets its share of the pixel it sits in."""
+        signal = image.get_signal_in_aperture(0.3 * kpc, np.array([5.5, 5.5]))
+        assert np.isclose(signal.value, np.pi * 0.3**2 * image.arr[5, 5])
+
+    def test_bad_image_arrays_raise(self, image):
+        """An image the C++ can't read raises rather than crashing."""
+        # Integer images aren't supported
+        image.arr = image.arr.astype(np.int64)
+        with pytest.raises(TypeError):
+            image.get_signal_in_aperture(2 * kpc, np.array([5.5, 5.5]))
+
+        # And neither are non-contiguous images
+        image.arr = np.zeros((10, 20), dtype=np.float64)[:, ::2]
+        with pytest.raises(ValueError):
+            image.get_signal_in_aperture(2 * kpc, np.array([5.5, 5.5]))

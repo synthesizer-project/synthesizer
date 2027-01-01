@@ -25,6 +25,7 @@
 
 /* Local includes */
 #include "../../extensions/property_funcs.h"
+#include "../../extensions/python_to_cpp.h"
 #include "../../extensions/timers.h"
 #ifdef ATOMIC_TIMING
 #include "../../extensions/timers_init.h"
@@ -208,6 +209,7 @@ static double circular_overlap_single_exact(double pix_xmin, double pix_ymin,
 /**
  * @brief Calculates the signal inside the aperture in serial.
  *
+ * @tparam Real - The floating-point type of the image (float or double).
  * @param res - Pixel resolution.
  * @param xmin, ymin - Lower-left corner of the image.
  * @param r - Radius of the aperture.
@@ -217,10 +219,11 @@ static double circular_overlap_single_exact(double pix_xmin, double pix_ymin,
  *
  * @return The signal inside the aperture.
  */
+template <typename Real>
 static double calculate_overlap_serial(const double res, const double xmin,
                                        const double ymin, const double r,
                                        const int nx, const int ny,
-                                       const double *img,
+                                       const Real *img,
                                        const double pixel_radius) {
 
   /* Define the signal in aperture. */
@@ -259,6 +262,7 @@ static double calculate_overlap_serial(const double res, const double xmin,
 /**
  * @brief Calculates the signal inside the aperture in parallel.
  *
+ * @tparam Real - The floating-point type of the image (float or double).
  * @param res - Pixel resolution.
  * @param xmin, ymin - Lower-left corner of the image.
  * @param r - Radius of the aperture.
@@ -269,11 +273,11 @@ static double calculate_overlap_serial(const double res, const double xmin,
  *
  * @return The signal inside the aperture.
  */
+template <typename Real>
 static double calculate_overlap_omp(const double res, const double xmin,
                                     const double ymin, const double r,
                                     const int nx, const int ny,
-                                    const double *img,
-                                    const double pixel_radius,
+                                    const Real *img, const double pixel_radius,
                                     const int nthreads) {
 
   /* Define the signal in aperture. */
@@ -314,6 +318,7 @@ static double calculate_overlap_omp(const double res, const double xmin,
 /**
  * @brief Calculates the signal inside the aperture.
  *
+ * @tparam Real - The floating-point type of the image (float or double).
  * @param res - Pixel resolution.
  * @param r - Radius of the aperture.
  * @param nx, ny - Image dimensions.
@@ -323,8 +328,9 @@ static double calculate_overlap_omp(const double res, const double xmin,
  *
  * @return The signal inside the aperture.
  */
+template <typename Real>
 static double calculate_overlap(const double res, const double r, const int nx,
-                                const int ny, const double *img,
+                                const int ny, const Real *img,
                                 const double cent[2], const int nthreads) {
 
   /* Define some helpful variables. */
@@ -372,29 +378,61 @@ static PyObject *calculate_circular_overlap(PyObject *self, PyObject *args) {
   PyArrayObject *np_img, *np_cent;
   double signal = 0;
 
-  if (!PyArg_ParseTuple(args, "diidOOi", &res, &nx, &ny, &r, &np_img, &np_cent,
-                        &nthreads)) {
+  /* Parse the arguments (the image and centre must be numpy arrays) */
+  if (!PyArg_ParseTuple(args, "diidO!O!i", &res, &nx, &ny, &r, &PyArray_Type,
+                        &np_img, &PyArray_Type, &np_cent, &nthreads)) {
     return NULL;
   }
 
-  /* Unpack the image and centre from the numpy array. */
-  const double *img = extract_data<double>(np_img, "img");
-  const double *cent = extract_data<double>(np_cent, "cent");
-
-  /* Is the aperture smaller than a pixel? */
-  if (r < 0.5 * res) {
-    /* Compute the areas. */
-    const double app_area = M_PI * r * r;
-    const double pix_area = res * res;
-
-    /* Compute the signal based on the fractional area of the aperture. */
-    signal = app_area / pix_area * img[(int)cent[0] * ny + (int)cent[1]];
+  /* Are the image and centre arrays we can read? (They can each be float32
+   * or float64, we read them at their own precision) */
+  if (!is_float32_or_float64(np_img, "img") ||
+      !is_c_contiguous(np_img, "img") ||
+      !is_float32_or_float64(np_cent, "aperture_cent") ||
+      !is_c_contiguous(np_cent, "aperture_cent")) {
+    return NULL;
   }
 
-  /* Calculate the signal inside the aperture. */
-  if (signal == 0) {
-    signal = calculate_overlap(res, r, nx, ny, img, cent, nthreads);
+  /* Do the arrays have the shapes we've been told to expect? */
+  if (PyArray_SIZE(np_img) != (npy_intp)nx * ny ||
+      PyArray_SIZE(np_cent) != 2) {
+    PyErr_SetString(PyExc_ValueError,
+                    "img must have nx * ny pixels and aperture_cent must "
+                    "have 2 elements.");
+    return NULL;
   }
+
+  /* Unpack the centre (it's only 2 numbers so just read them as doubles) */
+  const FloatView cent_view(np_cent);
+  const double cent[2] = {cent_view.get<double>(0), cent_view.get<double>(1)};
+
+  /* Work at the precision of the image */
+  dispatch_float(PyArray_TYPE(np_img), [&](auto p) {
+    using Real = decltype(p);
+    const Real *img = data_ptr<const Real>(np_img);
+
+    /* Is the aperture smaller than a pixel? */
+    if (r < 0.5 * res) {
+      /* Which pixel is the aperture in? */
+      const int i = (int)floor(cent[0]);
+      const int j = (int)floor(cent[1]);
+
+      /* Nothing to do if the aperture is off the image */
+      if (i >= 0 && i < nx && j >= 0 && j < ny) {
+        /* Compute the areas. */
+        const double app_area = M_PI * r * r;
+        const double pix_area = res * res;
+
+        /* Compute the signal based on the fractional area of the aperture. */
+        signal = app_area / pix_area * img[i * ny + j];
+      }
+    }
+
+    /* Calculate the signal inside the aperture. */
+    if (signal == 0) {
+      signal = calculate_overlap(res, r, nx, ny, img, cent, nthreads);
+    }
+  });
 
   /* Construct the ouput. */
   PyObject *np_signal = Py_BuildValue("d", signal);
