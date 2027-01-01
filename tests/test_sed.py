@@ -22,6 +22,7 @@ from unyt import (
     nJy,
     pc,
     s,
+    um,
     unyt_array,
 )
 
@@ -680,3 +681,68 @@ def test_get_fnu_leaves_summed_sed_observer_frame_alone():
     np.testing.assert_array_equal(total._obslam, expected_obslam)
     np.testing.assert_array_equal(total._obsnu, expected_obsnu)
     np.testing.assert_allclose(total._obslam, total._lam * 2.0)
+
+
+def test_get_resampled_sed_converts_new_lam_units():
+    """Rest frame resampling honours the units of the new wavelengths."""
+    # A flat spectrum, so any resampling inside the range gives the same value
+    lam = np.arange(1000.0, 20001.0, 10.0) * angstrom
+    sed = Sed(lam, np.full(lam.size, 1e28) * erg / s / Hz)
+
+    # Resample onto wavelengths given in microns rather than Angstrom
+    resampled = sed.get_resampled_sed(new_lam=np.linspace(0.5, 1.5, 20) * um)
+
+    # The new grid is the one we asked for and the spectrum is still flat
+    np.testing.assert_allclose(resampled._lam, np.linspace(5000, 15000, 20))
+    np.testing.assert_allclose(resampled._lnu, 1e28)
+
+
+def test_get_resampled_observed_sed_converts_new_lam_units():
+    """Observer frame resampling honours the units of the new wavelengths."""
+    # A flat spectrum observed at z=1, so between 2000 and 40000 A
+    lam = np.arange(1000.0, 20001.0, 10.0) * angstrom
+    sed = Sed(lam, np.full(lam.size, 1e28) * erg / s / Hz)
+    sed.get_fnu(Planck18, 1.0)
+
+    # Resample onto observer frame wavelengths given in microns
+    resampled = sed.get_resampled_observed_sed(np.linspace(0.5, 1.5, 20) * um)
+
+    # The new grid is the one we asked for and the flux is still flat
+    np.testing.assert_allclose(resampled._obslam, np.linspace(5000, 15000, 20))
+    np.testing.assert_allclose(resampled._fnu, sed._fnu[0])
+
+
+def test_get_fnu0_resets_redshift():
+    """The 10 pc flux forgets the redshift of an earlier get_fnu."""
+    # A flat spectrum observed at z=3 and then again at 10 pc
+    lam = np.arange(2000.0, 10001.0, 10.0) * angstrom
+    sed = Sed(lam, np.full(lam.size, 1e28) * erg / s / Hz)
+    sed.get_fnu(Planck18, 3.0)
+    sed.get_fnu0()
+
+    # We are back in the rest frame
+    assert sed.redshift == 0
+
+    # So resampling keeps the observed wavelengths on the rest frame ones
+    # and the (flat) 10 pc flux is carried over
+    new_lam = np.arange(3000.0, 6000.0, 50.0) * angstrom
+    for resampled in (
+        sed.get_resampled_sed(new_lam=new_lam),
+        sed.get_resampled_observed_sed(new_lam),
+    ):
+        np.testing.assert_allclose(resampled._obslam, resampled._lam)
+        np.testing.assert_allclose(resampled._fnu, sed._fnu[0])
+
+
+def test_get_lnu_at_lam_and_nu_interpolate_linearly_by_default():
+    """The luminosity between two grid points is interpolated by default."""
+    # A spectrum that is linear in both wavelength and frequency space
+    lam = np.array([1000.0, 2000.0, 3000.0, 4000.0]) * angstrom
+    sed = Sed(lam, np.array([1.0, 2.0, 3.0, 4.0]) * erg / s / Hz)
+
+    # Part way between two wavelengths we get the value part way between
+    np.testing.assert_allclose(sed.get_lnu_at_lam(2900 * angstrom).value, 2.9)
+
+    # And the same part way between two frequencies
+    nu = sed.nu[1] + 0.9 * (sed.nu[2] - sed.nu[1])
+    np.testing.assert_allclose(sed.get_lnu_at_nu(nu).value, 2.9)

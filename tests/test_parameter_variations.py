@@ -737,6 +737,60 @@ class TestGeneratorRewiring:
 
         assert energy_balance_model.generator._intrinsic is replacement
 
+    def test_replace_model_keeps_replacement_in_parents(self, test_grid):
+        """Test replace_model puts the replacement where the old model was.
+
+        A combination containing the replaced model, and a model scaling by
+        it, must both end up pointing at the replacement rather than just
+        losing the old model.
+
+        Args:
+            test_grid (Grid):
+                The test grid fixture.
+        """
+        from synthesizer.emission_models import StellarEmissionModel
+
+        # Build a tree where "b" is combined into "c" and scales "s"
+        a = StellarEmissionModel(label="a", grid=test_grid, extract="incident")
+        b = StellarEmissionModel(
+            label="b", grid=test_grid, extract="transmitted"
+        )
+        c = StellarEmissionModel(label="c", combine=(a, b))
+        s = StellarEmissionModel(
+            label="s", grid=test_grid, extract="nebular", scale_by=b
+        )
+        root = StellarEmissionModel(label="root", combine=(c, s))
+
+        # Replace "b" with a single differently labelled model
+        new_b = StellarEmissionModel(
+            label="new_b", grid=test_grid, extract="transmitted"
+        )
+        root.replace_model("b", new_b)
+
+        # The replacement should sit exactly where the old model was
+        assert c.combine == (a, new_b)
+        assert s.scale_by == ("new_b",)
+        assert "b" not in root._models
+        assert root["new_b"] is new_b
+
+        # ... and the combination itself should know about it too
+        assert "b" not in c._models
+        assert c["new_b"] is new_b
+
+        # Now replace it with two models, which get combined under a new label
+        b1 = StellarEmissionModel(
+            label="b1", grid=test_grid, extract="transmitted"
+        )
+        b2 = StellarEmissionModel(
+            label="b2", grid=test_grid, extract="nebular_continuum"
+        )
+        root.replace_model("new_b", b1, b2, new_label="both")
+
+        # The new combination should have taken the place of the old model
+        assert c.combine == (a, root["both"])
+        assert tuple(root["both"].combine) == (b1, b2)
+        assert s.scale_by == ("both",)
+
 
 @pytest.fixture
 def varied_model_factory(test_grid):
