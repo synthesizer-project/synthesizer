@@ -1549,6 +1549,11 @@ class Asada25(IGMBase):
     def tau_cgm(self, N_HI, redshift, lam_obs):
         """CGM optical depth given by Totani+06, eqn (1).
 
+        This is inspired by the eazy-py implementation. NOTE: unlike eazy-py
+        (which rounds the speed of light to 3e18 Å/s) we use the full value,
+        which centres the damping wing on Lyman-alpha rather than 0.84 Å
+        redward of it.
+
         Args:
             N_HI (float): HI column density [cm⁻²].
             redshift (float): Redshift of the source.
