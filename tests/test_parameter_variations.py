@@ -773,6 +773,10 @@ class TestGeneratorRewiring:
         assert "b" not in root._models
         assert root["new_b"] is new_b
 
+        # ... and the combination itself should know about it too
+        assert "b" not in c._models
+        assert c["new_b"] is new_b
+
         # Now replace it with two models, which get combined under a new label
         b1 = StellarEmissionModel(
             label="b1", grid=test_grid, extract="transmitted"

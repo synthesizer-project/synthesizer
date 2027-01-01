@@ -1800,7 +1800,9 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                     "replacements are passed."
                 )
 
-        # Remove the old model from everywhere
+        # Remove the old model from everywhere (remembering which models
+        # held it so we can rebuild their view of the tree afterwards)
+        held_old_model = []
         for model in self._models.values():
             if replace_model in model._children:
                 model._children.remove(replace_model)
@@ -1832,8 +1834,12 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
 
             if replace_label in model._models:
                 model._models.pop(replace_label)
+                held_old_model.append(model)
 
-        # Unpack now we're done
+        # Unpack now we're done (including the models below us which held
+        # the old model, otherwise they wouldn't know about the replacement)
+        for model in held_old_model:
+            model.unpack_model()
         self.unpack_model()
 
     def relabel(self, old_label, new_label):
