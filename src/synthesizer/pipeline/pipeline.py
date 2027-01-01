@@ -392,6 +392,10 @@ class Pipeline:
         # one, see _set_igm)
         self._igm = None
 
+        # The filters each model's photometry is computed in, pooled over
+        # every call to a photometry method (see _pool_photometry_filters)
+        self._photometry_filters = {}
+
         # Define flags for what we will write out
         self._write_lnu_spectra = False
         self._write_fnu_spectra = False
@@ -1834,15 +1838,18 @@ class Pipeline:
                 Requested floating-point dtype for SFZH outputs.
         """
         # Store the arguments for the operation
-        self._operation_kwargs.add_unique(
+        op_kwargs = self._operation_kwargs.add_unique(
             "get_sfzh",
             log10ages=log10ages,
             metallicities=metallicities,
         )
 
-        # Hold the axes to write alongside the SFZHs
-        self.io_buffers.sfzh_log10ages = np.asarray(log10ages)
-        self.io_buffers.sfzh_metallicities = np.asarray(metallicities)
+        # Hold the axes to write alongside the SFZHs (these are the axes of
+        # the first call since those are the ones the SFZHs are computed on)
+        self.io_buffers.sfzh_log10ages = np.asarray(op_kwargs["log10ages"])
+        self.io_buffers.sfzh_metallicities = np.asarray(
+            op_kwargs["metallicities"]
+        )
 
         # Record the requested output dtype (first call wins)
         self._out_dtypes.setdefault("sfzh", out_dtype)
@@ -1950,13 +1957,14 @@ class Pipeline:
                 Requested floating-point dtype for SFH outputs.
         """
         # Store the arguments for the operation
-        self._operation_kwargs.add_unique(
+        op_kwargs = self._operation_kwargs.add_unique(
             "get_sfh",
             log10ages=log10ages,
         )
 
-        # Hold the axis to write alongside the SFHs
-        self.io_buffers.sfh_log10ages = np.asarray(log10ages)
+        # Hold the axis to write alongside the SFHs (this is the axis of the
+        # first call since that is the one the SFHs are computed on)
+        self.io_buffers.sfh_log10ages = np.asarray(op_kwargs["log10ages"])
 
         # Record the requested output dtype (first call wins)
         self._out_dtypes.setdefault("sfh", out_dtype)
@@ -2117,6 +2125,44 @@ class Pipeline:
         # Record the time taken
         self._op_timing["Lnu Spectra"] += time.perf_counter() - start
 
+    def _set_cosmo(self, func_name, cosmo):
+        """Set the single cosmology an operation uses.
+
+        The first call for an operation stores its cosmology, this handles
+        the calls after it.
+
+        Args:
+            func_name (str):
+                The operation the cosmology is for, e.g.
+                "get_observed_spectra".
+            cosmo (astropy.cosmology.Cosmology):
+                The cosmology to use. None leaves the operation's cosmology
+                as it is.
+
+        Raises:
+            InconsistentArguments
+                If a different cosmology has already been passed.
+        """
+        # Nothing to do without a cosmology
+        if cosmo is None:
+            return
+
+        # Get the kwargs already stored for this operation
+        op_kwargs = self._operation_kwargs.get_unique_kwargs(func_name)
+
+        # Is this the first cosmology we've been given? (an earlier call can
+        # have signalled the operation without one)
+        if op_kwargs["cosmo"] is None:
+            op_kwargs.kwargs["cosmo"] = cosmo
+            return
+
+        if cosmo != op_kwargs["cosmo"]:
+            raise exceptions.InconsistentArguments(
+                f"A Pipeline uses a single cosmology for {func_name}, but "
+                f"got {cosmo!r} after {op_kwargs['cosmo']!r}. Pass the same "
+                "cosmology to every method."
+            )
+
     def _set_igm(self, igm):
         """Set the single IGM the Pipeline uses for all observed emissions.
 
@@ -2132,6 +2178,11 @@ class Pipeline:
         # Nothing to do without an IGM
         if igm is None:
             return
+
+        # Have we been handed the class rather than an instance? If so we
+        # instantiate it so it can be compared and described like any other
+        if isinstance(igm, type):
+            igm = igm()
 
         # The first IGM we're given is the one we use
         if self._igm is None:
@@ -2175,6 +2226,7 @@ class Pipeline:
             "get_observed_spectra",
             cosmo=cosmo,
         )
+        self._set_cosmo("get_observed_spectra", cosmo)
         self._set_igm(igm)
 
         # Record the requested output dtype (first call wins)
@@ -2703,6 +2755,40 @@ class Pipeline:
         # Record the time taken
         self._op_timing[op] += time.perf_counter() - start
 
+    def _pool_photometry_filters(self, func_name):
+        """Pool the filters requested for each model by a photometry method.
+
+        Getting a model's photometry replaces any it already has, so a model
+        given instruments over several calls needs all their filters applied
+        in one go.
+
+        Args:
+            func_name (str):
+                The photometry operation to pool the filters of, e.g.
+                "get_photometry_luminosities".
+        """
+        # Collect the instruments requested for each model over all calls
+        label_insts = {}
+        for model_label, op_kwargs in self._operation_kwargs[func_name]:
+            for label in model_label:
+                label_insts.setdefault(label, {}).update(
+                    op_kwargs["instruments"].items()
+                )
+
+        # Group together the models sharing the same set of instruments
+        groups = {}
+        for label, insts in label_insts.items():
+            groups.setdefault(frozenset(insts), ([], insts))[0].append(label)
+
+        # Combine the filters of each group's instruments
+        pooled = []
+        for labels, insts in groups.values():
+            collection = InstrumentCollection()
+            collection.add_instruments(*insts.values())
+            pooled.append((labels, collection.all_filters))
+
+        self._photometry_filters[func_name] = pooled
+
     def get_photometry_luminosities(
         self,
         *instruments,
@@ -2760,6 +2846,9 @@ class Pipeline:
             instruments=_instruments,
         )
 
+        # Pool the filters requested for each model so far
+        self._pool_photometry_filters("get_photometry_luminosities")
+
         # Record the requested output dtype (first call wins)
         self._out_dtypes.setdefault("photometry_luminosities", out_dtype)
 
@@ -2787,16 +2876,14 @@ class Pipeline:
         """
         start = time.perf_counter()
 
-        # Loop over all queued operation configurations
-        for model_label, op_kwargs in self._operation_kwargs[
+        # Loop over the models and the filters pooled for them over all
+        # queued operation configurations
+        for model_label, filters in self._photometry_filters[
             "get_photometry_luminosities"
         ]:
-            # Get the instruments for this operation
-            instruments = op_kwargs["instruments"]
-
             # Get the photometry.
             galaxy.get_photo_lnu(
-                filters=instruments.all_filters,
+                filters=filters,
                 nthreads=self.nthreads,
                 limit_to=model_label,
                 out_dtype=self._out_dtypes.get("photometry_luminosities"),
@@ -2885,6 +2972,9 @@ class Pipeline:
             igm=igm,
         )
 
+        # Pool the filters requested for each model so far
+        self._pool_photometry_filters("get_photometry_fluxes")
+
         # Record the requested output dtype (first call wins)
         self._out_dtypes.setdefault("photometry_fluxes", out_dtype)
 
@@ -2914,16 +3004,14 @@ class Pipeline:
         """
         start = time.perf_counter()
 
-        # Loop over all queued operation configurations
-        for model_label, op_kwargs in self._operation_kwargs[
+        # Loop over the models and the filters pooled for them over all
+        # queued operation configurations
+        for model_label, filters in self._photometry_filters[
             "get_photometry_fluxes"
         ]:
-            # Get the instruments for this operation
-            instruments = op_kwargs["instruments"]
-
             # Get the photometry.
             galaxy.get_photo_fnu(
-                filters=instruments.all_filters,
+                filters=filters,
                 nthreads=self.nthreads,
                 limit_to=model_label,
                 out_dtype=self._out_dtypes.get("photometry_fluxes"),
@@ -3110,6 +3198,7 @@ class Pipeline:
             "get_observed_lines",
             cosmo=cosmo,
         )
+        self._set_cosmo("get_observed_lines", cosmo)
         self._set_igm(igm)
 
         # Record the requested output dtype (first call wins)

@@ -5561,3 +5561,130 @@ class TestPipelineSeededNoise:
         # Each pairing gets its own seed, and no base seed means no seed
         assert len(seeds) == 4
         assert _derive_noise_seed(None, stars, nircam_instrument, "a") is None
+
+
+@pytest.mark.parametrize(
+    "method, buffer",
+    [
+        ("get_photometry_luminosities", "luminosities"),
+        ("get_photometry_fluxes", "fluxes"),
+    ],
+)
+def test_photometry_of_second_instrument_keeps_the_first(
+    pipeline_with_galaxies,
+    uvj_instrument,
+    nircam_instrument_no_psf,
+    method,
+    buffer,
+):
+    """Instruments passed over several calls all get their photometry.
+
+    Args:
+        pipeline_with_galaxies (Pipeline): A Pipeline holding galaxies.
+        uvj_instrument (Instrument): The first instrument requested.
+        nircam_instrument_no_psf (Instrument): The second instrument
+            requested.
+        method (str): The Pipeline method signalling the photometry.
+        buffer (str): The Pipeline buffer holding the photometry.
+    """
+    # Request the photometry of each instrument in its own call
+    kwargs = {"cosmo": cosmo} if buffer == "fluxes" else {}
+    getattr(pipeline_with_galaxies, method)(uvj_instrument, **kwargs)
+    getattr(pipeline_with_galaxies, method)(nircam_instrument_no_psf, **kwargs)
+    pipeline_with_galaxies.run()
+
+    # Every model should have the filters of both instruments
+    expected = set(uvj_instrument.filters.filter_codes) | set(
+        nircam_instrument_no_psf.filters.filter_codes
+    )
+    photometry = getattr(pipeline_with_galaxies.io_buffers, buffer)["Stars"]
+    assert len(photometry) > 0
+    for label in photometry:
+        codes = {
+            path.split("/", 1)[1]
+            for path in discover_dict_structure(photometry)
+            if path.startswith(f"{label}/")
+        }
+        assert codes == expected
+
+
+def test_second_sfh_and_sfzh_call_keeps_first_axes(
+    nebular_emission_model, test_grid
+):
+    """The axes written are those the SFH and SFZH are computed on.
+
+    Args:
+        nebular_emission_model (EmissionModel): The model for the Pipeline.
+        test_grid (Grid): The grid whose axes we request.
+    """
+    # Signal the SFH and SFZH twice, on different axes each time
+    ages = test_grid.log10ages
+    metals = test_grid.metallicities
+    pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
+    pipeline.get_sfh(log10ages=ages)
+    pipeline.get_sfh(log10ages=ages[1:-1])
+    pipeline.get_sfzh(log10ages=ages, metallicities=metals)
+    pipeline.get_sfzh(log10ages=ages[1:-1], metallicities=metals[1:-1])
+
+    # The first call wins, so its axes are the ones we should write
+    assert pipeline.io_buffers.sfh_log10ages is ages
+    assert pipeline.io_buffers.sfzh_log10ages is ages
+    np.testing.assert_array_equal(
+        pipeline.io_buffers.sfzh_metallicities, metals
+    )
+
+
+@pytest.mark.parametrize(
+    "method, kwargs",
+    [
+        ("get_observed_spectra", {}),
+        ("get_observed_lines", {"line_ids": ["H 1 6562.80A"]}),
+    ],
+)
+def test_second_cosmology_is_filled_in_or_refused(
+    nebular_emission_model, method, kwargs
+):
+    """A missing cosmology is taken from a later call, another is an error.
+
+    Args:
+        nebular_emission_model (EmissionModel): The model for the Pipeline.
+        method (str): The Pipeline method taking the cosmology.
+        kwargs (dict): Any other arguments the method needs.
+    """
+    from astropy.cosmology import WMAP9
+
+    # Signal the operation without a cosmology, as a method needing it
+    # first does when it isn't given one
+    pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
+    getattr(pipeline, method)(cosmo=None, **kwargs)
+
+    # A later call should fill the cosmology in
+    getattr(pipeline, method)(cosmo=cosmo, **kwargs)
+    op_kwargs = pipeline._operation_kwargs.get_unique_kwargs(method)
+    assert op_kwargs["cosmo"] is cosmo
+
+    # The same cosmology is fine but a different one isn't
+    getattr(pipeline, method)(cosmo=cosmo, **kwargs)
+    with pytest.raises(exceptions.InconsistentArguments):
+        getattr(pipeline, method)(cosmo=WMAP9, **kwargs)
+
+
+def test_igm_class_is_instantiated(nebular_emission_model):
+    """An IGM passed as a class can be fingerprinted for checkpointing.
+
+    Args:
+        nebular_emission_model (EmissionModel): The model for the Pipeline.
+    """
+    from synthesizer.emission_models.attenuation import Inoue14
+
+    # Pass the IGM as a class
+    pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
+    pipeline.get_observed_spectra(cosmo=cosmo, igm=Inoue14)
+
+    # We should hold an instance, which matches the class or an instance
+    assert isinstance(pipeline._igm, Inoue14)
+    pipeline._set_igm(Inoue14)
+    pipeline._set_igm(Inoue14())
+
+    # And the checkpoint fingerprints can describe it
+    assert "config" in pipeline._get_fingerprints()
