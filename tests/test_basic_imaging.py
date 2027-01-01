@@ -949,6 +949,90 @@ class TestImageCollectionResampling:
         assert np.array_equal(collection.npix, original_npix)
         assert collection.resolution == original_resolution
 
+    @pytest.mark.parametrize(
+        "npix, factor",
+        [(101, 0.5), (100, 1 / 3), (100, 1.5), (100, 0.4), (100, 0.5)],
+    )
+    def test_resample_conserves_flux(self, npix, factor):
+        """Test resampling conserves flux whatever the factor and shape.
+
+        Args:
+            npix (int):
+                The number of pixels along each axis of the image.
+            factor (float):
+                The resampling factor.
+        """
+        # Make a uniform image (the spline is exact for these, so the total
+        # flux should be too)
+        img = Image(
+            resolution=0.1 * kpc,
+            fov=0.1 * npix * kpc,
+            img=np.ones((npix, npix), dtype=float),
+        )
+
+        # Resample it, including through the interpolated branches
+        img.resample(factor)
+
+        # We should have exactly what we started with
+        np.testing.assert_allclose(img.arr.sum(), npix**2)
+
+
+class TestImageCollectionOrdering:
+    """Tests for the filter ordering of derived image collections."""
+
+    def make_collection(self, filter_codes):
+        """Make a collection of uniform images.
+
+        Args:
+            filter_codes (list of str):
+                The filter codes to make images for.
+
+        Returns:
+            ImageCollection:
+                The collection with one image per filter code.
+        """
+        return ImageCollection(
+            resolution=0.1 * kpc,
+            fov=1.0 * kpc,
+            imgs={
+                f: Image(
+                    resolution=0.1 * kpc,
+                    fov=1.0 * kpc,
+                    img=np.ones((10, 10), dtype=float),
+                )
+                for f in filter_codes
+            },
+        )
+
+    def test_add_keeps_filter_order(self):
+        """Test adding collections keeps the first collection's order."""
+        # Enough filters that a set would almost never keep this order
+        codes = [f"filter_{i}" for i in range(20)]
+
+        # Add two collections with the same filters
+        combined = self.make_collection(codes) + self.make_collection(codes)
+
+        # The order should be the one we put in
+        assert combined.filter_codes == codes
+        assert list(combined.imgs.keys()) == codes
+
+    def test_observatory_selection_can_be_iterated(self):
+        """Test selecting an observatory gives a usable collection."""
+        # Make a collection spanning two observatories
+        collection = self.make_collection(
+            ["JWST/NIRCam.F090W", "JWST/NIRCam.F150W", "HST/WFC3.F160W"]
+        )
+
+        # Select the images for one of them
+        jwst = collection["JWST"]
+
+        # The filter codes should match the keys so we can loop over it
+        assert jwst.filter_codes == ["NIRCam.F090W", "NIRCam.F150W"]
+        assert [img for img in jwst] == [
+            collection["JWST/NIRCam.F090W"],
+            collection["JWST/NIRCam.F150W"],
+        ]
+
 
 class TestNoiseFromSNR:
     """Tests for Image.apply_noise_from_snr."""

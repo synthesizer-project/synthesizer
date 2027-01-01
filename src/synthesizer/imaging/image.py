@@ -161,7 +161,15 @@ class Image(ImagingBase):
         flux-conserving integer resampling: downsampling is performed by
         summing pixel blocks, and supersampling is performed by uniformly
         splitting each pixel into subpixels. This preserves the total flux.
-        Otherwise, for non-integer factors use a spline interpolation.
+        Otherwise (for non-integer factors, or a pixel count which is not
+        divisible by 1/factor) use a spline interpolation and rescale the
+        result by the ratio of the old and new pixel areas. The pixel values
+        are fluxes per pixel, so this conserves the total flux of a uniform
+        image exactly, but only approximately otherwise.
+
+        NOTE: the spline samples the image rather than integrating over the
+        new pixels, so when downsampling this way structure smaller than the
+        new pixels (e.g. a point source) can lose most of its flux.
 
         Args:
             factor (float):
@@ -213,6 +221,12 @@ class Image(ImagingBase):
                     # so use spline interpolation
                     self.arr = zoom(self.arr, (factor, factor), order=3)
 
+                    # The spline gives us values per old pixel, so scale
+                    # them by the change in pixel area to conserve flux
+                    self.arr *= (ny * nx) / (
+                        self.arr.shape[0] * self.arr.shape[1]
+                    )
+
                 else:
                     # Group the image into non-overlapping
                     # inv_factor x inv_factor blocks and sum each block into
@@ -226,7 +240,12 @@ class Image(ImagingBase):
 
             else:
                 # Resample via spline interpolation
+                ny, nx = self.arr.shape
                 self.arr = zoom(self.arr, (factor, factor), order=3)
+
+                # The spline gives us values per old pixel, so scale them
+                # by the change in pixel area to conserve flux
+                self.arr *= (ny * nx) / (self.arr.shape[0] * self.arr.shape[1])
             new_shape = self.arr.shape
         else:
             raise ValueError(f"Factor {factor} is not positive finite.")
