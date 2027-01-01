@@ -108,7 +108,7 @@ def load_EAGLE(
         numThreads=numThreads,
     )
     # Create mask for particles in the current chunk
-    ok = np.in1d(s_sgrpno, sgrpno) * np.in1d(s_grpno, grpno)
+    ok = np.isin(s_sgrpno, sgrpno) * np.isin(s_grpno, grpno)
     s_sgrpno = s_sgrpno[ok]
     s_grpno = s_grpno[ok]
 
@@ -198,6 +198,8 @@ def load_EAGLE(
         fileloc,
         tag,
         "/PartType4/Velocity",
+        noH=True,
+        physicalUnits=True,
         numThreads=numThreads,
         verbose=verbose,
     )[ok]
@@ -220,7 +222,7 @@ def load_EAGLE(
         verbose=verbose,
     )
     # Create mask for particles in the current chunk
-    ok = np.in1d(g_sgrpno, sgrpno) * np.in1d(g_grpno, grpno)
+    ok = np.isin(g_sgrpno, sgrpno) * np.isin(g_grpno, grpno)
     g_sgrpno = g_sgrpno[ok]
     g_grpno = g_grpno[ok]
 
@@ -396,7 +398,7 @@ def load_EAGLE_shm(
     )
 
     # Create mask for particles in the current chunk
-    ok = np.in1d(s_sgrpno, sgrpno) * np.in1d(s_grpno, grpno)
+    ok = np.isin(s_sgrpno, sgrpno) * np.isin(s_grpno, grpno)
     s_sgrpno = s_sgrpno[ok]
     s_grpno = s_grpno[ok]
 
@@ -434,7 +436,7 @@ def load_EAGLE_shm(
     )
 
     # Create mask for particles in the current chunk
-    ok = np.in1d(g_sgrpno, sgrpno) * np.in1d(g_grpno, grpno)
+    ok = np.isin(g_sgrpno, sgrpno) * np.isin(g_grpno, grpno)
     g_sgrpno = g_sgrpno[ok]
     g_grpno = g_grpno[ok]
 
