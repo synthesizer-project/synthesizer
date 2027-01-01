@@ -5,7 +5,19 @@ import warnings
 import numpy as np
 import pytest
 from synthesizer.extensions.integrated_spectra import compute_integrated_sed
-from unyt import K, Lsun, Mpc, Msun, cm, deg, kpc, rad, yr
+from unyt import (
+    K,
+    Lsun,
+    Mpc,
+    Msun,
+    cm,
+    deg,
+    kpc,
+    rad,
+    unyt_array,
+    unyt_quantity,
+    yr,
+)
 
 from synthesizer.emission_models import BlackHoleEmissionModel, UnifiedAGN
 from synthesizer.emission_models.generators.dust import Greybody
@@ -23,11 +35,12 @@ def grids():
 
 def make(nbh=3, dtype=np.float64, **kwargs):
     """Make particle black holes which all differ."""
+    # Multiplying by a unit can change the precision in older versions of unyt
     steps = np.arange(1, nbh + 1)
     params = {
-        "masses": (steps * 1e7).astype(dtype) * Msun,
-        "accretion_rates": (steps * 0.05).astype(dtype) * Msun / yr,
-        "inclinations": (steps * 15).astype(dtype) * deg,
+        "masses": unyt_array((steps * 1e7).astype(dtype), Msun),
+        "accretion_rates": unyt_array((steps * 0.05).astype(dtype), Msun / yr),
+        "inclinations": unyt_array((steps * 15).astype(dtype), deg),
         "metallicities": (steps * 0.003).astype(dtype),
     }
     params.update(kwargs)
@@ -187,13 +200,15 @@ def test_single_float32(grids, particle):
             black_hole = make(1, dtype)
         else:
             black_hole = BlackHole(
-                mass=dtype(1e8) * Msun,
+                mass=unyt_quantity(dtype(1e8), Msun),
                 accretion_rate_eddington=dtype(0.1),
-                inclination=dtype(20) * deg,
+                inclination=unyt_quantity(dtype(20), deg),
                 metallicity=dtype(0.01),
             )
         results.append(black_hole.get_spectra(unified(grids)).lnu.value)
-    np.testing.assert_allclose(*results, rtol=1e-3)
+
+    # The smallest values can underflow in float32
+    np.testing.assert_allclose(*results, rtol=1e-3, atol=1e-3)
 
 
 class TestSplit:
