@@ -4,11 +4,12 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-from unyt import Myr, kpc
+from unyt import Myr, kpc, unyt_array
 
 from synthesizer import exceptions
 from synthesizer.exceptions import InconsistentAddition
 from synthesizer.parametric.stars import Stars as ParaStars
+from synthesizer.particle.gas import Gas
 from synthesizer.particle.stars import Stars
 
 
@@ -35,6 +36,93 @@ def test_cant_add_different_types(particle_stars_A, particle_gas_A):
 def test_add_stars(particle_stars_A, particle_stars_B):
     """Test we can add two Stars objects together."""
     assert isinstance(particle_stars_A + particle_stars_B, Stars)
+
+
+def test_add_stars_same_size():
+    """Test adding two equally sized Stars objects combines them cleanly."""
+    # Make two Stars objects with the same number of particles, a centre,
+    # per particle escape fractions and a custom attribute
+    stars = [
+        Stars(
+            initial_masses=unyt_array(np.full(5, 1e6), units="Msun"),
+            ages=unyt_array(np.linspace(1, 100, 5), units="Myr"),
+            metallicities=np.full(5, 0.01),
+            redshift=1.0,
+            coordinates=unyt_array(np.random.rand(5, 3), units="kpc"),
+            centre=unyt_array(np.zeros(3), units="kpc"),
+            fesc=np.full(5, 0.1),
+            custom_attr=np.arange(5, dtype=float),
+        )
+        for _ in range(2)
+    ]
+
+    # Add them together
+    combined = stars[0] + stars[1]
+
+    # Check we have all the particles and the centre is still a position
+    assert combined.nparticles == 10
+    assert combined.nstars == 10
+    assert combined.centre.shape == (3,)
+
+    # Check the escape fractions and custom attribute came along, and that
+    # nothing else was registered as a custom attribute
+    assert combined.fesc.shape == (10,)
+    assert combined.custom_attr.shape == (10,)
+    assert combined._custom_attr_names == ["custom_attr"]
+
+
+@pytest.mark.parametrize("nother", (5, 7))
+def test_add_stars_with_particle_redshifts(nother):
+    """Test adding Stars with a redshift per particle combines them.
+
+    Args:
+        nother (int): The number of particles in the second Stars object.
+    """
+    # Make two Stars objects with a redshift for every particle
+    stars = [
+        Stars(
+            initial_masses=unyt_array(np.full(n, 1e6), units="Msun"),
+            ages=unyt_array(np.linspace(1, 100, n), units="Myr"),
+            metallicities=np.full(n, 0.01),
+            redshift=np.full(n, z),
+        )
+        for n, z in ((5, 1.0), (nother, 2.0))
+    ]
+
+    # Add them together
+    combined = stars[0] + stars[1]
+
+    # Each particle should have kept its own redshift
+    assert combined.nparticles == 5 + nother
+    assert np.all(combined.redshift[:5] == 1.0)
+    assert np.all(combined.redshift[5:] == 2.0)
+
+
+def test_add_gas_same_size():
+    """Test adding two equally sized Gas objects combines them cleanly."""
+    # Make two Gas objects with the same number of particles and a centre
+    gas = [
+        Gas(
+            masses=unyt_array(np.full(5, 1e6), units="Msun"),
+            metallicities=np.full(5, 0.01),
+            redshift=1.0,
+            coordinates=unyt_array(np.random.rand(5, 3), units="kpc"),
+            centre=unyt_array(np.zeros(3), units="kpc"),
+            dust_to_metal_ratio=0.3,
+        )
+        for _ in range(2)
+    ]
+
+    # Add them together
+    combined = gas[0] + gas[1]
+
+    # Check we have all the particles and the centre is still a position
+    assert combined.nparticles == 10
+    assert combined.masses.shape == (10,)
+    assert combined.centre.shape == (3,)
+
+    # Check nothing was registered as a custom attribute
+    assert combined._custom_attr_names == []
 
 
 def test_cant_add_stars_different_redshifts(
@@ -73,6 +161,49 @@ def test_parametric_young_stars(particle_stars_A, test_grid):
         particle_stars_A.young_stars_parametrisation["parametrisation"]
         == "constant"
     )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"tau_v": 0.3},
+        {"softening_lengths": unyt_array(np.full(50, 0.1), units="kpc")},
+    ],
+)
+def test_parametric_young_stars_keeps_arrays_consistent(extra, test_grid):
+    """Test parametric_young_stars with a scalar tau_v or softening lengths.
+
+    Args:
+        extra (dict):
+            The extra attribute to attach to the Stars.
+        test_grid (Grid):
+            The test grid fixture.
+    """
+    # Make some stars either side of the age threshold
+    stars = Stars(
+        initial_masses=unyt_array(np.full(50, 1e6), units="Msun"),
+        ages=unyt_array(np.linspace(1, 100, 50), units="Myr"),
+        metallicities=np.full(50, 0.01),
+        redshift=1.0,
+        current_masses=unyt_array(np.full(50, 1e6), units="Msun"),
+        **extra,
+    )
+    total_mass = np.sum(stars.initial_masses)
+
+    # Replace the young stars, we should be told what is lost
+    with pytest.warns(RuntimeWarning, match="do not inherit"):
+        stars.parametric_young_stars(
+            age=10 * Myr,
+            parametric_sfh="constant",
+            grid=test_grid,
+        )
+
+    # Check every array agrees on the number of stars and the mass is
+    # conserved
+    assert stars.masses.shape == (stars.nparticles,)
+    assert stars.log10ages.shape == (stars.nparticles,)
+    assert stars.log10metallicities.shape == (stars.nparticles,)
+    np.testing.assert_allclose(np.sum(stars.initial_masses), total_mass)
 
 
 def test_calculate_radii(particle_stars_A):

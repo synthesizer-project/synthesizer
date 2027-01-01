@@ -432,13 +432,14 @@ class Gas(Particles, Component):
         if to_resample[0].shape[0] == 0:
             return deepcopy(self)
 
-        # Start with the coordinates
+        # Start with the coordinates (every step draws from the one generator,
+        # seeding each from the seed would correlate what they sample)
         new_coords = resample_coordinates(
             coordinates=to_resample[0],
             smoothing_lengths=to_resample[1],
             kernel=kernel,
             resample_factor=resample_factor,
-            seed=seed,
+            seed=rng,
         )
 
         # If we have velocities we can resample those too
@@ -447,7 +448,7 @@ class Gas(Particles, Component):
                 velocities=to_resample[4],
                 resample_factor=resample_factor,
                 velocity_dispersion=velocity_dispersion,
-                seed=seed,
+                seed=rng,
             )
         else:
             new_vels = None
@@ -711,8 +712,16 @@ class Gas(Particles, Component):
                 [self_softening_lengths, other_softening_lengths]
             )
 
-        # Handle the redshifts which must be the same
-        if self.redshift != other.redshift:
+        # Handle the redshifts, a redshift per particle is combined like any
+        # other particle array while a single redshift must be the same
+        if np.ndim(self.redshift) > 0 or np.ndim(other.redshift) > 0:
+            redshift = np.concatenate(
+                (
+                    np.broadcast_to(self.redshift, self.nparticles),
+                    np.broadcast_to(other.redshift, other.nparticles),
+                )
+            )
+        elif self.redshift != other.redshift:
             raise exceptions.InconsistentAddition(
                 "Cannot add Stars objects with different redshifts"
             )
@@ -750,8 +759,10 @@ class Gas(Particles, Component):
             "metallicity_floor": metallicity_floor,
         }
 
-        # Handle the extra keyword arguments
-        for key in self.__dict__.keys():
+        # Handle the extra keyword arguments (only the custom attributes are
+        # carried over, everything else in __dict__ is private storage or
+        # bookkeeping the constructor sets itself)
+        for key in self._custom_attr_names:
             # Skip methods
             if callable(getattr(self, key)):
                 continue
