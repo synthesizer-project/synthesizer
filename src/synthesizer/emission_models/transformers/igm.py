@@ -1561,7 +1561,7 @@ class Asada25(IGMBase):
         lam_obs = lam_obs.value
 
         lam_rest = lam_obs / (1 + redshift)
-        nu_rest = 3e18 / lam_rest  # Convert Å to Hz
+        nu_rest = 2.99792458e18 / lam_rest  # Convert Å to Hz
 
         # sigma_a is elementwise so we can evaluate every frequency at once
         return N_HI * sigma_a(nu_rest)
