@@ -4209,6 +4209,7 @@ class Pipeline:
                         quantity="lnu",
                         cosmo=op_kwargs.get("cosmo"),
                         nthreads=self.nthreads,
+                        rng_seed=self._galaxy_rng_seed,
                     )
 
         # Honour any requested output dtype for the stored data cubes
@@ -4406,6 +4407,7 @@ class Pipeline:
                         quantity="fnu",
                         cosmo=op_kwargs.get("cosmo"),
                         nthreads=self.nthreads,
+                        rng_seed=self._galaxy_rng_seed,
                     )
 
         # Honour any requested output dtype for the stored data cubes
@@ -4532,6 +4534,7 @@ class Pipeline:
                     inst,
                     limit_to=model_label,
                     out_dtype=self._out_dtypes.get("spectroscopy_lnu"),
+                    rng_seed=self._galaxy_rng_seed,
                 )
 
         # Count the number of spectroscopy items we have generated
@@ -4665,6 +4668,7 @@ class Pipeline:
                     inst,
                     limit_to=model_label,
                     out_dtype=self._out_dtypes.get("spectroscopy_fnu"),
+                    rng_seed=self._galaxy_rng_seed,
                 )
 
         # Count the number of spectroscopy items we have generated

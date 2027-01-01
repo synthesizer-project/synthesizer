@@ -3474,6 +3474,76 @@ class TestGalaxySplitting:
             rtol=3e-6,
         )
 
+    def test_split_matches_unsplit_line_maps(
+        self,
+        random_particle_galaxy,
+        nebular_emission_model,
+        test_grid,
+        kernel,
+    ):
+        """Line maps should be unchanged by chunking.
+
+        Args:
+            random_particle_galaxy (Galaxy): The galaxy to run (copied).
+            nebular_emission_model (EmissionModel): The model to run with.
+            test_grid (Grid): The grid defining the available lines.
+            kernel (np.ndarray): The smoothing kernel for the maps.
+        """
+        from synthesizer.instruments import LineImager
+
+        # Map a single line, in chunks small enough to need several
+        line_ids = list(test_grid.available_lines[:1])
+        split_threshold = max(2, random_particle_galaxy.stars.nparticles // 4)
+
+        # Run the same galaxy whole and in chunks
+        pipelines = []
+        for max_npart in (None, split_threshold):
+            model = copy.deepcopy(nebular_emission_model)
+            model.set_per_particle(True)
+            pipeline = self._make_pipeline(
+                model,
+                [copy.deepcopy(random_particle_galaxy)],
+                max_npart=max_npart,
+            )
+            line_imager = LineImager(
+                "line_imager", line_ids=line_ids, resolution=1 * Mpc
+            )
+            pipeline.get_spectra()
+            pipeline.get_line_maps_luminosity(
+                line_imager,
+                line_ids=line_ids,
+                fov=100 * Mpc,
+                kernel=kernel,
+            )
+            pipeline.get_line_maps_flux(
+                line_imager,
+                line_ids=line_ids,
+                fov=100 * Mpc,
+                kernel=kernel,
+                cosmo=cosmo,
+            )
+            pipeline.run()
+            pipelines.append(pipeline)
+
+        # The chunks add up to the maps of the whole galaxy
+        unsplit_pipeline, split_pipeline = pipelines
+        assert (
+            count_and_check_dict_recursive(
+                unsplit_pipeline.io_buffers.line_maps_lum
+            )
+            > 0
+        )
+        _assert_nested_allclose(
+            unsplit_pipeline.io_buffers.line_maps_lum,
+            split_pipeline.io_buffers.line_maps_lum,
+            rtol=3e-6,
+        )
+        _assert_nested_allclose(
+            unsplit_pipeline.io_buffers.line_maps_flux,
+            split_pipeline.io_buffers.line_maps_flux,
+            rtol=3e-6,
+        )
+
     def test_split_matches_unsplit_for_multiple_galaxies(
         self,
         random_particle_galaxy,
@@ -5528,6 +5598,66 @@ class TestPipelineSeededNoise:
         # Every noise image should differ
         for key, data in first.items():
             assert not np.array_equal(second[key], data), key
+
+    def test_same_seed_same_spectroscopy_and_cube_noise(
+        self,
+        random_particle_galaxy,
+        nebular_emission_model,
+    ):
+        """Two runs with the same seed give identical noisy spectra and cubes.
+
+        Args:
+            random_particle_galaxy (Galaxy): The galaxy to run (copied).
+            nebular_emission_model (EmissionModel): The model to run with.
+        """
+        # Run twice with the same seed and a noisy spectrometer and IFU
+        lam = np.linspace(4000.0, 8000.0, 20) * angstrom
+        results = []
+        for _ in range(2):
+            spectrometer = SpectroscopicInstrument(
+                "spec",
+                lam=lam,
+                depth=1e27 * erg / s / Hz,
+                snrs=5.0,
+            )
+            ifu = IntegratedFieldUnit(
+                label="ifu",
+                lam=lam,
+                resolution=1 * kpc,
+                depth=1e27 * erg / s / Hz,
+                snrs=5.0,
+            )
+            model = copy.deepcopy(nebular_emission_model)
+            model.set_per_particle(True)
+            pipeline = Pipeline(
+                emission_model=model,
+                nthreads=1,
+                verbose=0,
+                rng_seed=42,
+            )
+            pipeline.add_galaxies([copy.deepcopy(random_particle_galaxy)])
+            pipeline.get_spectra()
+            pipeline.get_spectroscopy_lnu(spectrometer, labels="nebular")
+            pipeline.get_data_cubes_lnu(
+                ifu, fov=10 * kpc, cube_type="hist", labels="nebular"
+            )
+            pipeline.run()
+            results.append(
+                (
+                    pipeline.io_buffers.spectroscopy_lnu["Stars"]["spec"],
+                    pipeline.io_buffers.processed_lnu_data_cubes["Stars"][
+                        "ifu"
+                    ],
+                )
+            )
+
+        # The noise is identical in both the spectroscopy and the cubes
+        for first, second in zip(*results):
+            assert len(first) > 0
+            for label, data in first.items():
+                np.testing.assert_array_equal(
+                    second[label], data, err_msg=label
+                )
 
     def test_drawn_seed_is_written(self, run_noisy_pipeline, tmp_path):
         """Without a seed one is drawn and written to the output file.
