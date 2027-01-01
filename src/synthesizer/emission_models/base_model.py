@@ -298,7 +298,8 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             InconsistentArguments:
                 If per_particle is True while per_population is False
                 (per_population=True alone just enables per population
-                emission).
+                emission). Also if more than one of dust_curve, igm and
+                transformer is given.
         """
         # What is the key for the emission that will be produced?
         self.label = label
@@ -379,6 +380,19 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             apply_to=apply_to,
             generator=generator,
         )
+
+        # dust_curve and igm are aliases for transformer, so we can only
+        # have one of the three
+        ntransformers = sum(
+            arg is not None for arg in (dust_curve, igm, transformer)
+        )
+        if ntransformers > 1:
+            raise exceptions.InconsistentArguments(
+                f"Model '{label}' was given more than one of dust_curve, igm "
+                "and transformer, but a model can only apply a single "
+                "transformer. Chain models with apply_to to apply them one "
+                "after another."
+            )
 
         # Initialise the corresponding operation (also checks we have a
         # valid set of arguments and also have everything we need for the
@@ -1518,9 +1532,9 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             )
 
         # Ensure operation is valid
-        if op not in ["<", ">", "<=", ">=", "=="]:
+        if op not in ["<", ">", "<=", ">=", "==", "!="]:
             raise exceptions.InconsistentArguments(
-                "Invalid mask operation. Must be one of: <, >, <=, >="
+                "Invalid mask operation. Must be one of: <, >, <=, >=, ==, !="
             )
 
         # Add the mask

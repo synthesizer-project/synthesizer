@@ -663,7 +663,8 @@ def get_param(
         )
 
     # If we were finding a logged parameter but failed, try the non-logged
-    # version and log it
+    # version and log it (the default is for the logged parameter, so we
+    # don't pass it on to be logged, we just ask for None if nothing is found)
     if logged and value is None:
         logless_param = param.replace("log10", "")
         value = get_param(
@@ -672,7 +673,7 @@ def get_param(
             emission,
             emitter,
             obj,
-            default=default,
+            default=None,
             preserve_units=preserve_units,
             _visited=_visited,
         )
@@ -725,6 +726,11 @@ def get_param(
         return _finalize_param_value(
             value, param, model, emission, emitter, obj, preserve_units
         )
+
+    # Were we given a default of None? Then nothing is the answer (this is
+    # also how the singular/plural lookups above report finding nothing)
+    elif default is not _NO_DEFAULT:
+        return None
 
     # Otherwise raise an exception
     else:

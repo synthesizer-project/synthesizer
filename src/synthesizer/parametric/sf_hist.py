@@ -440,7 +440,10 @@ class Common:
                 self.sfhs + [other],
                 weights=np.concatenate([self.weights, [1.0]]),
             )
-        return CombinedSFH([self, other])
+
+        # Summing two SFRs means a weight of 1 each (the default weights
+        # would instead halve both, which later additions would not undo)
+        return CombinedSFH([self, other], weights=np.ones(2))
 
 
 class Constant(Common):
@@ -527,7 +530,9 @@ class Gaussian(Common):
             The age at which the star formation peaks, i.e. the age at which
             the gaussian is centred.
         sigma (unyt_quantity):
-            The standard deviation of the gaussian function.
+            The width of the gaussian function, defined such that the SFR is
+            exp(-((age - peak_age) / sigma)^2). NOTE: this makes the
+            standard deviation sigma / sqrt(2).
         max_age (unyt_quantity):
             The age above which the star formation history is truncated.
         min_age (unyt_quantity):
@@ -542,7 +547,9 @@ class Gaussian(Common):
                 The age at which the star formation peaks, i.e. the age at
                 which the gaussian is centred.
             sigma (unyt_quantity):
-                The standard deviation of the gaussian function.
+                The width of the gaussian function, defined such that the SFR
+                is exp(-((age - peak_age) / sigma)^2). NOTE: this makes the
+                standard deviation sigma / sqrt(2).
             max_age (unyt_quantity):
                 The age above which the star formation history is truncated.
             min_age (unyt_quantity):
@@ -1896,7 +1903,7 @@ class Dirichlet(PiecewiseConstantSFH, Common):
             Array of latent variables from Beta(1,1) distributions.
             Length should be (nbins-1). If None, defaults to zeros.
         agebins (unyt_array, optional):
-            Array of shape (N, 2) with age bin edges in log(years).
+            Array of shape (N, 2) with age bin edges (with units, not logged).
             If None, uses default 3-bin setup.
         min_age (unyt_quantity):
             The minimum age for SFH truncation.
@@ -1915,7 +1922,8 @@ class Dirichlet(PiecewiseConstantSFH, Common):
                 Array of latent variables from Beta(1,1) distributions.
                 Length should be (nbins-1). If None, defaults to zeros.
             agebins (unyt_array, optional):
-                Array of shape (N, 2) with age bin edges in log(years).
+                Array of shape (N, 2) with age bin edges (with units, not
+                logged).
                 If None, uses default 3-bin setup.
             min_age (unyt_quantity):
                 The minimum age for SFH truncation.
@@ -1983,7 +1991,8 @@ class Dirichlet(PiecewiseConstantSFH, Common):
 
         Args:
             agebins (unyt_array):
-                Array of shape (N, 2) with age bin edges in log(years).
+                Array of shape (N, 2) with age bin edges (with units, not
+                logged).
             loc (float):
                 Location parameter for the Beta distribution (default: 1.0).
             scale (float):
@@ -2211,7 +2220,7 @@ class ContinuityPSB(PiecewiseConstantSFH, Common):
         tflex: unyt_array = 2.0 * Gyr,
         max_age: unyt_array = 13.8 * Gyr,
         student_t_df: float = 2.0,
-        student_t_scale: float = 1.0,
+        student_t_scale: float = 0.3,
         tlast_limits_gyr: tuple = (0.01, 1.5),
         random_seed: int = None,
         **kwargs,
@@ -2400,7 +2409,9 @@ class CombinedSFH(Common):
             sfhs (list):
                 List of SFH model instances to combine.
             weights (array-like, optional):
-                Weights for each model in the combination.
+                Weights for each model in the combination. Each weight
+                multiplies the SFR of its model as it stands (the models are
+                not normalised first, so the weights are not mass fractions).
                 If None, equal weights are assigned to each model.
         """
         if not isinstance(sfhs, list):
