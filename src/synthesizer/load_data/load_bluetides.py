@@ -205,38 +205,28 @@ class BlueTidesDataHolder:
             offset_index.append(get_placed(i, self.bh_offset))
         self.offsetIndex = np.array(offset_index)
 
+        # Where do the stars of the last selected group end? (StarOffset is
+        # monotonic so this is the end of the highest index group, clipped
+        # in case a black hole was placed beyond the groups we have)
+        last_group_end = min(np.max(offset_index) + 1, len(StarOffset) - 1)
+
         # Load stellar particle information
         self.metallicity_ind = pig.open("4/Metallicity")[
-            0 : StarOffset[
-                offset_index[np.argmax(StarOffset[offset_index])] + 1
-            ]
+            0 : StarOffset[last_group_end]
         ]
         self.star_formation_time_ind = pig.open("4/StarFormationTime")[
-            0 : StarOffset[
-                offset_index[np.argmax(StarOffset[offset_index])] + 1
-            ]
+            0 : StarOffset[last_group_end]
         ]
         self.position_ind = (
-            pig.open("4/Position")[
-                0 : StarOffset[
-                    offset_index[np.argmax(StarOffset[offset_index])] + 1
-                ]
-            ]
+            pig.open("4/Position")[0 : StarOffset[last_group_end]]
             / self.hh
             / (1 + self.z)
         )
         self.velocity_ind = (
-            pig.open("4/Velocity")[
-                0 : StarOffset[
-                    offset_index[np.argmax(StarOffset[offset_index])] + 1
-                ]
-            ]
-            / self.hh
+            pig.open("4/Velocity")[0 : StarOffset[last_group_end]] / self.hh
         )
         self.met_surface_densities_ind = sunset.open("4/MetSurfaceDensity")[
-            0 : StarOffset[
-                offset_index[np.argmax(StarOffset[offset_index])] + 1
-            ]
+            0 : StarOffset[last_group_end]
         ]
 
 
@@ -353,7 +343,9 @@ def load_BlueTides(
             z = star_pos[:, 2]
 
         smoothing_lengths = unyt_array(
-            np.full(ages.shape, smoothing_length_proper_bluetides),
+            np.full(
+                ages.shape, smoothing_length_proper_bluetides, dtype=dtype
+            ),
             units=kpc,
         )
 
