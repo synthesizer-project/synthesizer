@@ -107,9 +107,13 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
         disc_averaged_without_torus (BlackHoleEmissionModel):
             The inclination averaged observed disc ignoring the torus.
         disc_transmitted_nlr (BlackHoleEmissionModel):
-            The disc spectrum transmitted through the NLR
+            The disc spectrum transmitted through the NLR, weighted by
+            its covering fraction (or for the black holes it's selected for
+            if disc_transmission is "random").
         disc_transmitted_blr (BlackHoleEmissionModel):
-            The disc spectrum transmitted through the BLR
+            The disc spectrum transmitted through the BLR, weighted by
+            its covering fraction (or for the black holes it's selected for
+            if disc_transmission is "random").
         disc_transmitted (BlackHoleEmissionModel):
             The disc transmitted emission
         disc_transmitted_weighted_combination (BlackHoleEmissionModel):
@@ -483,6 +487,11 @@ class UnifiedAGNIntrinsic(BlackHoleEmissionModel):
             ),
             **fixed.get("blr", kwargs),
         )
+
+        # Attach these, they're replaced below if the disc is transmitted
+        # through a randomly selected region instead
+        self.disc_transmitted_nlr = disc_transmitted_nlr_weighted
+        self.disc_transmitted_blr = disc_transmitted_blr_weighted
 
         # Now combine the three different components to produce the total.
         disc_transmitted_averaged = BlackHoleEmissionModel(

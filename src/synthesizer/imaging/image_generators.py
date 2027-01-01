@@ -370,6 +370,23 @@ def _standardize_sph_kernel(kernel):
     return np.ascontiguousarray(kernel, dtype=np.float64)
 
 
+def _is_point_like(emitter):
+    """Check whether an emitter's particles are always points.
+
+    Black holes are never smoothed over a kernel. A smoothed image or data
+    cube of a galaxy smooths its stars and bins its black holes.
+
+    Args:
+        emitter (Component):
+            The emitter being imaged.
+
+    Returns:
+        bool:
+            True if the emitter holds particle black holes.
+    """
+    return getattr(emitter, "name", None) == "Black Holes"
+
+
 def _validate_centered_coordinates(cent_coords, *, warn_only=False):
     """Ensure coordinates are centred on zero along each axis.
 
@@ -1499,7 +1516,9 @@ def _generate_image_collection_generic(
     # their morphology and don't need this standardization.
     # NOTE: This does NOT modify the emitter's underlying data
     if isinstance(emitter, Particles):
-        needs_smoothing_lengths = img_type == "smoothed"
+        needs_smoothing_lengths = (
+            img_type == "smoothed" and not _is_point_like(emitter)
+        )
         resolution, fov, coords, smls = _standardize_imaging_units(
             resolution=instrument.resolution,
             fov=fov,
@@ -1509,7 +1528,7 @@ def _generate_image_collection_generic(
         )
 
         # Validate that smoothing lengths exist for smoothed particle imaging
-        if img_type == "smoothed" and smls is None:
+        if needs_smoothing_lengths and smls is None:
             raise exceptions.InconsistentArguments(
                 "Smoothed particle imaging requires smoothing_lengths. "
                 "The emitter must have a smoothing_lengths attribute."
@@ -1528,12 +1547,11 @@ def _generate_image_collection_generic(
     )
 
     # Make the image handling the different types of image creation
-    # NOTE: Black holes are always a histogram, safer to just hack this here
-    # since a user can set the "global" method as smoothed for a galaxy
-    # with both stars and black holes.
-    if (img_type == "hist" and isinstance(emitter, Particles)) or (
-        getattr(emitter, "name", None) == "Black Holes"
-    ):
+    # NOTE: Black holes are always a histogram, a user can set the "global"
+    # method as smoothed for a galaxy with both stars and black holes.
+    if (
+        img_type == "hist" and isinstance(emitter, Particles)
+    ) or _is_point_like(emitter):
         # Use the standardized coordinates (already in correct units)
         return _generate_images_particle_hist(
             imgs,
@@ -1661,7 +1679,9 @@ def _generate_line_map_collection_generic(
     # Cartesian). Parametric emitters handle their own geometry via
     # their morphology and don't need this standardization.
     if isinstance(emitter, Particles):
-        needs_smoothing_lengths = img_type == "smoothed"
+        needs_smoothing_lengths = (
+            img_type == "smoothed" and not _is_point_like(emitter)
+        )
         resolution, fov, coords, smls = _standardize_imaging_units(
             resolution=instrument.resolution,
             fov=fov,
@@ -1670,7 +1690,7 @@ def _generate_line_map_collection_generic(
             include_smoothing_lengths=needs_smoothing_lengths,
         )
 
-        if img_type == "smoothed" and smls is None:
+        if needs_smoothing_lengths and smls is None:
             raise exceptions.InconsistentArguments(
                 "Smoothed particle imaging requires smoothing_lengths. "
                 "The emitter must have a smoothing_lengths attribute."
@@ -1687,12 +1707,11 @@ def _generate_line_map_collection_generic(
     )
 
     # Make the image handling the different types of image creation
-    # NOTE: Black holes are always a histogram, safer to just hack this here
-    # since a user can set the "global" method as smoothed for a galaxy
-    # with both stars and black holes.
-    if (img_type == "hist" and isinstance(emitter, Particles)) or (
-        getattr(emitter, "name", None) == "Black Holes"
-    ):
+    # NOTE: Black holes are always a histogram, a user can set the "global"
+    # method as smoothed for a galaxy with both stars and black holes.
+    if (
+        img_type == "hist" and isinstance(emitter, Particles)
+    ) or _is_point_like(emitter):
         signal_dict = {
             line_id: signal[..., i] for i, line_id in enumerate(line_ids)
         }

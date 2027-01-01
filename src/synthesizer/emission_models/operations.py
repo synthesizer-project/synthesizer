@@ -499,9 +499,11 @@ class Extraction:
 
         # Ok, we have our lines but this contains all lines currently
         # with any not asked for set to zero. We need to filter this
-        # down to just the lines we want. Note that this will also
-        # handle composite lines
-        if len(passed_line_ids) < lines[label].nlines:
+        # down to just the lines we want, in the order they were asked for.
+        # Note that this will also handle composite lines
+        if passed_line_ids is not None and list(passed_line_ids) != list(
+            lines[label].line_ids
+        ):
             lines[label] = lines[label][passed_line_ids]
             if this_model.per_particle:
                 particle_lines[label] = particle_lines[label][passed_line_ids]
@@ -674,6 +676,7 @@ class Generation:
                     / s
                     / Hz,
                 )
+            cache_model_params(this_model, emitter)
             return spectra, particle_spectra
 
         # Special handling for templates
@@ -776,23 +779,22 @@ class Generation:
         # If the emitter is empty we can just return zeros. This is only
         # applicable when nparticles exists in the emitter
         if getattr(emitter, "nparticles", 1) == 0:
-            # Create the zeroed luminosity and continuum arrays
-            lums = np.zeros((0, len(lams)), dtype=out_dtype) * erg / s
-            conts = np.zeros((0, len(lams)), dtype=out_dtype) * erg / s / Hz
-
-            zeroed_lines = LineCollection(
+            integrated = np.zeros(len(lams), dtype=out_dtype)
+            lines[this_model.label] = LineCollection(
                 line_ids=line_ids,
                 lam=lams,
-                lum=lums,
-                cont=conts,
+                lum=integrated * erg / s,
+                cont=integrated * erg / s / Hz,
             )
-
             if per_particle:
-                particle_lines[this_model.label] = zeroed_lines
-                lines[this_model.label] = zeroed_lines
-            else:
-                lines[this_model.label] = zeroed_lines
-
+                empty = np.zeros((0, len(lams)), dtype=out_dtype)
+                particle_lines[this_model.label] = LineCollection(
+                    line_ids=line_ids,
+                    lam=lams,
+                    lum=empty * erg / s,
+                    cont=empty * erg / s / Hz,
+                )
+            cache_model_params(this_model, emitter)
             return lines, particle_lines
 
         # Special handling for templates

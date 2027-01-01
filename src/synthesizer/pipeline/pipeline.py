@@ -42,6 +42,7 @@ from unyt import unyt_array, unyt_quantity
 
 from synthesizer import check_atomic_timing, check_openmp, exceptions
 from synthesizer._version import __version__
+from synthesizer.emission_models.utils import get_absent_models
 from synthesizer.emissions.utils import alias_to_line_id
 from synthesizer.instruments import InstrumentCollection
 from synthesizer.particle import Galaxy as ParticleGalaxy
@@ -1743,6 +1744,12 @@ class Pipeline:
         for model_label, op_kwargs in self._operation_kwargs[
             "get_los_optical_depths"
         ]:
+            # Without any particles there is nothing to compute, but models
+            # still need the (empty) optical depths
+            for component in (galaxy.stars, galaxy.black_holes):
+                if component is not None and component.nparticles == 0:
+                    setattr(component, op_kwargs["tau_v_attr"], np.zeros(0))
+
             # Compute the optical depths for the present components.
             if (
                 galaxy.stars is not None
@@ -3308,6 +3315,31 @@ class Pipeline:
             out_dtype=out_dtype,
         )
 
+    def _get_present_labels(self, galaxy, labels):
+        """Get the labels a galaxy has the components to emit.
+
+        Args:
+            galaxy (Galaxy):
+                The galaxy to check.
+            labels (str/list of str):
+                The labels of the emission models to check.
+
+        Returns:
+            list of str:
+                The labels without any for components the galaxy lacks.
+        """
+        if isinstance(labels, str):
+            labels = [labels]
+        absent = get_absent_models(
+            self.emission_model._models.values(),
+            {
+                "stellar": galaxy.stars,
+                "blackhole": galaxy.black_holes,
+                "galaxy": galaxy,
+            },
+        )
+        return [label for label in labels if label not in absent]
+
     @timed("Pipeline._get_images_luminosity")
     def _get_images_luminosity(self, galaxy):
         """Compute the luminosity images for the galaxies.
@@ -3326,6 +3358,11 @@ class Pipeline:
         for model_label, op_kwargs in self._operation_kwargs[
             "get_images_luminosity"
         ]:
+            # Skip anything this galaxy doesn't have the components for
+            model_label = self._get_present_labels(galaxy, model_label)
+            if len(model_label) == 0:
+                continue
+
             # Get the instruments for this operation
             instruments = op_kwargs["instruments"]
 
@@ -3556,6 +3593,11 @@ class Pipeline:
         for model_label, op_kwargs in self._operation_kwargs[
             "get_images_flux"
         ]:
+            # Skip anything this galaxy doesn't have the components for
+            model_label = self._get_present_labels(galaxy, model_label)
+            if len(model_label) == 0:
+                continue
+
             # Get the instruments for this operation
             instruments = op_kwargs["instruments"]
 
@@ -3762,6 +3804,11 @@ class Pipeline:
         for model_label, op_kwargs in self._operation_kwargs[
             "get_line_maps_luminosity"
         ]:
+            # Skip anything this galaxy doesn't have the components for
+            model_label = self._get_present_labels(galaxy, model_label)
+            if len(model_label) == 0:
+                continue
+
             instruments = op_kwargs["instruments"]
 
             for inst in instruments:
@@ -3981,6 +4028,11 @@ class Pipeline:
         for model_label, op_kwargs in self._operation_kwargs[
             "get_line_maps_flux"
         ]:
+            # Skip anything this galaxy doesn't have the components for
+            model_label = self._get_present_labels(galaxy, model_label)
+            if len(model_label) == 0:
+                continue
+
             instruments = op_kwargs["instruments"]
 
             for inst in instruments:
@@ -4182,13 +4234,13 @@ class Pipeline:
         for model_label, op_kwargs in self._operation_kwargs[
             "get_data_cubes_lnu"
         ]:
+            # Skip anything this galaxy doesn't have the components for
+            model_label = self._get_present_labels(galaxy, model_label)
+            if len(model_label) == 0:
+                continue
+
             # Get the instruments for this operation
             instruments = op_kwargs["instruments"]
-
-            # Get the data cube for these labels
-            # Note: model_label can be a list of labels
-            if not isinstance(model_label, (list, tuple)):
-                model_label = [model_label]
 
             # Loop over instruments
             for inst in instruments:
@@ -4379,13 +4431,13 @@ class Pipeline:
         for model_label, op_kwargs in self._operation_kwargs[
             "get_data_cubes_fnu"
         ]:
+            # Skip anything this galaxy doesn't have the components for
+            model_label = self._get_present_labels(galaxy, model_label)
+            if len(model_label) == 0:
+                continue
+
             # Get the instruments for this operation
             instruments = op_kwargs["instruments"]
-
-            # Get the data cube for these labels
-            # Note: model_label can be a list of labels
-            if not isinstance(model_label, (list, tuple)):
-                model_label = [model_label]
 
             # Loop over instruments
             for inst in instruments:

@@ -670,7 +670,8 @@ def obj_to_hashable(obj):
 def hdf5_attr_value(value):
     """Return a value HDF5 can store as an attribute, and its units.
 
-    HDF5 attributes take numbers, booleans and strings. A unyt quantity is an
+    HDF5 attributes take numbers, booleans, strings and arrays of them. A unyt
+    quantity is an
     ndarray subclass, so writing one directly stores the magnitude and silently
     drops the units; they are returned separately here so a caller can write
     them alongside. Anything else HDF5 cannot store (a class instance, say) is
@@ -688,12 +689,27 @@ def hdf5_attr_value(value):
     """
     # A quantity, whose units would otherwise be silently dropped
     if hasattr(value, "units"):
-        return float(value.value), str(value.units)
+        stored = np.asarray(value.value)
+        return (
+            float(stored) if stored.ndim == 0 else stored,
+            str(value.units),
+        )
 
     if isinstance(
         value,
         (str, bool, int, float, np.integer, np.floating, np.bool_),
     ):
         return value, None
+
+    # An array (or sequence) of anything HDF5 can store
+    if isinstance(value, (np.ndarray, list, tuple)):
+        try:
+            stored = np.asarray(value)
+        except ValueError:
+            return repr(value), None
+        if stored.dtype.kind in "biuf":
+            return stored, None
+        if stored.dtype.kind == "U":
+            return [str(item) for item in stored.ravel()], None
 
     return repr(value), None

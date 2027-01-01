@@ -16,7 +16,10 @@ from unyt import angstrom, arcsecond, kpc, unyt_array, unyt_quantity
 
 from synthesizer import exceptions
 from synthesizer.imaging import SpectralCube
-from synthesizer.imaging.image_generators import _standardize_imaging_units
+from synthesizer.imaging.image_generators import (
+    _is_point_like,
+    _standardize_imaging_units,
+)
 from synthesizer.instruments.instrument_base import _hashable_state
 from synthesizer.instruments.spectroscopic_instrument import (
     SpectroscopicInstrument,
@@ -490,6 +493,10 @@ class IntegratedFieldUnit(SpectroscopicInstrument):
         Returns:
             SpectralCube: Generated spectral data cube for the component.
         """
+        # Black holes are points so they're always a histogram
+        if cube_type == "smoothed" and _is_point_like(component):
+            cube_type = "hist"
+
         needs_smoothing = cube_type == "smoothed"
         resolution, fov, coords, smls = _standardize_imaging_units(
             resolution=self.resolution,

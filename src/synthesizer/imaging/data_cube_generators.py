@@ -200,17 +200,23 @@ def _generate_ifu_particle_hist(
         fov = ifu.fov.to_value(spatial_units)
         res = ifu.resolution.to_value(spatial_units)
 
-        # Convert coordinates and smoothing lengths to the correct units and
-        # strip them off
+        # Convert coordinates to the correct units and strip them off
         _coords = cent_coords.to(spatial_units).ndview
 
         # Ensure coordinates have been centred
         _validate_centered_coordinates(cent_coords, warn_only=True)
 
-        # Prepare the inputs, we need to make sure we are passing C contiguous
-        # arrays.
-        _coords[:, 0] += fov[0] / 2
-        _coords[:, 1] += fov[1] / 2
+        # Move each particle to the centre of its pixel, in the range
+        # [0, FOV]. The backend would count a particle on the edge of a pixel
+        # in every pixel it touches. These are the pixels histogram images
+        # use, anything outside the FOV ends up in a pixel beyond the edge.
+        for axis in range(2):
+            edges = np.linspace(
+                -fov[axis] / 2, fov[axis] / 2, ifu.npix[axis] + 1
+            )
+            pixels = np.searchsorted(edges, _coords[:, axis], side="right") - 1
+            pixels[_coords[:, axis] == edges[-1]] = ifu.npix[axis] - 1
+            _coords[:, axis] = (pixels + 0.5) * res
         smls = np.zeros(cent_coords.shape[0], dtype=_coords.dtype)
 
         # Get the kernel

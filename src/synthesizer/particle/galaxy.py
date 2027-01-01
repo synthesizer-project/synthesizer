@@ -286,6 +286,11 @@ class Galaxy(BaseGalaxy):
             child = copy.copy(self)
             child.name = f"{self.name}_child_{ichild}"
 
+            # Only the first child has every component, so the others can't
+            # share what the models using them cache
+            if ichild > 0:
+                child.model_param_cache = {}
+
             # Child galaxies must start with fresh additive output
             # containers so chunk results are accumulated explicitly later on.
             child.spectra = {}

@@ -185,6 +185,71 @@ def cache_param(
     emitter.model_param_cache.setdefault(model_label, {})[param] = value
 
 
+def get_absent_models(models, emitters):
+    """Get the models a galaxy can't emit because it lacks a component.
+
+    These are the models of any component the galaxy doesn't have, and any
+    galaxy models which only depend on those.
+
+    Args:
+        models (iterable of EmissionModel):
+            The models to check.
+        emitters (dict):
+            The emitters, keyed by name. Components the galaxy doesn't have
+            are None.
+
+    Returns:
+        set of str:
+            The labels of the absent models.
+    """
+    missing = {name for name, emitter in emitters.items() if emitter is None}
+    if len(missing) == 0:
+        return set()
+    absent = {model.label for model in models if model.emitter in missing}
+
+    # Keep looking until we stop finding galaxy models which only depend on
+    # absent models (strings are existing emissions, which aren't absent)
+    found = True
+    while found:
+        found = False
+        for model in models:
+            if model.label in absent or model.emitter != "galaxy":
+                continue
+            reuses = isinstance(model.apply_to, str) or any(
+                isinstance(other, str) for other in (model.combine or ())
+            )
+            if (
+                not reuses
+                and len(model._children) > 0
+                and all(child.label in absent for child in model._children)
+            ):
+                absent.add(model.label)
+                found = True
+    return absent
+
+
+def remove_absent_from_cache(absent, emitters):
+    """Remove absent models from the combinations cached on a galaxy.
+
+    Images and data cubes are combined following the cached combinations, and
+    there are none of the absent models.
+
+    Args:
+        absent (set of str):
+            The labels of the absent models (see get_absent_models).
+        emitters (dict):
+            The emitters, keyed by name.
+    """
+    galaxy = emitters.get("galaxy", None)
+    if len(absent) == 0 or galaxy is None:
+        return
+    for params in galaxy.model_param_cache.values():
+        if "combine" in params:
+            params["combine"] = [
+                label for label in params["combine"] if label not in absent
+            ]
+
+
 def cache_model_params(
     model: EmissionModel,
     emitter: Component,
