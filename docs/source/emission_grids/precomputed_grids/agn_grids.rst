@@ -1,7 +1,7 @@
 AGN Grids
 =========
 
-.. _grid-naming:
+.. _agn-grid-naming:
 
 Grid naming
 -----------

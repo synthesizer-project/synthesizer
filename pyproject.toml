@@ -93,13 +93,14 @@ dependencies = [
   "pathos",
   "pympler",
   "platformdirs",
+  "ruff>=0.17.6",
 ]
 
 # Optional dependencies for specific use cases
 [project.optional-dependencies]
 # Development
 dev = [
-    "ruff==0.15.15",
+    "ruff==0.17.6",
     "pre-commit",
     "nb-clean",
 ]
@@ -107,7 +108,7 @@ dev = [
 test = [
     "nbmake",
     "pytest",
-    "ruff==0.15.15",
+    "ruff==0.17.6",
     "mypy>=0.910",
 ]
 # Documentation building

@@ -6,7 +6,7 @@ Advanced users can create their own `synthesizer grids <../emission_grids/grids.
 The code for creating custom grids is contained in a separate repository, `syncretize <https://github.com/synthesizer-project/syncretize>`_.
 You will need a working installation of synthesizer for these scripts to work, as well as other dependencies for specific codes (e.g. CLOUDY, python-FSPS, RELAGN). 
 
-Grids should follow the naming convention where possible, see :ref:`grid-naming`.
+Grids should follow the naming convention where possible, see the conventions for :ref:`SPS grids <sps-grid-naming>` and :ref:`AGN grids <agn-grid-naming>`.
 
 Please see `Abundances <abundances.ipynb>`_ for details on how to modify the chemical abundance pattern of gas, stars and dust using the ``abundances`` object, and use this when running `cloudy`.
 
@@ -27,7 +27,7 @@ Some of the scripts to create grids have special requirements. For example, to c
 
 Many of the scripts have the ability to download the original model data files by adding the command `--download`.
 Unfortunately, the data for BPASS needs to be downloaded separately from the `BPASS website <https://bpass.auckland.ac.nz/index.html>`_.
-To create the FSPS grid, the `python-fsps` package needs to be installed; details of how to do this can be found `here <https://dfm.io/python-fsps/current/installation/>`_. 
+To create the FSPS grid, the `python-fsps` package needs to be installed; details of how to do this can be found `here <https://dfm.io/python-fsps/current/installation/>`__. 
 
 After creating a grid, there is also the option of creating a grid of a reduced size. For example, you can restrict the maximum age of the grid:  
 
@@ -38,7 +38,7 @@ After creating a grid, there is also the option of creating a grid of a reduced 
 
 where here the maximum age was set to :math:`10^7` years (the maximum age is given in years).
 
-To create the RELAGN (or AGNSED or QSOSED) grid, the `RELAGN` package and its dependencies need to be installed; details of how to do this can be found `here <https://github.com/scotthgn/RELAGN.git>`_. The axes parameters are fed through a configuration file, and example YAML files are kept in each model's folder in syncretize, e.g. `src/syncretize/incident/blackholes/relagn/relagn.yaml`. You can modify this file to change the axes parameters. From the syncretize repository root, create the grid with:
+To create the RELAGN (or AGNSED or QSOSED) grid, the `RELAGN` package and its dependencies need to be installed; details of how to do this can be found `here <https://github.com/scotthgn/RELAGN.git>`__. The axes parameters are fed through a configuration file, and example YAML files are kept in each model's folder in syncretize, e.g. `src/syncretize/incident/blackholes/relagn/relagn.yaml`. You can modify this file to change the axes parameters. From the syncretize repository root, create the grid with:
 
 .. code-block:: bash
 

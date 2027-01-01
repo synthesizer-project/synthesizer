@@ -1,7 +1,7 @@
 SPS Grids
 =========
 
-.. _grid-naming:
+.. _sps-grid-naming:
 
 Grid naming
 -----------

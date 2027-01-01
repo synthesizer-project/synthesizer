@@ -472,13 +472,16 @@ class LineCollection:
         """Allow iteration over the LineCollection object.
 
         Overload iteration to allow simple looping over Line objects,
-        combined with __next__ this enables for l in LineCollection syntax
+        combined with __next__ this enables for l in LineCollection syntax.
+        Each call gets its own iterator (rather than sharing a cursor on the
+        collection) so the collection can be looped over concurrently, e.g.
+        by the Pipeline's galaxy threads, or in nested loops.
 
         Returns:
-            self (LineCollection)
-                The LineCollection object.
+            iterator:
+                Iterator over the Line objects in line ID order.
         """
-        return self
+        return (self[line_id] for line_id in self.line_ids)
 
     def __next__(self):
         """Return the next line ID in the LineCollection object.
@@ -1333,6 +1336,19 @@ class LineCollection:
             lum_units,
             cont_units,
         )
+        # We can't scale in place if we don't own our arrays (e.g. lines
+        # taken straight from a Grid share the Grid's arrays read only)
+        if inplace and not (
+            self._luminosity.flags.writeable
+            and self._continuum.flags.writeable
+        ):
+            raise exceptions.InconsistentArguments(
+                "These lines can't be scaled in place because their arrays "
+                "are read only (lines taken straight from a Grid share the "
+                "Grid's arrays). Use inplace=False to get a scaled copy "
+                "instead."
+            )
+
         # In-place scaling can hand the existing buffers down as outputs.
         out_lum = self._luminosity if inplace else None
         out_cont = self._continuum if inplace else None
@@ -1401,6 +1417,9 @@ class LineCollection:
         from synthesizer.emission_models.transformers.dust_attenuation import (
             AttenuationLaw,
         )
+        from synthesizer.emission_models.utils import (
+            check_per_particle_params,
+        )
 
         # Ensure we have a dust curve to apply
         if dust_curve is None:
@@ -1445,6 +1464,14 @@ class LineCollection:
                     f"({tau_v.shape}, {self.lum.shape})"
                 )
 
+        # Likewise dust curve parameters holding one value per particle need
+        # one row per particle
+        per_particle = check_per_particle_params(
+            dust_curve_kwargs,
+            self._luminosity.shape[0] if self._luminosity.ndim > 1 else None,
+            "the LineCollection",
+        )
+
         # Get the units without making a copy
         lum_units = get_quantity_unit(self, "luminosity")
         cont_units = get_quantity_unit(self, "continuum")
@@ -1461,6 +1488,11 @@ class LineCollection:
             and tau_v.shape[0] == self._luminosity.shape[0]
             and type(dust_curve).get_transmission
             is AttenuationLaw.get_transmission
+            # NOTE: a dust curve parameter with one value per particle gives
+            # every particle its own curve, which the separable kernel can't
+            # take, so these fall back to the full (nparticles, nlam)
+            # transmission below (slower, and with more memory)
+            and len(per_particle) == 0
         ):
             # Pull out just the wavelength-dependent extinction curve once and
             # reuse it for both luminosity and continuum. The curve is

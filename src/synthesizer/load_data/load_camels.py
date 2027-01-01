@@ -1,6 +1,6 @@
 """A submodule for loading CAMELS data into the synthesizer.
 
-Example usage:
+Example usage::
 
     # Load CAMELS-IllustrisTNG data
     galaxies = load_CAMELS_IllustrisTNG(
@@ -758,6 +758,9 @@ def load_CAMELS_SwiftEAGLE_subfind(
         Om0 = hf["Cosmology"].attrs["Omega_m"][0]
         h = hf["Cosmology"].attrs["h"][0]
 
+        # SWIFT smoothing lengths are h, the kernel support is gamma * h
+        kernel_gamma = float(hf["HydroScheme"].attrs["Kernel gamma"][0])
+
     # get subfind particle info (lens and IDs) for subsetting snapshot info
     with h5py.File(f"{group_dir}/{group_name}", "r") as hf:
         lentype = hf["Subhalo/SubhaloLenType"][:]
@@ -857,6 +860,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
         g_metals,
         g_coods,
         g_hsml,
+        kernel_gamma,
     ):
         gal = Galaxy(name=idx)
         gal.redshift = redshift
@@ -882,7 +886,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
         uppi = lowi + lentype[idx, ptype] + 1
 
         # Filter particle IDs for this subhalo
-        part_ids = np.where(np.in1d(star_ids, ids[lowi:uppi]))[0]
+        part_ids = np.where(np.isin(star_ids, ids[lowi:uppi]))[0]
 
         # Filter particle arrays for this subhalo
         sh_ages = ages[part_ids]
@@ -915,6 +919,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
             .in_base("galactic")
             .astype(dtype),
             smoothing_lengths=smoothing_lengths,
+            kernel_gamma=kernel_gamma,
         )
 
         # Check there are gas particles in this subhalo
@@ -929,7 +934,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
             uppi = lowi + lentype[idx, ptype] + 1
 
             # Filter particle IDs for this subhalo
-            part_ids = np.where(np.in1d(gas_ids, ids[lowi:uppi]))[0]
+            part_ids = np.where(np.isin(gas_ids, ids[lowi:uppi]))[0]
 
             sh_g_sfr = g_sfr[part_ids]
             sh_g_masses = g_masses[part_ids]
@@ -946,6 +951,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
                 star_forming=star_forming,
                 smoothing_lengths=(sh_g_hsml * Mpc).astype(dtype),
                 dust_to_metal_ratio=dtm,
+                kernel_gamma=kernel_gamma,
             )
 
         return gal
@@ -972,6 +978,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
         g_metals=g_metals,
         g_coods=g_coods,
         g_hsml=g_hsml,
+        kernel_gamma=kernel_gamma,
     )
 
     galaxies = list(pool.map(_f, mask))

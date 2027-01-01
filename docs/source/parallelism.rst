@@ -46,6 +46,42 @@ The exact same would be true for any other function that supports OpenMP threadi
 
     galaxy.stars.get_los_column_density(..., nthreads=4)
 
+Model-Level Threading (Free-Threaded Python)
+--------------------------------------------
+
+An emission model is a tree of models, and any models whose inputs are ready can be generated independently of each other. For large trees, particularly those produced by `parameter variations <emission_models/model_variations.ipynb>`_ with hundreds or thousands of models, Synthesizer can generate these independent models concurrently on a pool of threads. Pass ``nr_model_threads`` to any ``get_spectra`` or ``get_lines`` call, or to the ``Pipeline``:
+
+.. code-block:: python
+
+    galaxy.stars.get_spectra(model, nr_model_threads=4)
+
+    pipeline = Pipeline(emission_model=model, nr_model_threads=4)
+
+Much of the work done for each model is Python, which can only run in parallel without the GIL. Model threading therefore requires a free-threaded build of Python (3.13t or later, e.g. ``uv python install 3.14t``). On a standard build a warning is issued and the models are executed serially; the results are identical either way.
+
+At the time of writing, astropy (imported via ``astropy.cosmology``) re-enables the GIL when it is imported on a free-threaded build. Synthesizer's own extensions are declared safe to run without the GIL, so until astropy does the same, run with the GIL explicitly disabled:
+
+.. code-block:: bash
+
+    PYTHON_GIL=0 python3.14t my_script.py
+
+You can check whether the GIL is enabled at runtime with:
+
+.. code-block:: python
+
+    from synthesizer.utils.free_threading import gil_enabled
+    gil_enabled()
+
+Each model thread still uses ``nthreads`` OpenMP threads, so ``nr_model_threads * nthreads`` should not exceed the number of cores available (a warning is issued if it does). As a rule of thumb, favour ``nr_model_threads`` for large trees of cheap models (e.g. integrated spectra with many variations) and ``nthreads`` for small trees applied to many particles.
+
+A few things to be aware of:
+
+- User-defined functions that run while a model is generated (e.g. ``ParameterFunction``\s and custom transformers or generators) may be called from several threads at once, so must be thread safe. In particular, one generator or transformer instance is often shared by several models (every variant of a model shares its generator unless the generator depends on other models), so they must not store per-call state on themselves. The built-in generators and transformers follow this rule. Post-processing functions run after all models are generated, on the calling thread.
+- Running models concurrently can keep more intermediate emissions alive at once, increasing peak memory, particularly for per-particle spectra.
+- The operation timers accumulate the time spent in each thread, so with model threads their totals can exceed the wall clock time.
+
+The ``profiling/scaling/profile_model_threads.py`` script measures the speedup for a varied model on your machine.
+
 Distributed Memory Parallelism (Pipeline)
 ------------------------------------------
 
@@ -120,3 +156,26 @@ For optimal performance on HPC systems, combine distributed (MPI) and shared mem
 
 This hybrid approach allows you to scale to thousands of cores on HPC systems while maintaining efficiency.
 
+
+Processing Galaxies on Threads (Free-Threaded Python)
+-----------------------------------------------------
+
+On a free-threaded (no-GIL) build of Python the ``Pipeline`` can also process several galaxies concurrently on threads within a single process.
+This is most useful when the work per galaxy is dominated by Python rather than the C++ extensions (e.g. when the individual particle count is low and OpenMP threading within a galaxy has little to parallelise).
+
+.. code-block:: python
+
+    pipeline = Pipeline(emission_model=model, nthreads=1, nr_galaxy_threads=8)
+
+Each galaxy thread also uses ``nthreads`` OpenMP threads, so a warning is issued if ``nr_galaxy_threads * nthreads`` exceeds the available cores.
+
+If ``nr_model_threads`` is also set, each galaxy thread runs its own pool of model threads, giving ``nr_galaxy_threads * nr_model_threads * nthreads`` threads in total.
+
+A few things to be aware of:
+
+- On a build with the GIL enabled, ``nr_galaxy_threads > 1`` issues a warning and the galaxies are processed serially, since the threads could not run in parallel.
+- Some third party modules re-enable the GIL when imported on a free-threaded build (at the time of writing ``astropy.table``, imported via ``astropy.cosmology``, does this). Run with ``PYTHON_GIL=0`` (or ``python -Xgil=0``) to keep it disabled.
+- Analysis functions added with ``add_analysis_func`` run on the galaxy threads, so they must only modify the galaxy they are passed.
+- Up to ``2 * nr_galaxy_threads`` galaxies are held in memory at once (those being processed and those waiting to be finished), so the memory used by galaxies scales with the number of galaxy threads.
+- Galaxies are finished (their outputs collected) in the order they were added, so a slow galaxy holds up the galaxies behind it until it is done.
+- The per-operation timings reported at the end of a run are summed over the threads, so they are thread time rather than wall clock time.

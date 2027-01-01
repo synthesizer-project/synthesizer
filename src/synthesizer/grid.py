@@ -133,6 +133,7 @@ class Grid:
         new_lam=None,
         lam_lims=(),
         use_precision=None,
+        spectra_group=None,
     ):
         """Initialise the grid object.
 
@@ -162,7 +163,16 @@ class Grid:
             use_precision (np.dtype/type/None):
                 If provided, coerce the loaded grid arrays to either
                 ``np.float32`` or ``np.float64`` in place before returning.
+            spectra_group (str/None):
+                The HDF5 group to read the spectra from. If None (the
+                default), "spectra" is used, falling back to
+                "extinction_curves" for dust grids. Dust grids holding more
+                than one kind of curve (e.g. "attenuation_curves") can select
+                one here.
         """
+        # Which HDF5 group holds the spectra (None means auto-detect)
+        self._spectra_group = spectra_group
+
         # Get the grid file path data
         self.grid_dir = ""
         self.grid_name = ""
@@ -611,8 +621,16 @@ class Grid:
         """
         with h5py.File(self.grid_filename, "r") as hf:
             # Most of the time the key will be "spectra" but for dust
-            # attenuation curve grids the key is "extinction_curves"
-            if "spectra" in hf.keys():
+            # attenuation curve grids the key is "extinction_curves", unless
+            # a specific group was requested
+            if self._spectra_group is not None:
+                if self._spectra_group not in hf.keys():
+                    raise exceptions.GridError(
+                        f"The grid file has no '{self._spectra_group}' "
+                        "group to read spectra from."
+                    )
+                spectra_key = self._spectra_group
+            elif "spectra" in hf.keys():
                 spectra_key = "spectra"
             elif "extinction_curves" in hf.keys():
                 spectra_key = "extinction_curves"
@@ -1739,6 +1757,33 @@ class Grid:
 
         return (np.abs(array - value)).argmin()
 
+    def get_fraction_outside_grid(self, emitter, model=None):
+        """Get the fraction of an emitter outside this grid's axes.
+
+        Attributes outside the grid's axes are clamped onto the grid's edges
+        when the emission is extracted, so their emission is only
+        approximate. This is a one off check of how well the grid covers a
+        set of inputs, see the emitter's own get_fraction_outside_grid for
+        how the fraction is defined.
+
+        Args:
+            emitter (Stars/Gas/BlackHoles/Galaxy):
+                The component (or galaxy) to check against the grid.
+            model (EmissionModel):
+                The emission model, for attributes given as its fixed
+                parameters, or None.
+
+        Returns:
+            float/dict:
+                The fraction of the component outside the grid's axes, or
+                for a galaxy a dictionary of the fraction of each component.
+
+        Raises:
+            MissingAttribute:
+                If the emitter has no value along one of the grid's axes.
+        """
+        return emitter.get_fraction_outside_grid(self, model)
+
     def get_grid_point(self, **kwargs):
         """Identify the nearest grid point for a tuple of values.
 
@@ -2290,7 +2335,7 @@ class Grid:
                 A dictionary that may contain:
                     - 'spectra': Sed object with the interpolated spectra
                     - 'lines': LineCollection object with the interpolated
-                    lines
+                      lines
                     - any other available datasets in the grid
         """
         # Validate method
@@ -2545,12 +2590,20 @@ class Grid:
             synthesizer.emissions.Sed
                 A synthesizer.emissions object
         """
+        # Get views of the lines at this grid point. The LineCollection will
+        # share these with the Grid, so we make them read only to stop the
+        # Grid itself being changed through it (e.g. by scaling in place)
+        lum = self.line_lums[spectra_type][grid_point]
+        cont = self.line_conts[spectra_type][grid_point]
+        lum.flags.writeable = False
+        cont.flags.writeable = False
+
         # First create a LineCollection containing the grid point
         all_lines = LineCollection(
             line_ids=self.available_lines,
             lam=self.line_lams,
-            lum=self.line_lums[spectra_type][grid_point],
-            cont=self.line_conts[spectra_type][grid_point],
+            lum=lum,
+            cont=cont,
         )
 
         # If we have no line_id we are done and can return the full collection
@@ -2585,12 +2638,20 @@ class Grid:
             Sed:
                 A synthesizer.emissions object
         """
+        # Get views of the lines on the whole grid. The LineCollection will
+        # share these with the Grid, so we make them read only to stop the
+        # Grid itself being changed through it (e.g. by scaling in place)
+        lum = self.line_lums[spectra_type][...]
+        cont = self.line_conts[spectra_type][...]
+        lum.flags.writeable = False
+        cont.flags.writeable = False
+
         # First create a LineCollection containing the grid point
         all_lines = LineCollection(
             line_ids=self.available_lines,
             lam=self.line_lams,
-            lum=self.line_lums[spectra_type],
-            cont=self.line_conts[spectra_type],
+            lum=lum,
+            cont=cont,
         )
 
         # If we have no line_id we are done and can return the full collection
@@ -2939,7 +3000,11 @@ class Template:
             lam (unyt_array):
                 Wavelength array.
             lnu (unyt_array):
-                Luminosity array.
+                Luminosity array. This is converted to erg/s/Hz and
+                normalised by its bolometric luminosity in place. With
+                unify_with_grid the resampled copy is normalised instead, so
+                only the unit conversion touches the input. A read-only
+                array that needs converting is copied and left alone.
             unify_with_grid (Grid):
                 A grid object to unify the template with. This will ensure
                 the template has the same wavelength array as the grid.

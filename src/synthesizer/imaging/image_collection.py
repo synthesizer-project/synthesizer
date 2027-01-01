@@ -28,7 +28,7 @@ Example usage::
     # Generate smoothed images of a parametric distribution
     img_coll.generate_imgs_smoothed(
         photometry,
-        density_grid=density_grid,
+        morphology=morphology,
     )
 
     # Apply PSFs to the images
@@ -363,9 +363,16 @@ class ImageCollection(ImagingBase):
     def __iter__(self):
         """Overload iteration to allow simple looping over Image objects.
 
-        Combined with __next__ this enables for f in ImageCollection syntax
+        Combined with __next__ this enables for f in ImageCollection syntax.
+        Each call gets its own iterator (rather than sharing a cursor on the
+        collection) so the collection can be looped over concurrently, e.g.
+        by the Pipeline's galaxy threads, or in nested loops.
+
+        Returns:
+            iterator:
+                Iterator over the Image objects in filter code order.
         """
-        return self
+        return (self.imgs[f] for f in self.filter_codes)
 
     def __next__(self):
         """Overload iteration to allow simple looping over Image objects.
@@ -491,7 +498,7 @@ class ImageCollection(ImagingBase):
         smoothing_lengths=None,
         kernel=None,
         kernel_threshold=1,
-        density_grid=None,
+        morphology=None,
         nthreads=1,
         normalisations=None,
     ):
@@ -501,8 +508,9 @@ class ImageCollection(ImagingBase):
         kernel defined by their smoothing length. This uses C extensions to
         calculate the image for each particle efficiently.
 
-        In the parametric case the signal is smoothed over a density grid. This
-        density grid is an array defining the weight in each pixel.
+        In the parametric case the signal of each population is spread over
+        its morphology. This uses C extensions to integrate each population's
+        profile over each pixel efficiently.
 
         Args:
             photometry (unyt_array, float):
@@ -513,35 +521,36 @@ class ImageCollection(ImagingBase):
             smoothing_lengths (unyt_array, float):
                 The smoothing lengths of the particles. (Only applicable to
                 particle imaging)
-            kernel (np.ndarray or Kernel):
+            kernel (np.ndarray or kernel_functions.Kernel):
                 The kernel lookup table, or a ``Kernel`` instance to extract
                 the lookup table from. (Only applicable to particle imaging)
             kernel_threshold (float):
                 The threshold for the kernel. Particles with a kernel value
                 below this threshold are included in the image. (Only
                 applicable to particle imaging)
-            density_grid (np.ndarray of float):
-                The density grid to be smoothed over. (Only applicable to
+            morphology (MorphologyBase):
+                The morphology of the populations. (Only applicable to
                 parametric imaging).
             nthreads (int):
-                The number of threads to use when smoothing the image. This
-                only applies to particle imaging.
+                The number of threads to use when smoothing the image.
             normalisations (array_like, float):
                 The normalisation property. This is multiplied by the signal
-                before sorting, then normalised out. (Only applicable to
-                particle imaging)
+                before sorting, then normalised out.
 
         Returns:
             ImageCollection: The image collection containing the generated
                 images.
         """
         # Call the correct image generation function (particle or parametric)
-        if density_grid is not None and photometry is not None:
+        if morphology is not None and photometry is not None:
             # Generate the images for the parametric case
             return _generate_images_parametric_smoothed(
                 self,
-                density_grid=density_grid,
-                signals=photometry,
+                photometry.photometry,
+                morphology=morphology,
+                labels=photometry.filter_codes,
+                nthreads=nthreads,
+                normalisations=normalisations,
             )
         elif (
             coordinates is not None
@@ -565,8 +574,8 @@ class ImageCollection(ImagingBase):
         else:
             raise exceptions.InconsistentArguments(
                 "Didn't find a valid set of arguments to generate images. "
-                "Please provide either a density grid and photometry for "
-                f"parametric imaging (found density_grid={type(density_grid)} "
+                "Please provide either a morphology and photometry for "
+                f"parametric imaging (found morphology={type(morphology)} "
                 f"photometry={type(photometry)}) or coordinates, smoothing "
                 f"lengths, kernel, and kernel_threshold for particle imaging "
                 f"(found coordinates={type(coordinates)}, "
@@ -587,7 +596,7 @@ class ImageCollection(ImagingBase):
         smoothing_lengths=None,
         kernel=None,
         kernel_threshold=1,
-        density_grid=None,
+        morphology=None,
         nthreads=1,
         normalisations=None,
     ):
@@ -599,7 +608,7 @@ class ImageCollection(ImagingBase):
             smoothing_lengths=smoothing_lengths,
             kernel=kernel,
             kernel_threshold=kernel_threshold,
-            density_grid=density_grid,
+            morphology=morphology,
             nthreads=nthreads,
             normalisations=normalisations,
         )
@@ -1094,23 +1103,23 @@ class ImageCollection(ImagingBase):
                 for f in rgb_filters[rgb]:
                     weights[f] = 1.0
 
-        # Ensure weights sum to 1.0
-        for rgb in rgb_filters:
-            w_sum = 0
-            for f in rgb_filters[rgb]:
-                w_sum += weights[f]
-            for f in rgb_filters[rgb]:
-                weights[f] /= w_sum
-
         # Set up the rgb image
         rgb_img = np.zeros((self.npix[0], self.npix[1], 3), dtype=np.float64)
 
         # Loop over each filter calcualting the RGB channels
         for rgb in rgb_filters:
             rgb_ind = channel_inds[rgb.upper()]
+
+            # Ensure the weights in this channel sum to 1.0 (a filter can be
+            # in more than one channel so we normalise each channel on its
+            # own rather than changing the weights themselves)
+            w_sum = 0
+            for f in rgb_filters[rgb]:
+                w_sum += weights[f]
+
             for f in rgb_filters[rgb]:
                 rgb_img[:, :, rgb_ind] += scaling_func(
-                    weights[f] * self.imgs[f].arr
+                    weights[f] / w_sum * self.imgs[f].arr
                 )
 
         self.rgb_img = rgb_img
@@ -1155,11 +1164,13 @@ class ImageCollection(ImagingBase):
         if vmax is None:
             vmax = np.max(self.rgb_img)
 
-        # Clip the image to the normalisation range
-        self.rgb_img = np.clip(self.rgb_img, vmin, vmax)
+        # Clip the image to the normalisation range (this gives us an array
+        # of our own to plot, the stored RGB image is left as it was made)
+        rgb_img = np.clip(self.rgb_img, vmin, vmax)
 
         # Normalise the image to the range 0-1
-        rgb_img = (self.rgb_img - vmin) / (vmax - vmin)
+        rgb_img -= vmin
+        rgb_img /= vmax - vmin
 
         fig = plt.figure()
         ax = fig.add_subplot(111)

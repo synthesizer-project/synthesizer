@@ -1,8 +1,8 @@
 """A module for downloading different datasets required by synthesizer.
 
 This module contains functions for downloading different datasets required by
-synthesizer. This includes the test grid data, dust emission grid from Draine
-and Li (2007) and CAMELS simulation data.
+synthesizer. This includes the test grid data, the Draine and Li dust emission
+and extinction curve grids, and CAMELS simulation data.
 
 An entry point (synthesizer-download) is provided for each dataset, allowing
 the user to download the data from the command line. Although the script can
@@ -35,7 +35,6 @@ from synthesizer import (
     TEST_DATA_DIR,
     exceptions,
 )
-from synthesizer.instruments import AVAILABLE_INSTRUMENTS
 from synthesizer.synth_warnings import warn
 
 DATABASE_FILE = os.path.join(os.path.dirname(__file__), "_data_ids.yml")
@@ -693,16 +692,25 @@ def download_agn_test_grids(destination):
 def download_dust_grid(destination):
     """Download the Draine and Li dust grids for synthesizer.
 
+    This downloads the Draine and Li (2007) dust emission grid and the
+    extinction curve grids used by the documentation and examples. The
+    other extinction curve grids listed under DustData in the database
+    file can be downloaded individually by passing their catalogue names
+    to --dataset.
+
     Args:
         destination (str):
             The path to the destination directory.
     """
-    # Download the dust grid
-    _download("draine_li_dust_emission_grid_MW_3p1.hdf5", destination)
-    _download(
-        "dust_extcurve_draine_li_lognormal_asmall0p01_alarge0p1_apah0p001.hdf5",
-        destination,
-    )
+    for f in [
+        # The dust emission grid
+        "draine_li_dust_emission_grid_MW_3p1.hdf5",
+        # The extinction curve grids
+        "dust-extcurve-draine-li-graphite-silicate-lognormal-grid.hdf5",
+        "dust-extcurve-draine-li-graphite-silicate-mrn-bins.hdf5",
+        "dust-extcurve-draine-li-pah-lognormal-grid.hdf5",
+    ]:
+        _download(f, destination)
 
 
 def download_camels_data(destination):
@@ -772,7 +780,7 @@ def download():
         "--dust-grid",
         "-D",
         action="store_true",
-        help="Download the dust grid for the Draine & Li models",
+        help="Download the Draine & Li dust emission and extinction grids",
     )
 
     # Add the flag for processed camels data
@@ -807,7 +815,7 @@ def download():
             "Download the specified instruments (these are stored in the "
             f"cache directory {INSTRUMENT_CACHE_DIR}). "
         ),
-        choices=AVAILABLE_INSTRUMENTS,
+        choices=list(INSTRUMENT_TRANSLATION),
         default=[],
     )
 
@@ -912,7 +920,7 @@ def download():
         download_dust_grid(dest if dest is not None else GRID_DIR)
         download_camels_data(dest if dest is not None else TEST_DATA_DIR)
         download_sc_sam_test_data(dest if dest is not None else TEST_DATA_DIR)
-        download_instruments(INSTRUMENT_CACHE_DIR, AVAILABLE_INSTRUMENTS)
+        download_instruments(INSTRUMENT_CACHE_DIR, INSTRUMENT_TRANSLATION)
         return
 
     for dataset in datasets:
@@ -939,9 +947,9 @@ def download():
 
     # All instruments?
     if all_instruments:
-        download_instruments(INSTRUMENT_CACHE_DIR, AVAILABLE_INSTRUMENTS)
+        download_instruments(INSTRUMENT_CACHE_DIR, INSTRUMENT_TRANSLATION)
 
-    # Dust emission data?
+    # Dust grids?
     if dust_grid:
         download_dust_grid(dest if dest is not None else GRID_DIR)
 

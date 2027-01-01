@@ -12,13 +12,14 @@ including:
 - FilterCollection operations (select, find_filter, etc.)
 """
 
+import io
 import tempfile
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
-from unyt import Hz, angstrom, c, erg, s
+from unyt import Hz, angstrom, c, erg, s, unyt_array
 
 from synthesizer import exceptions
 from synthesizer.instruments import Filter, FilterCollection
@@ -227,6 +228,33 @@ class TestFilterCollectionAddition:
         # Both filters should have non-zero transmission
         for f in fc_combined:
             assert np.sum(f.t > 0) > 0
+
+    def test_add_filter_collection_with_shared_codes(self):
+        """Test adding filters we already have doesn't list them twice."""
+        lam = np.linspace(1000, 6000, 500) * angstrom
+        tophat_dict = {
+            "U": {"lam_eff": 2000 * angstrom, "lam_fwhm": 300 * angstrom},
+            "V": {"lam_eff": 3000 * angstrom, "lam_fwhm": 300 * angstrom},
+        }
+        extra_dict = {
+            "V": {"lam_eff": 3000 * angstrom, "lam_fwhm": 300 * angstrom},
+            "K": {"lam_eff": 5000 * angstrom, "lam_fwhm": 300 * angstrom},
+        }
+        fc1 = FilterCollection(tophat_dict=tophat_dict, new_lam=lam)
+        fc2 = FilterCollection(tophat_dict=extra_dict, new_lam=lam)
+
+        # Add a collection sharing one of our filter codes
+        fc_combined = fc1 + fc2
+
+        # Each filter should be listed once
+        assert fc_combined.filter_codes == ["U", "V", "K"]
+        assert fc_combined.nfilters == len(fc_combined) == 3
+        assert len(fc_combined.pivot_lams) == 3
+
+        # The same goes for a single filter we already hold
+        fc_combined = fc_combined + fc2["K"]
+        assert fc_combined.filter_codes == ["U", "V", "K"]
+        assert fc_combined.nfilters == 3
 
 
 class TestFilterCreation:
@@ -656,6 +684,153 @@ class TestFilterCollectionOperations:
         # Should have wavelength array spanning both filters
         assert fc.lam.min() < 2000 * angstrom
         assert fc.lam.max() > 5000 * angstrom
+
+    def test_fill_gaps_grid_is_clean(self):
+        """Test the gap filled grid has no duplicates and is not bloated.
+
+        Two well separated filters on a shared grid leave a wide gap. The
+        filled grid must be strictly increasing, no coarser than the filters'
+        own grid and no finer than half of it (each gap is only ever halved).
+        """
+        # Define two narrow filters far apart on the same wavelength grid
+        lam = np.linspace(1000, 20000, 10000)
+        filters = [
+            Filter(
+                f"generic/box{i}",
+                transmission=(np.abs(lam - cent) < 100).astype(float),
+                new_lam=unyt_array(lam, angstrom),
+            )
+            for i, cent in enumerate((5000, 12000))
+        ]
+
+        # Combine them with gap filling (the default)
+        fc = FilterCollection(filters=filters, fill_gaps=True)
+
+        # Get the spacing of the filters' grid and of the merged grid
+        step = np.max(np.diff(lam))
+        diffs = np.diff(fc._lam)
+
+        # No duplicated or out of order wavelengths
+        assert diffs.min() > 0
+
+        # The gap is filled down to the filters' own resolution...
+        assert diffs.max() <= step
+
+        # ... and no further than one halving beyond it
+        assert diffs.min() > step / 2
+        assert fc._lam.size <= 2 * (fc._lam[-1] - fc._lam[0]) / step + 1
+
+    def test_fill_gaps_false_grid(self):
+        """Test the merged grid without gap filling.
+
+        The grid must hold exactly each filter's non-zero samples plus the 10
+        padding samples either side of each filter, leaving the gap empty.
+        """
+        # Define two narrow filters far apart on the same wavelength grid
+        lam = np.linspace(1000, 20000, 10000)
+        transmissions = [
+            (np.abs(lam - cent) < 100).astype(float) for cent in (5000, 12000)
+        ]
+        filters = [
+            Filter(
+                f"generic/box{i}",
+                transmission=t,
+                new_lam=unyt_array(lam, angstrom),
+            )
+            for i, t in enumerate(transmissions)
+        ]
+
+        # Combine them without gap filling
+        fc = FilterCollection(filters=filters, fill_gaps=False)
+
+        # Every non-zero sample of each filter is kept exactly
+        for t in transmissions:
+            assert np.all(np.isin(lam[t > 0], fc._lam))
+
+        # Nothing but those samples and the padding is included
+        n_non_zero = sum(int((t > 0).sum()) for t in transmissions)
+        assert fc._lam.size == n_non_zero + 20 * len(filters)
+        assert np.all(np.diff(fc._lam) > 0)
+
+        # The gap between the filters is left open
+        assert np.max(np.diff(fc._lam)) > 1000
+
+    def test_fill_gaps_no_gaps_is_noop(self):
+        """Test gap filling changes nothing when there are no gaps.
+
+        Overlapping filters on a shared grid leave nothing to fill, so the
+        merged grid must be identical with and without gap filling.
+        """
+        # Define two overlapping filters on the same wavelength grid
+        lam = np.linspace(1000, 20000, 10000)
+        filters = [
+            Filter(
+                f"generic/box{i}",
+                transmission=(np.abs(lam - cent) < 600).astype(float),
+                new_lam=unyt_array(lam, angstrom),
+            )
+            for i, cent in enumerate((5000, 6000))
+        ]
+
+        # Combine them with and without gap filling
+        filled = FilterCollection(filters=filters, fill_gaps=True)
+        unfilled = FilterCollection(filters=filters, fill_gaps=False)
+
+        # The two grids must be the same array
+        assert np.array_equal(filled._lam, unfilled._lam)
+
+    def test_merged_grid_has_no_non_positive_padding(self):
+        """Test padding a coarse grid never yields non-positive wavelengths.
+
+        A coarse grid starting within 10 steps of zero would be padded to
+        zero and below. Those padded samples must be dropped while all of
+        the filter's own samples and the padding above them are kept.
+        """
+        # Define a filter on a coarse grid whose padding would cross zero
+        lam = np.linspace(1000, 11000, 11)
+        filt = Filter(
+            "generic/coarse",
+            transmission=np.ones(lam.size),
+            new_lam=unyt_array(lam, angstrom),
+        )
+
+        # Derive the collection's grid from the filter
+        fc = FilterCollection(filters=[filt])
+
+        # All wavelengths are positive
+        assert fc._lam.min() > 0
+
+        # The filter's own samples are all kept
+        assert np.all(np.isin(lam, fc._lam))
+
+        # Only the 10 padding samples at or below zero were dropped (10
+        # remain above the filter)
+        assert fc._lam.size == lam.size + 10
+        assert fc._lam.max() == 21000
+
+    def test_merged_grid_keeps_positive_padding(self):
+        """Test a grid whose padding stays positive is left untouched.
+
+        On a fine grid the 10 padding samples either side of the filter are
+        all positive so every one of them must be kept.
+        """
+        # Define a filter on a fine grid well away from zero
+        lam = np.linspace(1000, 20000, 10000)
+        trans = (np.abs(lam - 5000) < 100).astype(float)
+        filt = Filter(
+            "generic/fine",
+            transmission=trans,
+            new_lam=unyt_array(lam, angstrom),
+        )
+
+        # Derive the collection's grid from the filter
+        fc = FilterCollection(filters=[filt])
+
+        # The grid is the non-zero samples plus 10 grid samples either side
+        first = np.argmax(trans > 0) - 10
+        last = first + int((trans > 0).sum()) + 20
+        assert fc._lam.size == last - first
+        assert np.allclose(fc._lam, lam[first:last], rtol=1e-12, atol=0)
 
     def test_plot_transmission_curves(self, lam_linear):
         """Test plot_transmission_curves method."""
@@ -1114,6 +1289,53 @@ class TestFilterCollectionBatching:
         )
         np.testing.assert_allclose(batched, expected, rtol=2e-4, atol=1e-8)
 
+    @pytest.mark.parametrize("nlam", [40, 41])
+    @pytest.mark.parametrize("nthreads", [1, 2])
+    def test_apply_filters_simps_matches_individual(self, nlam, nthreads):
+        """Batched Simpson photometry should match per-filter results.
+
+        Simpson's rule depends on the width of each interval, so the grid is
+        log spaced. The filters are non-zero on every sample so both paths
+        integrate the same range, with and without a trapezium tail.
+
+        Args:
+            nlam (int):
+                The number of wavelength samples.
+            nthreads (int):
+                The number of threads to integrate with.
+        """
+        # Define a log spaced grid and filters covering all of it
+        lam_vals = np.geomspace(1000.0, 20000.0, nlam)
+        lam = unyt_array(lam_vals, "angstrom")
+        fc = FilterCollection(
+            generic_dict={
+                "generic/rising": np.linspace(0.4, 1.0, nlam),
+                "generic/falling": np.linspace(1.0, 0.2, nlam),
+            },
+            new_lam=lam,
+        )
+
+        # Make spectra with structure on every sample
+        rng = np.random.default_rng(42)
+        spectra = rng.uniform(0.1, 100.0, (3, nlam))
+
+        # Apply every filter in a single batched call
+        batched = fc.apply_filters(
+            spectra,
+            lam=lam_vals,
+            nthreads=nthreads,
+            integration_method="simps",
+        )
+
+        # Compare to each filter applied on its own
+        for i, code in enumerate(fc.filter_codes):
+            single = fc.filters[code].apply_filter(
+                spectra,
+                lam=lam,
+                integration_method="simps",
+            )
+            np.testing.assert_allclose(batched[i], single, rtol=1e-12)
+
     def test_prepare_for_grid_populates_batched_cache(self, lam_linear):
         """Preparing grid should cache batched weights and denominators."""
         tophat_dict = {
@@ -1166,3 +1388,81 @@ class TestFilterCollectionEdgeCases:
 
         with pytest.raises(exceptions.InconsistentWavelengths):
             filt._interpolate_wavelength(new_lam=new_lam)
+
+
+class TestSVOEffectiveArea:
+    """Tests for SVO filters defined by an effective area."""
+
+    @staticmethod
+    def _patch_svo(monkeypatch, tmp_path, unit, lam, values):
+        """Make the SVO request return a small table without the network.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): The pytest monkeypatch fixture.
+            tmp_path (pathlib.Path): An empty directory to use as the SVO
+                filter cache.
+            unit (str): The unit SVO reports for the transmission column.
+            lam (np.ndarray): The wavelengths of the table in Angstrom.
+            values (np.ndarray): The values of the transmission column.
+        """
+        # Build the VOTable SVO would return for this filter
+        rows = "".join(
+            f"<TR><TD>{wav}</TD><TD>{val}</TD></TR>"
+            for wav, val in zip(lam, values)
+        )
+        votable = (
+            "<VOTABLE><RESOURCE><TABLE>"
+            '<FIELD name="Wavelength" unit="Angstrom"/>'
+            f'<FIELD name="Transmission" unit="{unit}"/>'
+            f"<DATA><TABLEDATA>{rows}</TABLEDATA></DATA>"
+            "</TABLE></RESOURCE></VOTABLE>"
+        ).encode()
+
+        # Return the table for any request and keep the cache out of the
+        # user's data directory
+        monkeypatch.setattr(
+            "synthesizer.instruments.filters.urllib.request.urlopen",
+            lambda url: io.BytesIO(votable),
+        )
+        monkeypatch.setattr(
+            "synthesizer.instruments.filters.get_svo_filter_cache_dir",
+            lambda: tmp_path,
+        )
+
+    def test_effective_area_is_normalised(self, monkeypatch, tmp_path):
+        """Test an effective area becomes a peak normalised transmission.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): The pytest monkeypatch fixture.
+            tmp_path (pathlib.Path): An empty directory to use as the SVO
+                filter cache.
+        """
+        # Define an effective area in square metres
+        lam = np.array([5000.0, 6000.0, 7000.0, 8000.0])
+        area = np.array([0.0, 1.5, 3.0, 0.0])
+        self._patch_svo(monkeypatch, tmp_path, "m2", lam, area)
+
+        filt = Filter("Roman/WFI.F062")
+
+        # The curve should keep its shape but peak at unity
+        assert np.allclose(filt.original_lam.value, lam)
+        assert np.allclose(filt.original_t, area / 3.0)
+
+        # The cached curve should be the normalised one
+        cached = Filter("Roman/WFI.F062")
+        assert np.allclose(cached.original_t, area / 3.0)
+
+    def test_other_units_still_raise(self, monkeypatch, tmp_path):
+        """Test a column with units that are not an area still raises.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): The pytest monkeypatch fixture.
+            tmp_path (pathlib.Path): An empty directory to use as the SVO
+                filter cache.
+        """
+        # Define a column in a unit we can't interpret
+        lam = np.array([5000.0, 6000.0, 7000.0])
+        self._patch_svo(monkeypatch, tmp_path, "Jy", lam, np.ones(3))
+
+        with pytest.raises(exceptions.SVOTransmissionHasUnits):
+            Filter("Fake/Inst.Band")

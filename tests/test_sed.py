@@ -118,6 +118,25 @@ def test_apply_attenuation_uses_separable_row_kernel():
     np.testing.assert_allclose(attenuated.lnu.value, expected)
 
 
+def test_apply_attenuation_shared_tau_v_respects_row_mask():
+    """A single tau_v must only attenuate the rows the mask selects."""
+    # Three rows of spectra sharing a tau_v, the second masked out
+    lam = np.linspace(1000, 2000, 4) * angstrom
+    lnu = (np.arange(12, dtype=float).reshape(3, 4) + 1.0) * erg / s / Hz
+    mask = np.array([True, False, True])
+    dust_curve = PowerLaw(slope=-0.7)
+    attenuated = Sed(lam=lam, lnu=lnu).apply_attenuation(
+        tau_v=0.3,
+        dust_curve=dust_curve,
+        mask=mask,
+    )
+
+    # Only the selected rows are attenuated
+    expected = lnu.value.copy()
+    expected[mask] *= dust_curve.get_transmission(0.3, lam)
+    np.testing.assert_allclose(attenuated.lnu.value, expected)
+
+
 def test_get_fnu_matches_expected_observer_frame_conversion():
     """Observed-frame flux conversion should match the old formula."""
     lam = np.linspace(1000, 2000, 8) * angstrom
@@ -621,3 +640,43 @@ def test_get_resampled_observed_sed_requires_fnu():
 
     with pytest.raises(exceptions.MissingSpectraType):
         sed.get_resampled_observed_sed(lam)
+
+
+def test_get_fnu_leaves_earlier_flux_alone():
+    """A flux from an earlier call shouldn't change when we call again."""
+    lam = np.linspace(1000, 2000, 8) * angstrom
+    lnu = np.linspace(1.0, 8.0, 8) * erg / s / Hz
+    sed = Sed(lam=lam, lnu=lnu)
+
+    # Get the flux at one redshift and keep hold of its values
+    first_fnu = sed.get_fnu(Planck18, 1.0)
+    expected = first_fnu.value.copy()
+
+    # Observing again (at a redshift or at 10 pc) shouldn't touch it
+    second_fnu = sed.get_fnu(Planck18, 2.0)
+    assert not np.shares_memory(first_fnu, second_fnu)
+    np.testing.assert_array_equal(first_fnu.value, expected)
+    third_fnu = sed.get_fnu0()
+    assert not np.shares_memory(second_fnu, third_fnu)
+    np.testing.assert_array_equal(first_fnu.value, expected)
+
+
+def test_get_fnu_leaves_summed_sed_observer_frame_alone():
+    """Observing a Sed again shouldn't move the grid of a Sed made from it."""
+    lam = np.linspace(1000, 2000, 8) * angstrom
+    lnu = np.linspace(1.0, 8.0, 8) * erg / s / Hz
+    sed = Sed(lam=lam, lnu=lnu)
+    other = Sed(lam=lam, lnu=lnu)
+
+    # Combine two Seds observed at the same redshift
+    sed.get_fnu(Planck18, 1.0)
+    other.get_fnu(Planck18, 1.0)
+    total = sed + other
+    expected_obslam = total._obslam.copy()
+    expected_obsnu = total._obsnu.copy()
+
+    # Observing one of them at another redshift shouldn't touch the total
+    sed.get_fnu(Planck18, 2.0)
+    np.testing.assert_array_equal(total._obslam, expected_obslam)
+    np.testing.assert_array_equal(total._obsnu, expected_obsnu)
+    np.testing.assert_allclose(total._obslam, total._lam * 2.0)

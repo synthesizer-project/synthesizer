@@ -5,7 +5,19 @@ only contains common attributes and methods to reduce boilerplate.
 """
 
 import numpy as np
-from unyt import Gyr, Mpc, Msun, Myr, arcsecond, degree, km, kpc, pc, s, yr
+from unyt import (
+    Gyr,
+    Mpc,
+    Msun,
+    Myr,
+    arcsecond,
+    degree,
+    km,
+    kpc,
+    pc,
+    s,
+    unyt_quantity,
+)
 
 from synthesizer import exceptions
 from synthesizer.cosmology import (
@@ -671,10 +683,14 @@ class BaseGalaxy:
                 out_dtype=out_dtype,
             )
 
-            # If we have particle spectra do that too (not applicable to
-            # parametric Galaxy)
+            # If we have per particle (or per population) spectra do that too
             if hasattr(self.stars, "particle_spectra"):
-                self.stars.get_particle_photo_lnu(
+                get_per_element_photo = (
+                    self.stars.get_population_photo_lnu
+                    if self.stars.is_parametric
+                    else self.stars.get_particle_photo_lnu
+                )
+                get_per_element_photo(
                     filters,
                     verbose,
                     nthreads=nthreads,
@@ -788,10 +804,14 @@ class BaseGalaxy:
                 out_dtype=out_dtype,
             )
 
-            # If we have particle spectra do that too (not applicable to
-            # parametric Galaxy)
+            # If we have per particle (or per population) spectra do that too
             if hasattr(self.stars, "particle_spectra"):
-                self.stars.get_particle_photo_fnu(
+                get_per_element_photo = (
+                    self.stars.get_population_photo_fnu
+                    if self.stars.is_parametric
+                    else self.stars.get_particle_photo_fnu
+                )
+                get_per_element_photo(
                     filters,
                     verbose,
                     nthreads=nthreads,
@@ -1182,6 +1202,50 @@ class BaseGalaxy:
             quantity_to_plot=quantity_to_plot,
         )
 
+    def get_fraction_outside_grid(self, grid, model=None):
+        """Get the fraction of each component outside a grid's axes.
+
+        See Component.get_fraction_outside_grid. Only components with values
+        along every axis of the grid (e.g. stars for a stellar grid) are
+        included.
+
+        Args:
+            grid (Grid):
+                The grid to compare to.
+            model (EmissionModel):
+                The emission model, for attributes given as its fixed
+                parameters, or None.
+
+        Returns:
+            dict:
+                The fraction of each component outside the grid's axes,
+                keyed by the component's attribute name (e.g. "stars").
+
+        Raises:
+            MissingAttribute:
+                If no component has values along every axis of the grid
+                (the error says what the last component was missing).
+        """
+        # Get the fraction of each component with values along every axis,
+        # remembering why any others were skipped
+        fractions = {}
+        error = None
+        for name in ("stars", "gas", "black_holes"):
+            component = getattr(self, name, None)
+            if component is None:
+                continue
+            try:
+                fractions[name] = component.get_fraction_outside_grid(
+                    grid, model
+                )
+            except exceptions.MissingAttribute as err:
+                error = err
+
+        # If no component fits the grid, say why rather than return nothing
+        if not fractions and error is not None:
+            raise error
+        return fractions
+
     def get_spectra(
         self,
         emission_model,
@@ -1193,6 +1257,7 @@ class BaseGalaxy:
         vel_shift=None,
         verbose=True,
         out_dtype=None,
+        nr_model_threads=1,
         **kwargs,
     ):
         """Generate spectra as described by the emission model.
@@ -1222,6 +1287,11 @@ class BaseGalaxy:
                 Are we talking?
             out_dtype (np.dtype):
                 Requested floating-point dtype for extracted spectra arrays.
+            nr_model_threads (int):
+                The number of threads to execute independent emission models
+                with concurrently. This requires a free-threaded (no-GIL)
+                build of Python; with the GIL enabled a warning is issued and
+                the models are executed serially.
             kwargs (dict):
                 Any additional keyword arguments to pass to
                 EmissionModel._get_spectra, which raises an error for any it
@@ -1250,6 +1320,7 @@ class BaseGalaxy:
                 "galaxy": self,
             },
             verbose=verbose,
+            nr_model_threads=nr_model_threads,
             out_dtype=out_dtype,
             **kwargs,
         )
@@ -1311,6 +1382,7 @@ class BaseGalaxy:
         mask=None,
         verbose=True,
         out_dtype=None,
+        nr_model_threads=1,
         **kwargs,
     ):
         """Generate lines as described by the emission model.
@@ -1339,6 +1411,11 @@ class BaseGalaxy:
                 Are we talking?
             out_dtype (np.dtype):
                 Requested floating-point dtype for extracted line arrays.
+            nr_model_threads (int):
+                The number of threads to execute independent emission models
+                with concurrently. This requires a free-threaded (no-GIL)
+                build of Python; with the GIL enabled a warning is issued and
+                the models are executed serially.
             kwargs (dict):
                 Any additional keyword arguments to pass to
                 EmissionModel._get_lines, which raises an error for any it
@@ -1367,6 +1444,7 @@ class BaseGalaxy:
                 "galaxy": self,
             },
             verbose=verbose,
+            nr_model_threads=nr_model_threads,
             out_dtype=out_dtype,
             **kwargs,
         )
@@ -1428,6 +1506,7 @@ class BaseGalaxy:
         nthreads=1,
         cosmo=None,
         phot_type="lnu",
+        rng_seed=None,
     ):
         """Make an ImageCollection for a galaxy and attached components.
 
@@ -1476,6 +1555,9 @@ class BaseGalaxy:
             phot_type (str):
                 The type of photometry to use for the images. Either "lnu"
                 for luminosity per unit frequency images, or "fnu" for flux.
+            rng_seed (int):
+                The base seed for any noise the instrument applies, or None
+                for unseeded noise.
 
         Returns:
             ImageCollection/dict
@@ -1742,6 +1824,7 @@ class BaseGalaxy:
                     instrument=instrument,
                     phot_type=phot_type,
                     limit_to=emitter_labels,
+                    rng_seed=rng_seed,
                 )
             )
 
@@ -1754,6 +1837,7 @@ class BaseGalaxy:
                     instrument=instrument,
                     phot_type=phot_type,
                     limit_to=galaxy_combine_labels,
+                    rng_seed=rng_seed,
                 )
             )
 
@@ -1772,6 +1856,7 @@ class BaseGalaxy:
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection from luminosities.
 
@@ -1817,6 +1902,11 @@ class BaseGalaxy:
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             ImageCollection/dict
@@ -1834,6 +1924,7 @@ class BaseGalaxy:
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="lnu",
+            rng_seed=rng_seed,
         )
 
     def get_images_flux(
@@ -1846,6 +1937,7 @@ class BaseGalaxy:
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection from fluxes.
 
@@ -1891,6 +1983,11 @@ class BaseGalaxy:
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             ImageCollection/dict
@@ -1908,6 +2005,7 @@ class BaseGalaxy:
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="fnu",
+            rng_seed=rng_seed,
         )
 
     def _generate_line_maps(
@@ -1922,6 +2020,7 @@ class BaseGalaxy:
         nthreads=1,
         cosmo=None,
         phot_type="lnu",
+        rng_seed=None,
     ):
         """Make emission line map ImageCollections for a galaxy/components.
 
@@ -1975,6 +2074,9 @@ class BaseGalaxy:
             phot_type (str):
                 The type of line quantity to use for the maps, either
                 'lnu' for luminosity maps, or 'fnu' for flux.
+            rng_seed (int):
+                The base seed for any noise the instrument applies, or None
+                for unseeded noise.
 
         Returns:
             ImageCollection/dict
@@ -2197,6 +2299,7 @@ class BaseGalaxy:
                     instrument=instrument,
                     phot_type=phot_type,
                     limit_to=emitter_labels,
+                    rng_seed=rng_seed,
                 )
             )
 
@@ -2207,6 +2310,7 @@ class BaseGalaxy:
                     instrument=instrument,
                     phot_type=phot_type,
                     limit_to=galaxy_combine_labels,
+                    rng_seed=rng_seed,
                 )
             )
 
@@ -2225,6 +2329,7 @@ class BaseGalaxy:
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make emission line maps (ImageCollections) from luminosities.
 
@@ -2269,6 +2374,11 @@ class BaseGalaxy:
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             ImageCollection/dict
@@ -2286,6 +2396,7 @@ class BaseGalaxy:
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="lnu",
+            rng_seed=rng_seed,
         )
 
     def get_line_maps_flux(
@@ -2299,6 +2410,7 @@ class BaseGalaxy:
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make emission line maps (ImageCollections) from fluxes.
 
@@ -2343,6 +2455,11 @@ class BaseGalaxy:
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             ImageCollection/dict
@@ -2360,6 +2477,7 @@ class BaseGalaxy:
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="fnu",
+            rng_seed=rng_seed,
         )
 
     def _generate_data_cubes(
@@ -3602,21 +3720,25 @@ class BaseGalaxy:
             combined_spectra (bool/list, string/string):
                 The specific combined galaxy spectroscopy to plot.
                 (e.g "total")
+
                     - If True all spectra are plotted.
                     - If a list of strings each specifc spectra is plotted.
                     - If a single string then only that spectra is plotted.
             stellar_spectra (bool/list, string/string):
                 The specific stellar spectroscopy to plot. (e.g. "incident")
+
                     - If True all spectra are plotted.
                     - If a list of strings each specifc spectra is plotted.
                     - If a single string then only that spectra is plotted.
             gas_spectra (bool/list, string/string):
                 The specific gas spectroscopy to plot. (e.g. "total")
+
                     - If True all spectra are plotted.
                     - If a list of strings each specifc spectra is plotted.
                     - If a single string then only that spectra is plotted.
             black_hole_spectra (bool/list, string/string):
                 The specific black hole spectroscopy to plot. (e.g "blr")
+
                     - If True all spectra are plotted.
                     - If a list of strings each specifc spectra is plotted.
                     - If a single string then only that spectra is plotted.
@@ -3868,6 +3990,7 @@ class BaseGalaxy:
         this galaxies properties and attach them to the stars component ready
         for using the dust curve transformer in calls to get_spectra. This
         function will attach:
+
             - self.stars.tau_v (V-band optical depth)
             - self.stars.B_0 (uv bump amplitude)
             - self.stars.B_1s (linear slope term, scaled by 1e-3)
@@ -3974,7 +4097,7 @@ class BaseGalaxy:
                 )
             sigma_sfr = sfr / (np.pi * radius**2)
         elif not hasattr(sigma_sfr, "units"):
-            sigma_sfr = sigma_sfr * Msun / yr / kpc**2
+            sigma_sfr = unyt_quantity(sigma_sfr, units="Msun/yr/kpc**2")
 
         # Sample an inclination if a specific one was not provided
         if inclination is None:

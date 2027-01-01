@@ -11,7 +11,8 @@ respectively.
 
 from abc import ABC, abstractmethod
 
-from unyt import arcsecond, kpc, pc
+import numpy as np
+from unyt import arcsecond, kpc, pc, unyt_array, unyt_quantity
 
 from synthesizer import exceptions
 from synthesizer.cosmology import (
@@ -27,6 +28,7 @@ from synthesizer.imaging.data_cube_generators import (
 )
 from synthesizer.imaging.image_generators import (
     _combine_image_collections,
+    _has_population_morphology,
     _prepare_component_image_labels,
 )
 from synthesizer.imaging.postprocess import (
@@ -37,6 +39,7 @@ from synthesizer.imaging.postprocess import (
 from synthesizer.synth_warnings import deprecated
 from synthesizer.units import unit_is_compatible
 from synthesizer.utils.ascii_table import TableFormatter
+from synthesizer.utils.util_funcs import get_attr_unit_conversion
 
 
 class Component(ABC):
@@ -162,7 +165,8 @@ class Component(ABC):
 
         Overloading functions should use
         synthesizer.emission_models.utils.get_param instead of getattr to
-        allow for attribute overrides, e.g.:
+        allow for attribute overrides, e.g.::
+
             from synthesizer.emission_models.utils import get_param
             attr_values = get_param(
                 attr,
@@ -333,7 +337,8 @@ class Component(ABC):
             photo_lnu (dict):
                 A dictionary of rest frame broadband luminosities.
         """
-        # Get the labels
+        # Get the labels (a single label is a list of one)
+        limit_to = [limit_to] if isinstance(limit_to, str) else limit_to
         labels = self.spectra.keys() if limit_to is None else limit_to
 
         # Loop over spectra in the component
@@ -377,7 +382,8 @@ class Component(ABC):
             dict:
                 A dictionary of fluxes in each filter in filters.
         """
-        # Get the labels
+        # Get the labels (a single label is a list of one)
+        limit_to = [limit_to] if isinstance(limit_to, str) else limit_to
         labels = self.spectra.keys() if limit_to is None else limit_to
 
         # Loop over spectra in the component
@@ -392,6 +398,101 @@ class Component(ABC):
 
         return self.photo_fnu
 
+    def get_fraction_outside_grid(self, grid, model=None):
+        """Get the fraction of the component outside a grid's axes.
+
+        Attributes outside a grid's axes are clamped onto the grid's edges
+        when the emission is extracted, so their emission is only
+        approximate. This is the fraction of the component's weight (the
+        grid's weight variable, e.g. the initial masses) whose attributes lie
+        outside the grid along any axis, or of its particles if the grid has
+        no weight variable.
+
+        Args:
+            grid (Grid):
+                The grid to compare to.
+            model (EmissionModel):
+                The emission model, for attributes given as its fixed
+                parameters, or None.
+
+        Returns:
+            float:
+                The fraction of the component outside the grid's axes.
+
+        Raises:
+            MissingAttribute:
+                If the component has no value along one of the grid's axes.
+        """
+        # Imported here to avoid a circular import
+        from synthesizer.emission_models.utils import get_param
+
+        # Is each element inside the grid along every axis?
+        inside = np.ones(1, dtype=bool)
+        for axis_name in grid._extract_axes:
+            # Get the grid's range along this axis (logged where the axis is)
+            log = axis_name.startswith("log10")
+            axis = axis_name[5:] if log else axis_name
+            values = grid._extract_axes_values[axis_name]
+            lo, hi = values.min(), values.max()
+
+            # Get the component's values along this axis. For a logged axis
+            # we haven't got directly (or the model overrides unlogged) we
+            # log the unlogged values ourselves, since get_param would store
+            # them on the component, where they would outlive the query
+            fixed = model.fixed_parameters if model is not None else {}
+            if (
+                log
+                and axis_name not in fixed
+                and (axis in fixed or not hasattr(self, axis_name))
+            ):
+                value = get_param(axis, model, None, self, preserve_units=True)
+
+                # The unlogged values may not be in the grid's units, shift
+                # the grid's logged range into theirs before logging
+                units = grid._axes_units[axis]
+                if (
+                    isinstance(value, (unyt_array, unyt_quantity))
+                    and units != "dimensionless"
+                ):
+                    shift = np.log10(
+                        get_attr_unit_conversion(units, value.units)
+                    )
+                    lo, hi = lo + shift, hi + shift
+                value = np.log10(value)
+            else:
+                value = get_param(
+                    axis_name, model, None, self, preserve_units=True
+                )
+
+            # Compare in the value's own units, converting the grid's range
+            # rather than the values
+            if isinstance(value, (unyt_array, unyt_quantity)):
+                units = grid._axes_units[axis]
+                if not log and units != "dimensionless":
+                    scale = get_attr_unit_conversion(units, value.units)
+                    lo, hi = lo * scale, hi * scale
+                value = value.ndview
+            inside = inside & (value >= lo)
+            inside &= value <= hi
+
+        # Weight each element by the grid's weight variable (broadcasting
+        # views rather than copying)
+        if grid._weight_var in (None, "None"):
+            weight = np.ones(inside.shape)
+        else:
+            weight = get_param(grid._weight_var, model, None, self)
+            if isinstance(weight, (unyt_array, unyt_quantity)):
+                weight = weight.ndview
+            inside, weight = np.broadcast_arrays(inside, weight)
+
+        # Get the fraction of the total weight outside the grid
+        total = np.sum(weight, dtype=np.float64)
+        if total == 0:
+            return 0.0
+        return float(
+            1.0 - np.sum(weight, where=inside, dtype=np.float64) / total
+        )
+
     def get_spectra(
         self,
         emission_model,
@@ -405,6 +506,7 @@ class Component(ABC):
         grid_assignment_method="cic",
         out_dtype=None,
         covering_fraction=None,
+        nr_model_threads=1,
         **kwargs,
     ):
         """Generate stellar spectra as described by the emission model.
@@ -440,6 +542,11 @@ class Component(ABC):
             covering_fraction (dict):
                 No longer supported, passing it raises an error.
                 Modify the EmissionModel (or the emitter) instead.
+            nr_model_threads (int):
+                The number of threads to execute independent emission models
+                with concurrently. This requires a free-threaded (no-GIL)
+                build of Python; with the GIL enabled a warning is issued and
+                the models are executed serially.
             **kwargs (dict):
                 Any additional keyword arguments to pass to
                 EmissionModel._get_spectra, which raises an error for any it
@@ -468,6 +575,7 @@ class Component(ABC):
             if self.component_type == "Stars"
             else {"blackhole": self},
             verbose=verbose,
+            nr_model_threads=nr_model_threads,
             nthreads=nthreads,
             grid_assignment_method=grid_assignment_method,
             out_dtype=out_dtype,
@@ -497,6 +605,7 @@ class Component(ABC):
         verbose=True,
         out_dtype=None,
         covering_fraction=None,
+        nr_model_threads=1,
         **kwargs,
     ):
         """Generate stellar lines as described by the emission model.
@@ -526,6 +635,11 @@ class Component(ABC):
             covering_fraction (dict):
                 No longer supported, passing it raises an error.
                 Modify the EmissionModel (or the emitter) instead.
+            nr_model_threads (int):
+                The number of threads to execute independent emission models
+                with concurrently. This requires a free-threaded (no-GIL)
+                build of Python; with the GIL enabled a warning is issued and
+                the models are executed serially.
             kwargs (dict):
                 Any additional keyword arguments to pass to
                 EmissionModel._get_lines, which raises an error for any it
@@ -553,6 +667,7 @@ class Component(ABC):
             if self.component_type == "Stars"
             else {"blackhole": self},
             verbose=verbose,
+            nr_model_threads=nr_model_threads,
             out_dtype=out_dtype,
             **kwargs,
         )
@@ -581,6 +696,7 @@ class Component(ABC):
         cosmo=None,
         phot_type="lnu",
         postprocess=True,
+        rng_seed=None,
     ):
         """Make an ImageCollection from component luminosities or fluxes.
 
@@ -633,6 +749,9 @@ class Component(ABC):
             postprocess (bool):
                 If True, automatically apply the instrument-defined imaging
                 post-processing after raw image generation.
+            rng_seed (int):
+                The base seed for any noise the instrument applies, or None
+                for unseeded noise.
 
         Returns:
             ImageCollection/dict
@@ -685,10 +804,13 @@ class Component(ABC):
         # Define dictionary to hold the images we are generating
         out_images = {}
 
-        # Get the appropriate photometry
-        if is_param and phot_type == "lnu":
+        # Get the appropriate photometry. A parametric component whose
+        # populations each have their own morphology needs the photometry of
+        # each population, like a particle component.
+        per_population = is_param and _has_population_morphology(self)
+        if is_param and not per_population and phot_type == "lnu":
             photometry_dict = self.photo_lnu
-        elif is_param and phot_type == "fnu":
+        elif is_param and not per_population and phot_type == "fnu":
             photometry_dict = self.photo_fnu
         elif phot_type == "lnu":
             photometry_dict = self.particle_photo_lnu
@@ -702,6 +824,16 @@ class Component(ABC):
 
         # Get the images
         for label in generate_labels:
+            # Are we missing the photometry of each population?
+            if label not in photometry_dict and per_population:
+                raise exceptions.MissingPhotometryType(
+                    f"The populations of the {self.component_type} "
+                    "component each have their own morphology, so we need "
+                    f"the photometry of each population for model {label}. "
+                    "Did you forget to use a per_population model and call "
+                    f"get_population_photo_{phot_type}?"
+                )
+
             # If label isn't in the photometry dict raise an exception
             if label not in photometry_dict:
                 available_keys = list(photometry_dict.keys())
@@ -712,6 +844,10 @@ class Component(ABC):
                     f"Available photometry keys: {available_keys}"
                 )
 
+            # Parametric images are all made together below
+            if is_param:
+                continue
+
             out_images[label] = instrument.generate_images(
                 photometry=photometry_dict[label],
                 fov=fov,
@@ -721,6 +857,21 @@ class Component(ABC):
                 nthreads=nthreads,
                 emitter=self,
                 cosmo=cosmo,
+            )
+
+        # Make the images of every parametric model in a single call, so the
+        # populations' profiles are only integrated over the pixels once
+        if is_param and len(generate_labels) > 0:
+            out_images.update(
+                instrument.generate_parametric_images(
+                    photometries={
+                        label: photometry_dict[label]
+                        for label in generate_labels
+                    },
+                    fov=fov,
+                    nthreads=nthreads,
+                    emitter=self,
+                )
             )
 
         # OK, loop over the combination labels and make those images
@@ -771,6 +922,7 @@ class Component(ABC):
             instrument=instrument,
             phot_type=phot_type,
             limit_to=labels,
+            rng_seed=rng_seed,
         )
 
         # Return either the single image or the dict of images
@@ -788,6 +940,7 @@ class Component(ABC):
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection from component luminosities.
 
@@ -833,6 +986,11 @@ class Component(ABC):
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             ImageCollection/dict
@@ -849,6 +1007,7 @@ class Component(ABC):
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="lnu",
+            rng_seed=rng_seed,
         )
 
     def get_images_flux(
@@ -861,6 +1020,7 @@ class Component(ABC):
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection from component fluxes.
 
@@ -906,6 +1066,11 @@ class Component(ABC):
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             ImageCollection/dict
@@ -922,6 +1087,7 @@ class Component(ABC):
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="fnu",
+            rng_seed=rng_seed,
         )
 
     def _generate_line_maps(
@@ -937,6 +1103,7 @@ class Component(ABC):
         cosmo=None,
         phot_type="lnu",
         postprocess=True,
+        rng_seed=None,
     ):
         """Make an ImageCollection of emission line maps per line id.
 
@@ -994,6 +1161,9 @@ class Component(ABC):
             postprocess (bool):
                 If True, automatically apply the instrument-defined mapping
                 post-processing after raw map generation.
+            rng_seed (int):
+                The base seed for any noise the instrument applies, or None
+                for unseeded noise.
 
         Returns:
             dict
@@ -1062,13 +1232,25 @@ class Component(ABC):
 
         out_maps = {}
 
-        # Get the appropriate lines dict
-        if is_param:
+        # Get the appropriate lines dict. A parametric component whose
+        # populations each have their own morphology needs the lines of each
+        # population, like a particle component.
+        per_population = is_param and _has_population_morphology(self)
+        if is_param and not per_population:
             lines_dict = self.lines
         else:
             lines_dict = self.particle_lines
 
         for label in generate_labels:
+            # Are we missing the lines of each population?
+            if label not in lines_dict and per_population:
+                raise exceptions.MissingLines(
+                    f"The populations of the {self.component_type} "
+                    "component each have their own morphology, so we need "
+                    f"the lines of each population for model {label}. Did "
+                    "you forget to use a per_population model?"
+                )
+
             if label not in lines_dict:
                 raise exceptions.MissingLines(
                     f"Lines for model {label} not found on the "
@@ -1141,6 +1323,7 @@ class Component(ABC):
             instrument=instrument,
             phot_type=phot_type,
             limit_to=labels,
+            rng_seed=rng_seed,
         )
 
         if len(labels) == 1:
@@ -1158,6 +1341,7 @@ class Component(ABC):
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection of emission line maps from luminosities.
 
@@ -1201,6 +1385,11 @@ class Component(ABC):
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             dict
@@ -1218,6 +1407,7 @@ class Component(ABC):
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="lnu",
+            rng_seed=rng_seed,
         )
 
     def get_line_maps_flux(
@@ -1231,6 +1421,7 @@ class Component(ABC):
         kernel_threshold=1,
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make an ImageCollection of emission line maps from fluxes.
 
@@ -1274,6 +1465,11 @@ class Component(ABC):
                 The cosmology to use for the calculation of the luminosity
                 distance. Only needed for internal conversions from cartesian
                 to angular coordinates when an angular resolution is used.
+            rng_seed (int):
+                The seed for any noise the instrument applies, so the noisy
+                observables are reproducible. Each label, owner (galaxy or
+                component) and filter or line gets its own realisation
+                derived from it. Default is None (unseeded noise).
 
         Returns:
             dict
@@ -1291,6 +1487,7 @@ class Component(ABC):
             nthreads=nthreads,
             cosmo=cosmo,
             phot_type="fnu",
+            rng_seed=rng_seed,
         )
 
     @deprecated(
@@ -1780,7 +1977,8 @@ class Component(ABC):
                 instrument.label, None
             )
 
-        # Get the labels
+        # Get the labels (a single label is a list of one)
+        limit_to = [limit_to] if isinstance(limit_to, str) else limit_to
         labels = self.spectra.keys() if limit_to is None else limit_to
 
         # Loop over the spectra in the component and apply the instrument

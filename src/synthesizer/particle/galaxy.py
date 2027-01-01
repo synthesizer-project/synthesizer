@@ -48,7 +48,7 @@ class Galaxy(BaseGalaxy):
     particle.BlackHoles objects.
 
     Attributes:
-        stars (object, Stars):
+        stars (object, particle.stars.Stars):
             An instance of Stars containing the stellar particle data.
         gas (object, Gas):
             An instance of Gas containing the gas particle data.
@@ -169,7 +169,7 @@ class Galaxy(BaseGalaxy):
         if self.gas.star_forming is not None:
             mask = self.gas.star_forming
             if np.sum(mask) == 0:
-                self.sf_gas_mass = 0.0 * Msun
+                self.sf_gas_mass = unyt_quantity(0.0, units="Msun")
                 self.sf_gas_metallicity = 0.0
             else:
                 self.sf_gas_mass = np.sum(self.gas.masses[mask])
@@ -358,7 +358,7 @@ class Galaxy(BaseGalaxy):
                 Star particle age, Myr
             metallicities (unyt_array of float):
                 Star particle metallicity (total metal fraction)
-            stars (Stars):
+            stars (particle.stars.Stars):
                 A pre-existing stars particle object to use. Defaults to None.
             **kwargs (dict):
                 Arbitrary keyword arguments.
@@ -556,7 +556,7 @@ class Galaxy(BaseGalaxy):
         Args:
             kappa (float):
                 The dust opacity in units of Msun / pc**2.
-            kernel (Kernel):
+            kernel (kernel_functions.Kernel):
                 A `synthesizer.kernel_functions.Kernel` instance. LOS optical
                 depth calculations require both the projected LOS kernel table
                 and the truncated LOS kernel table.
@@ -663,7 +663,7 @@ class Galaxy(BaseGalaxy):
         Args:
             kappa (float):
                 The dust opacity in units of Msun / pc**2.
-            kernel (Kernel):
+            kernel (kernel_functions.Kernel):
                 A `synthesizer.kernel_functions.Kernel` instance. LOS optical
                 depth calculations require both the projected LOS kernel table
                 and the truncated LOS kernel table.

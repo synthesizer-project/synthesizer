@@ -4,7 +4,8 @@ This module provides functions to calculate weighted means, medians, and
 quantiles. All of these are helper wrappers around existing numpy
 functionality.
 
-Example usage:
+Example usage::
+
     from synthesizer.utils.stats import (
         weighted_mean,
         weighted_median,

@@ -15,7 +15,10 @@ from synthesizer.emission_models.transformers.broadening import (
 )
 from synthesizer.emission_models.transformers.dust_attenuation import PowerLaw
 from synthesizer.emission_models.utils import get_param
-from synthesizer.exceptions import InconsistentParameter
+from synthesizer.exceptions import (
+    InconsistentArguments,
+    InconsistentParameter,
+)
 from synthesizer.grid import Grid
 from synthesizer.particle.blackholes import BlackHoles
 
@@ -444,3 +447,153 @@ class TestUnifiedAGN:
         assert spectra is not None
         assert model.label in black_holes.spectra
         assert black_holes.spectra[model.label].shape[-1] == len(model.lam)
+
+
+class TestScaleBy:
+    """Tests for the scaling of the torus by the torus fraction."""
+
+    LINE_IDS = ("H 1 6562.80A", "O 3 5006.84A")
+
+    @pytest.fixture(scope="class")
+    def agn_grids(self):
+        """Get the narrow and broad line region grids."""
+        return Grid("test_grid_agn-nlr.hdf5"), Grid("test_grid_agn-blr.hdf5")
+
+    def _get_torus(self, agn_grids, theta_torus, per_particle):
+        """Get the torus emission of three otherwise identical black holes.
+
+        Args:
+            agn_grids (tuple of Grid):
+                The narrow and broad line region grids.
+            theta_torus (float/list of float):
+                The torus angle of each black hole in degrees.
+            per_particle (bool):
+                Whether to get the emission of each black hole.
+
+        Returns:
+            list of tuple:
+                The emission of each black hole (None unless per particle)
+                and their sum, for the spectra and then the line continua.
+        """
+        black_holes = BlackHoles(
+            masses=np.full(3, 1e8) * Msun,
+            accretion_rates_eddington=np.full(3, 0.1),
+            inclinations=np.zeros(3) * deg,
+            metallicities=np.full(3, 0.01),
+            theta_torus=np.array(theta_torus) * deg,
+        )
+        model = UnifiedAGN(
+            *agn_grids,
+            torus_emission_model=Greybody(temperature=1000 * K, emissivity=2),
+        )
+        model.set_per_particle(per_particle)
+        black_holes.get_spectra(model)
+        black_holes.get_lines(self.LINE_IDS, model)
+        spectra, lines = (
+            black_holes.particle_spectra,
+            black_holes.particle_lines,
+        )
+        return [
+            (
+                spectra["torus"].lnu.ndview if per_particle else None,
+                black_holes.spectra["torus"].lnu.ndview,
+            ),
+            (
+                lines["torus"].continuum.ndview if per_particle else None,
+                black_holes.lines["torus"].continuum.ndview,
+            ),
+        ]
+
+    @pytest.mark.parametrize("per_particle", [True, False])
+    def test_shared_scaling(self, agn_grids, per_particle):
+        """Spectra and lines are both scaled by the torus fraction."""
+        narrow = self._get_torus(agn_grids, 9.0, per_particle)
+        wide = self._get_torus(agn_grids, 18.0, per_particle)
+        for (_, first), (_, second) in zip(narrow, wide):
+            assert np.any(first > 0)
+            np.testing.assert_allclose(second, 2 * first)
+
+    def test_scaling_per_black_hole(self, agn_grids):
+        """Each black hole's torus is scaled by its own torus fraction."""
+        same = self._get_torus(agn_grids, [9.0, 9.0, 9.0], True)
+        different = self._get_torus(agn_grids, [9.0, 18.0, 27.0], True)
+        for (first, _), (second, summed) in zip(same, different):
+            assert np.any(first > 0)
+            for i in range(3):
+                np.testing.assert_allclose(second[i], (i + 1) * first[i])
+            np.testing.assert_allclose(second.sum(axis=0), summed)
+
+    def _get_nebular(self, agn_grids, scale_by, per_particle):
+        """Get the nebular emission of two black holes.
+
+        Args:
+            agn_grids (tuple of Grid):
+                The narrow and broad line region grids.
+            scale_by (str/None):
+                The attribute to scale the emission by.
+            per_particle (bool):
+                Whether to get the emission of each black hole.
+
+        Returns:
+            tuple:
+                The black holes and a function which gets their lines.
+        """
+        black_holes = BlackHoles(
+            masses=np.array([1e8, 3e8]) * Msun,
+            accretion_rates_eddington=np.full(2, 0.1),
+            inclinations=np.zeros(2) * deg,
+            metallicities=np.full(2, 0.01),
+            theta_torus=np.array([9.0, 18.0]) * deg,
+        )
+        model = BlackHoleEmissionModel(
+            label="nebular",
+            grid=agn_grids[0],
+            extract="nebular",
+            hydrogen_density="hydrogen_density_nlr",
+            ionisation_parameter="ionisation_parameter_nlr",
+            scale_by=scale_by,
+            per_particle=per_particle,
+        )
+        return black_holes, lambda: black_holes.get_lines(self.LINE_IDS, model)
+
+    @pytest.mark.parametrize("scale_by", ["torus_fraction", "mass"])
+    def test_line_luminosities(self, agn_grids, scale_by):
+        """Line luminosities are scaled too, including by a Quantity."""
+        unscaled, get_unscaled = self._get_nebular(agn_grids, None, True)
+        scaled, get_scaled = self._get_nebular(agn_grids, scale_by, True)
+        get_unscaled()
+        get_scaled()
+        factor = {
+            "torus_fraction": np.array([0.1, 0.2]),
+            "mass": scaled.mass.ndview,
+        }[scale_by]
+        for attr in ("luminosity", "continuum"):
+            before = getattr(unscaled.particle_lines["nebular"], attr).ndview
+            after = getattr(scaled.particle_lines["nebular"], attr).ndview
+            assert np.all(before > 0)
+            np.testing.assert_allclose(after, before * factor[:, np.newaxis])
+            np.testing.assert_allclose(
+                getattr(scaled.lines["nebular"], attr).ndview,
+                after.sum(axis=0),
+            )
+
+    def test_integrated_line_luminosities(self, agn_grids):
+        """Integrated lines are scaled by a single value (in any shape)."""
+        unscaled, get_unscaled = self._get_nebular(agn_grids, None, False)
+        get_unscaled()
+        for value in (0.3, np.array([0.3])):
+            scaled, get_scaled = self._get_nebular(agn_grids, "factor", False)
+            scaled.factor = value
+            get_scaled()
+            for attr in ("luminosity", "continuum"):
+                np.testing.assert_allclose(
+                    getattr(scaled.lines["nebular"], attr).ndview,
+                    0.3 * getattr(unscaled.lines["nebular"], attr).ndview,
+                )
+
+    def test_integrated_lines_need_one_value(self, agn_grids):
+        """A value per black hole isn't mistaken for one per line."""
+        _, get_lines = self._get_nebular(agn_grids, "torus_fraction", False)
+        assert len(self.LINE_IDS) == 2
+        with pytest.raises(InconsistentArguments, match="per particle"):
+            get_lines()

@@ -36,7 +36,7 @@ def gil_enabled():
     return getattr(sys, "_is_gil_enabled", lambda: True)()
 
 
-def resolve_threads(nr_threads, name, nthreads=1):
+def resolve_threads(nr_threads, name, nthreads=1, nr_model_threads=1):
     """Return the number of threads to run Python level work with.
 
     Args:
@@ -49,6 +49,9 @@ def resolve_threads(nr_threads, name, nthreads=1):
             The number of OpenMP threads each thread will use, used to warn
             about oversubscribing the available cores (-1 means one per
             core).
+        nr_model_threads (int):
+            The number of emission model threads each thread will run, used
+            to warn about oversubscribing the available cores.
 
     Returns:
         int:
@@ -106,11 +109,17 @@ def resolve_threads(nr_threads, name, nthreads=1):
     ncores = getattr(os, "process_cpu_count", os.cpu_count)()
     if ncores is not None:
         omp_threads = ncores if nthreads == -1 else max(nthreads, 1)
-        if nr_threads * omp_threads > ncores:
+        total = nr_threads * nr_model_threads * omp_threads
+        if total > ncores:
+            # Only name the model threads when there are some
+            model = (
+                f" and nr_model_threads={nr_model_threads}"
+                if nr_model_threads > 1
+                else ""
+            )
             warn(
-                f"{name}={nr_threads} with nthreads={nthreads} uses "
-                f"{nr_threads * omp_threads} threads but only {ncores} cores "
-                "are available."
+                f"{name}={nr_threads} with nthreads={nthreads}{model} uses "
+                f"{total} threads but only {ncores} cores are available."
             )
 
     return nr_threads

@@ -26,6 +26,7 @@ from scipy.special import erf, hyp2f1
 from unyt import Gyr, unyt_array, yr
 
 from synthesizer import exceptions
+from synthesizer.parametric import dist as _dist
 from synthesizer.utils.stats import weighted_mean, weighted_median
 
 # Define a list of the available parametrisations
@@ -295,10 +296,11 @@ class Common:
                 The interval between age bins.
 
         Returns:
-            t (np.ndarray of float):
-                The age bins.
-            sfh (np.ndarray of float):
-                The SFH in units of 1 / yr.
+            tuple:
+                t (np.ndarray of float):
+                    The age bins.
+                sfh (np.ndarray of float):
+                    The SFH in units of 1 / yr.
         """
         # Define the age array
         t = np.arange(*t_range, dt, dtype=np.float64)
@@ -604,16 +606,14 @@ class Gaussian(Common):
             np.asarray(ages, dtype=np.float64), self.min_age, self.max_age
         )
 
-        # The integral of exp(-((age - peak) / sigma)^2)
-        def integral(age):
-            return (
-                0.5
-                * np.sqrt(np.pi)
-                * self.sigma
-                * erf((age - self.peak_age) / self.sigma)
-            )
-
-        return integral(ages) - integral(self.min_age)
+        # exp(-((age - peak) / sigma)^2) is the generic normal with a
+        # standard deviation of sigma / sqrt(2) and an area of sqrt(pi) sigma
+        normal = _dist.Normal(self.peak_age, self.sigma / np.sqrt(2.0))
+        return (
+            np.sqrt(np.pi)
+            * self.sigma
+            * (normal.get_cdf(ages) - normal.get_cdf(self.min_age))
+        )
 
 
 class Exponential(Common):
@@ -1179,11 +1179,12 @@ class DenseBasis(Common):
     Attributes:
         db_tuple (tuple):
             Dense basis parameters describing the SFH
+
             1) total mass formed
             2) SFR at the time of observation (see redshift)
             3) number of tx parameters
             4) times when the galaxy formed fractions of its mass,
-                units of fraction of the age of the universe [0-1]
+               units of fraction of the age of the universe [0-1]
         redshift (float):
             redshift at which to scale the SFH
     """
@@ -1407,22 +1408,18 @@ class Continuity(PiecewiseConstantSFH, Common):
     to ensure smoothness in the star formation history.
 
     Attributes:
-    - logsfr_ratios (np.ndarray):
-        Array of log_10(SFR_j / SFR_{j+1}) values for adjacent bins.
-
-    -   agebins (unyt_array, optional):
-        Array of shape (N, 2) with age bin edges in time units (e.g., years.)
-        If None, uses default 3-bin setup: [[0,8], [8,9], [9,10]] (log10 yr).
-
-    masses (np.ndarray):
-        The stellar mass formed in each age bin (computed from parameters).
-
-    min_age (unyt_quantity):
-        The minimum age for truncation.
-
-    max_age (unyt_quantity):
-        The maximum age for truncation.
-
+        logsfr_ratios (np.ndarray):
+            Array of log_10(SFR_j / SFR_{j+1}) values for adjacent bins.
+        agebins (unyt_array, optional):
+            Array of shape (N, 2) with age bin edges in time units
+            (e.g., years.) If None, uses default 3-bin setup:
+            [[0,8], [8,9], [9,10]] (log10 yr).
+        masses (np.ndarray):
+            The stellar mass formed in each age bin (computed from parameters).
+        min_age (unyt_quantity):
+            The minimum age for truncation.
+        max_age (unyt_quantity):
+            The maximum age for truncation.
     """
 
     def __init__(

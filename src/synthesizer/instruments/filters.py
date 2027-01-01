@@ -578,6 +578,13 @@ class FilterCollection:
         filtercollection1 + filtercollection2 or filtercollection + filter
         syntax.
 
+        NOTE: the filters are added to this FilterCollection in place and
+        it is this FilterCollection that is returned. The Filter objects are
+        shared with other_filters rather than copied, so anything done to
+        them here (e.g. resampling onto a new wavelength array) is also seen
+        by other_filters. A filter we already hold is replaced by the one
+        with the same filter code in other_filters.
+
         Args:
             other_filters (obj, FilterCollection, Filter):
                 The other FilterCollection or Filter to be added to self.
@@ -591,16 +598,20 @@ class FilterCollection:
         if isinstance(other_filters, FilterCollection):
             # Loop over the filters in other_filters
             for key in other_filters.filters:
-                # Store the filter and its code
+                # Store the filter and its code (if we already have this
+                # filter we don't want its code listed twice)
+                if key not in self.filters:
+                    self.filter_codes.append(
+                        other_filters.filters[key].filter_code
+                    )
                 self.filters[key] = other_filters.filters[key]
-                self.filter_codes.append(
-                    other_filters.filters[key].filter_code
-                )
 
         elif isinstance(other_filters, Filter):
-            # Store the filter and its code
+            # Store the filter and its code (if we already have this filter
+            # we don't want its code listed twice)
+            if other_filters.filter_code not in self.filters:
+                self.filter_codes.append(other_filters.filter_code)
             self.filters[other_filters.filter_code] = other_filters
-            self.filter_codes.append(other_filters.filter_code)
 
         else:
             raise exceptions.InconsistentAddition(
@@ -900,6 +911,10 @@ class FilterCollection:
             for _ in range(10):
                 lam = np.insert(lam, 0, lam[0] - (lam[1] - lam[0]))
                 lam = np.append(lam, lam[-1] + (lam[-1] - lam[-2]))
+
+            # Drop any padding that fell at or below zero wavelength
+            if lam[0] <= 0:
+                lam = lam[lam > 0]
             arrays[i] = lam
 
         # Combine everything together in order
@@ -931,11 +946,11 @@ class FilterCollection:
                 # Get the indices of the gaps
                 gaps = np.where(diffs > min_res)[0]
 
-                # Loop over the gaps and fill them
-                for g in gaps:
-                    new_lam = np.insert(
-                        new_lam, g + 1, (new_lam[g] + new_lam[g + 1]) / 2
-                    )
+                # Fill every gap with its midpoint in a single insert (the
+                # indices are all relative to the array before this pass)
+                new_lam = np.insert(
+                    new_lam, gaps + 1, (new_lam[gaps] + new_lam[gaps + 1]) / 2
+                )
 
                 # Get the new minimum resolution
                 diffs = np.diff(new_lam)
@@ -1135,8 +1150,15 @@ class FilterCollection:
                 starts[i] = 0
                 ends[i] = 0
             else:
-                starts[i] = int(nonzero[0])
-                ends[i] = int(nonzero[-1]) + 1
+                # Include the sample either side of the non-zero samples so
+                # the intervals where the transmission rises from and falls
+                # to zero are integrated
+                j0 = int(nonzero[0]) - 1
+                j1 = int(nonzero[-1]) + 2
+
+                # Clamp the support to the grid
+                starts[i] = max(j0, 0)
+                ends[i] = min(j1, xarr.shape[0])
                 j0 = starts[i]
                 j1 = ends[i]
                 if method == "trapz":
@@ -1153,10 +1175,18 @@ class FilterCollection:
                     den = 0.0
                     for p in range(npairs):
                         k = 2 * p
+
+                        # The two intervals of a pair can differ in width
+                        h0 = xloc[k + 1] - xloc[k]
+                        h1 = xloc[k + 2] - xloc[k + 1]
                         den += (
-                            (xloc[k + 2] - xloc[k])
-                            * (wloc[k] + 4.0 * wloc[k + 1] + wloc[k + 2])
+                            (h0 + h1)
                             / 6.0
+                            * (
+                                (2.0 - h1 / h0) * wloc[k]
+                                + (h0 + h1) ** 2 / (h0 * h1) * wloc[k + 1]
+                                + (2.0 - h0 / h1) * wloc[k + 2]
+                            )
                         )
 
                     if (m - 1) % 2 != 0:
@@ -1203,7 +1233,7 @@ class FilterCollection:
 
         Returns:
             np.ndarray:
-                Broadband values with shape (nfilters, *arr.shape[:-1]).
+                Broadband values with shape ``(nfilters, *arr.shape[:-1])``.
         """
         # Get input array dtype
         input_dtype = arr.dtype
@@ -2103,19 +2133,19 @@ class Filter:
                 )
             )
 
-        if field.attrib["unit"] not in ["", "ephot"]:
+        # An effective area is the transmission curve scaled by the
+        # collecting area, flag it so we can normalise it below
+        unit = field.attrib["unit"]
+        is_effective_area = unit in ["m2", "cm2"]
+
+        if unit not in ["", "ephot"] and not is_effective_area:
             raise exceptions.SVOTransmissionHasUnits(
                 (
                     f"The SVO filter at {self.svo_url} has "
-                    f"units {field.attrib['unit']}, which should not be "
-                    "the case for a transmission curve. This "
-                    "can sometimes occur where the effective "
-                    "area is returned instead. Please check "
+                    f"units {unit}, which should not be "
+                    "the case for a transmission curve. Please check "
                     "that the filter you are querying returns "
-                    "the transmission / response. (Note that for the case "
-                    "of GALEX we provide an importable instrument that "
-                    "handles this correctly: "
-                    "`from synthesizer.instruments import GALEX`.)"
+                    "the transmission / response."
                 )
             )
 
@@ -2127,6 +2157,12 @@ class Filter:
         self.original_t = np.array(
             [float(child.findall("TD")[1].text) for child in data]
         )
+
+        # Normalise an effective area by its peak. Photometry only depends
+        # on the shape of the curve so this is equivalent to dividing by the
+        # collecting area.
+        if is_effective_area:
+            self.original_t /= self.original_t.max()
 
         # Cache the response for future use.
         try:

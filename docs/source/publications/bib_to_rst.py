@@ -5,7 +5,7 @@ ReStructuredText (.rst) files suitable for documentation.
 
 Notes:
     - Parses multiple configuration sets (All, Technical, Applications).
-    - Extracts metadata: Title, Authors, Date, Journal, and ADS Links.
+    - Extracts metadata: Title, Authors, Date, Journal, and SciX Links.
     - Checks a local synventory checkout for images corresponding to the
       BibCode (e.g., publications/2020ApJ...123.jpeg) and embeds them by
       their synventory URL.
@@ -214,6 +214,7 @@ def format_journal_name(journal: str) -> str:
         "The Open Journal of Astrophysics": "OJA",
         "arXiv e-prints": "Preprint",
         r"\aap": "A&A",
+        r"\araa": "ARA&A",
     }
 
     if journal in journal_map:
@@ -252,8 +253,12 @@ def get_paper_rst(
     # Remove braces often found in BibTeX titles/journals
     title = entry.get("title", "Untitled").replace("{", "").replace("}", "")
 
+    # Remove math macros SciX leaves in titles after unicode conversion
+    title = title.replace("\\ensuremath", "").replace("\\gtrsim", "≳")
+
     raw_journal = (
-        entry.get("journal", "Unknown Journal")
+        # Proceedings carry the venue in booktitle rather than journal
+        entry.get("journal", entry.get("booktitle", "Unknown Journal"))
         .replace("{", "")
         .replace("}", "")
     )
@@ -264,8 +269,8 @@ def get_paper_rst(
     )
     date_str = get_date_string(entry)
 
-    # Create a link to the NASA ADS Abstract Service
-    ads_link = f"https://ui.adsabs.harvard.edu/abs/{bibcode}"
+    # Create a link to the SciX (formerly NASA ADS) abstract page
+    ads_link = f"https://scixplorer.org/abs/{bibcode}"
 
     # Extract arXiv ID (standard BibTeX field is 'eprint')
     eprint = entry.get("eprint", "").replace(
@@ -273,7 +278,7 @@ def get_paper_rst(
     )  # strip prefix if present
 
     # Build the link line
-    links_line = f"`[ADS] <{ads_link}>`__"
+    links_line = f"`[SciX] <{ads_link}>`__"
     if eprint:
         # Append arXiv link with a separator
         links_line += f" | `[arXiv] <https://arxiv.org/abs/{eprint}>`__"

@@ -73,7 +73,6 @@ from synthesizer.utils.integrate import integrate_last_axis, trapezoid
 from synthesizer.utils.operation_timers import timed
 from synthesizer.utils.precision import get_float_dtype
 from synthesizer.utils.util_funcs import (
-    ensure_array_buffer,
     get_attr_unit_conversion,
     get_distance_in_cm,
 )
@@ -1344,6 +1343,12 @@ class Sed:
         self.obslam = self.lam
         self.obsnu = self.nu
 
+        # Give the flux a fresh array (dropping our reference to any old
+        # one first so we never hold two), anything handed back by an
+        # earlier call is then left alone rather than being overwritten
+        self._fnu = None
+        self._fnu = np.empty(self._lnu.shape, dtype=fnu_dtype)
+
         # Get the conversion factor from luminosity to flux at 10 pc
         conversion = get_attr_unit_conversion(
             self.__class__.__dict__["lnu"].unit,
@@ -1358,7 +1363,7 @@ class Sed:
             1.0,
             conversion,
             1,
-            ensure_array_buffer(self, "_fnu", self._lnu, dtype=fnu_dtype),
+            self._fnu,
             None,
             None,
             fnu_dtype,
@@ -1449,20 +1454,17 @@ class Sed:
         # The observer frame arrays are at z_obs (e.g. for resampling)
         self.redshift = z_obs
 
+        # Give the flux and the observer frame arrays fresh arrays (dropping
+        # our reference to any old flux first so we never hold two). Anything
+        # handed back by an earlier call, and any Sed sharing our observer
+        # frame arrays (e.g. the sum of this Sed and another), is then left
+        # alone rather than being overwritten.
         # NOTE: get_fnu0 shares the rest frame arrays, which compute_fnu
-        # would overwrite, so those need fresh buffers too.
-        if (
-            self._obslam is None
-            or self._obslam.shape != self._lam.shape
-            or np.shares_memory(self._obslam, self._lam)
-        ):
-            self._obslam = np.empty_like(self._lam)
-        if (
-            self._obsnu is None
-            or self._obsnu.shape != self._nu.shape
-            or np.shares_memory(self._obsnu, self._nu)
-        ):
-            self._obsnu = np.empty_like(self._nu)
+        # would otherwise overwrite.
+        self._fnu = None
+        self._fnu = np.empty(self._lnu.shape, dtype=fnu_dtype)
+        self._obslam = np.empty_like(self._lam)
+        self._obsnu = np.empty_like(self._nu)
 
         # Calculate the observed wavelength and frequency
         one_plus_z = 1.0 + z_obs
@@ -1487,7 +1489,7 @@ class Sed:
             one_plus_z,
             conversion,
             nthreads,
-            ensure_array_buffer(self, "_fnu", self._lnu, dtype=fnu_dtype),
+            self._fnu,
             self._obslam,
             self._obsnu,
             fnu_dtype,
@@ -1970,6 +1972,9 @@ class Sed:
         from synthesizer.emission_models.transformers.dust_attenuation import (
             AttenuationLaw,
         )
+        from synthesizer.emission_models.utils import (
+            check_per_particle_params,
+        )
 
         # Ensure we have a dust curve
         if dust_curve is None:
@@ -2014,6 +2019,14 @@ class Sed:
                     f"({tau_v.shape}, {self._lnu.shape})"
                 )
 
+        # Likewise dust curve parameters holding one value per particle need
+        # one row per particle
+        per_particle = check_per_particle_params(
+            dust_curve_kwargs,
+            self._lnu.shape[0] if self._lnu.ndim > 1 else None,
+            "the Sed",
+        )
+
         # Get the unit without making a copy
         units = get_quantity_unit(self, "lnu")
 
@@ -2030,6 +2043,11 @@ class Sed:
             and tau_v.shape[0] == self._lnu.shape[0]
             and type(dust_curve).get_transmission
             is AttenuationLaw.get_transmission
+            # NOTE: a dust curve parameter with one value per particle gives
+            # every particle its own curve, which the separable kernel can't
+            # take, so these fall back to the full (nparticles, nlam)
+            # transmission below (slower, and with more memory)
+            and len(per_particle) == 0
         ):
             # Ask the dust law for just the wavelength part of the attenuation
             # so the kernel can combine it with tau_v on the fly. The curve is
@@ -2101,6 +2119,7 @@ class Sed:
             self._lnu.ndim == 2
             and isinstance(transmission, np.ndarray)
             and transmission.ndim == 1
+            and mask is None
         ):
             # This is the wavelength-only case: every row sees the same vector,
             # so the last-axis multiply kernel is the natural fit.
@@ -2455,10 +2474,11 @@ class Sed:
                 minimum and maximum wavelength of the spectra.
 
         Returns:
-            fig (matplotlib.pyplot.figure):
-                The matplotlib figure object for the plot.
-            ax (matplotlib.axes):
-                The matplotlib axes object containing the plotted data.
+            tuple:
+                fig (matplotlib.pyplot.figure):
+                    The matplotlib figure object for the plot.
+                ax (matplotlib.axes):
+                    The matplotlib axes object containing the plotted data.
         """
         # First ensure we have a valid Sed object to work with
         if self.ndim != 2:
@@ -2713,10 +2733,11 @@ def plot_spectra(
             spectra. Defaults to "lnu".
 
     Returns:
-        fig (matplotlib.pyplot.figure):
-            The matplotlib figure object for the plot.
-        ax (matplotlib.axes):
-            The matplotlib axes object containing the plotted data.
+        tuple:
+            fig (matplotlib.pyplot.figure):
+                The matplotlib figure object for the plot.
+            ax (matplotlib.axes):
+                The matplotlib axes object containing the plotted data.
     """
     # Check we have been given a valid quantity_to_plot
     if quantity_to_plot not in (
