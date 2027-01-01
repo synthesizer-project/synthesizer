@@ -10,6 +10,8 @@ This module contains tests for all Grid functionality including:
 - Utility methods
 """
 
+import shutil
+
 import h5py
 import numpy as np
 import pytest
@@ -84,6 +86,60 @@ class TestGridInitialization:
         assert not grid.has_spectra
         assert len(grid.spectra) == 0
         assert grid.lam is None
+
+    def test_grid_with_ignore_spectra_wavelength_cuts(self, test_grid_name):
+        """Test wavelength cuts limit the lines of a grid without spectra."""
+        grid = Grid(test_grid_name, ignore_spectra=True)
+
+        # Cut in the rest frame and in the observer frame at z=1 (which are
+        # the same rest frame limits)
+        with pytest.warns(RuntimeWarning, match="lines are outside"):
+            rest_grid = grid.reduce_rest_frame_range(
+                4000 * angstrom, 7000 * angstrom
+            )
+        with pytest.warns(RuntimeWarning, match="lines are outside"):
+            obs_grid = grid.reduce_observed_range(
+                8000 * angstrom, 14000 * angstrom, 1.0
+            )
+
+        # Check only the lines inside the limits survived the cut
+        for reduced in (rest_grid, obs_grid):
+            assert 0 < reduced.nlines < grid.nlines
+            assert reduced.line_lams.min() >= 4000 * angstrom
+            assert reduced.line_lams.max() <= 7000 * angstrom
+            assert reduced.line_lums["nebular"].shape[-1] == reduced.nlines
+
+    @pytest.mark.parametrize("spectra_to_read", [["incident"], ["nebular"]])
+    def test_grid_with_partial_spectra_to_read(
+        self,
+        test_grid_name,
+        spectra_to_read,
+    ):
+        """Test a reprocessed grid loads with only some of its spectra.
+
+        Args:
+            test_grid_name (str):
+                The name of the test grid.
+            spectra_to_read (list of str):
+                The spectra to read from the grid.
+        """
+        grid = Grid(test_grid_name, spectra_to_read=spectra_to_read)
+
+        # Check we only hold what we asked for (the nebular continuum can't
+        # be derived without both nebular and linecont)
+        assert list(grid.spectra.keys()) == spectra_to_read
+
+    def test_grid_with_h5_extension(self, tmp_path, test_grid):
+        """Test a grid file ending in .h5 can be loaded."""
+        # Make a copy of the test grid with the short extension
+        shutil.copy(test_grid.grid_filename, tmp_path / "short_ext_grid.h5")
+
+        grid = Grid("short_ext_grid.h5", grid_dir=tmp_path)
+
+        # Check the extension was picked up and stripped off the name
+        assert grid.grid_ext == "h5"
+        assert grid.grid_name == "short_ext_grid"
+        assert grid.shape == test_grid.shape
 
     def test_lines_only_grid_without_continua(self, tmp_path, test_grid):
         """Test a grid with lines but no spectra or line continua loads."""
@@ -860,6 +916,20 @@ class TestGridReductionMethods:
         assert reduced_grid._extract_axes_values[
             extract_axis_name
         ].flags.c_contiguous
+
+    def test_reduce_axis_with_log10_axis_name(self, test_grid_name):
+        """Test reducing an axis by its log10 name keeps the linear values."""
+        grid = Grid(test_grid_name)
+
+        # Reduce the ages using limits in log10 space
+        reduced_grid = grid.reduce_axis(6, 7.5, "log10ages")
+
+        # Check the linear axis is still linear and the log10 flavour agrees
+        np.testing.assert_allclose(reduced_grid.ages.min(), 10**6 * yr)
+        np.testing.assert_allclose(reduced_grid.ages.max(), 10**7.5 * yr)
+        np.testing.assert_allclose(reduced_grid.log10ages.min(), 6)
+        np.testing.assert_allclose(reduced_grid.log10ages.max(), 7.5)
+        assert reduced_grid.shape[0] == len(reduced_grid.ages)
 
     def test_reduce_axis_invalid_args(self, test_grid_name):
         """Test reduce_axis with invalid arguments."""

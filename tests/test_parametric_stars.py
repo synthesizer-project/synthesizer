@@ -1507,6 +1507,18 @@ class TestSFHCDF:
             sfh.get_cdf(np.array([0.0, 15.0, 30.0])), 0.0
         )
 
+    def test_added_sfhs_do_not_depend_on_grouping(self):
+        """Adding three SFHs sums their SFRs however they are grouped."""
+        # Three unit SFR constants covering consecutive 10 Myr windows
+        a = SFH.Constant(max_age=1e7 * yr)
+        b = SFH.Constant(min_age=1e7 * yr, max_age=2e7 * yr)
+        c = SFH.Constant(min_age=2e7 * yr, max_age=3e7 * yr)
+        edges = np.array([0, 1e7, 2e7, 3e7])
+
+        # Each window should form the same mass in either grouping
+        for combined in ((a + b) + c, a + (b + c)):
+            np.testing.assert_allclose(combined.get_bin_masses(edges), 1e7)
+
     def test_empty_combined_sfh_forms_no_mass(self):
         """A CombinedSFH without components forms no mass."""
         edges = np.array([0, 1e7, 1e9, 1e10])

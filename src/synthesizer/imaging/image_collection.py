@@ -291,8 +291,7 @@ class ImageCollection(ImagingBase):
         out = ImageCollection(resolution=self.resolution, fov=self.fov)
         for f in self.imgs:
             if filter_code in f:
-                out.imgs[f.replace(filter_code + "/", "")] = self.imgs[f]
-                out.filter_codes.append(f)
+                out[f.replace(filter_code + "/", "")] = self.imgs[f]
 
         # if we have any images, return the new ImageCollection
         if len(out) > 0:
@@ -430,10 +429,8 @@ class ImageCollection(ImagingBase):
             fov=self.fov,
         )
 
-        # Get common filters
-        filters = set(list(self.imgs.keys())).intersection(
-            set(list(other_img.imgs.keys()))
-        )
+        # Get common filters (in the order they appear in self)
+        filters = [f for f in self.imgs if f in other_img.imgs]
 
         # Combine any common filters
         for f in filters:
