@@ -1663,7 +1663,18 @@ class Galaxy(BaseGalaxy):
                 A dictionary mapping each attached component name
                 (``"stars"``, ``"gas"``, ``"black_holes"``) to the line of
                 sight distances of its particles.
+
+        Raises:
+            InconsistentArguments:
+                If no cosmology is passed.
         """
+        # We can't get any distances without a cosmology
+        if cosmo is None:
+            raise exceptions.InconsistentArguments(
+                "Either cosmo or los_dists must be provided to compute "
+                "projected angular quantities."
+            )
+
         # The angular diameter distance is shared — it depends only on the
         # galaxy redshift
         ang_diam_dist = self.get_angular_diameter_distance(cosmo)
@@ -1682,17 +1693,19 @@ class Galaxy(BaseGalaxy):
             cent_coords = component.centered_coordinates
             dists = ang_diam_dist + cent_coords[:, 2]
 
-            # Keep track of the closest particle in the whole galaxy
-            comp_z_min = np.min(cent_coords[:, 2])
-            if z_min is None or comp_z_min < z_min:
-                z_min = comp_z_min
+            # Keep track of the closest particle in the whole galaxy (an
+            # empty component has no closest particle)
+            if component.nparticles > 0:
+                comp_z_min = np.min(cent_coords[:, 2])
+                if z_min is None or comp_z_min < z_min:
+                    z_min = comp_z_min
 
             los_dists[name] = dists
 
         # At redshift 0 shift so the closest particle sits at 10 pc (the
         # angular diameter distance is already 10 pc here). Every component
         # gets the same shift so they all stay at the same distance
-        if self.redshift == 0.0:
+        if self.redshift == 0.0 and z_min is not None:
             for dists in los_dists.values():
                 dists -= z_min
 
