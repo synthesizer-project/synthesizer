@@ -2,12 +2,15 @@
 
 import numpy as np
 import pytest
+from unyt import angstrom
 
 from synthesizer import exceptions
 from synthesizer.emission_models import (
     NebularEmission,
+    NebularLineEmission,
     TransmittedEmission,
 )
+from synthesizer.grid import Grid
 
 
 def test_nebular_emissions(test_grid, particle_stars_A):
@@ -164,3 +167,26 @@ def test_removed_lines_overrides_raise(
         random_particle_galaxy.stars.get_lines(
             ["H 1 6562.80A"], nebular_emission_model, tau_v_ism=0.3
         )
+
+
+def test_fesc_ly_alpha_masks_nothing_without_lyman_alpha():
+    """A grid not covering Lyman-alpha must have an empty Lyman-alpha mask."""
+    # Truncate the grid so it starts redward of Lyman-alpha
+    grid = Grid("test_grid", lam_lims=(6562 * angstrom, 9000 * angstrom))
+
+    # With no Lyman-alpha on the grid there is nothing for fesc_ly_alpha to
+    # act on (previously the elements at the grid edge were masked)
+    model = NebularLineEmission(grid, fesc_ly_alpha=0.0)
+    assert not np.any(model.lam_mask)
+
+
+def test_fesc_ly_alpha_masks_a_grid_starting_on_lyman_alpha():
+    """A grid whose first element is the Lyman-alpha one is still masked."""
+    # Truncate the grid so its first element is the Lyman-alpha pixel (which
+    # sits just redward of 1216 Angstrom on the test grid)
+    grid = Grid("test_grid", lam_lims=(1216 * angstrom, 9000 * angstrom))
+
+    # The line is on the grid, so it and its redward neighbour are masked
+    model = NebularLineEmission(grid, fesc_ly_alpha=0.0)
+    assert model.lam_mask[0] and model.lam_mask[1]
+    assert np.sum(model.lam_mask) == 2
