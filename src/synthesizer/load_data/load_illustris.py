@@ -121,7 +121,7 @@ def load_IllustrisTNG(
 
     # Perform stellar mass masking
     stellar_mass = output["SubhaloMassType"][:, 4]
-    subhalo_mask = (stellar_mass * 1e10) > stellar_mass_limit
+    subhalo_mask = (stellar_mass * 1e10 / h) > stellar_mass_limit
 
     subhalo_pos = output["SubhaloPos"][subhalo_mask]
 
@@ -133,6 +133,11 @@ def load_IllustrisTNG(
 
     galaxies = [None] * np.sum(subhalo_mask)
 
+    # Define the conversion of lengths from comoving kpc/h to kpc (the h
+    # always comes out, the scale factor only goes in if we want physical
+    # lengths)
+    length_conv = scale_factor / h if physical else 1.0 / h
+
     if verbose:
         print("Loading particle information...")
 
@@ -143,8 +148,8 @@ def load_IllustrisTNG(
         galaxies[i] = Galaxy(verbose=False)
         galaxies[i].redshift = redshift
 
-        if physical:
-            pos *= scale_factor
+        # Convert the subhalo position to kpc
+        pos *= length_conv
 
         # Save subhalo centre
         galaxies[i].centre = pos * kpc
@@ -187,10 +192,9 @@ def load_IllustrisTNG(
                 s_oxygen = None
                 s_hydrogen = None
 
-            # Convert comoving coordinates to physical kpc
-            if physical:
-                coods *= scale_factor
-                hsml *= scale_factor
+            # Convert comoving kpc/h to kpc
+            coods *= length_conv
+            hsml *= length_conv
 
             # convert formation times to ages
             cosmo = Planck15
@@ -262,11 +266,9 @@ def load_IllustrisTNG(
             g_masses = (g_masses * 1e10) / h
             star_forming = g_sfr > 0.0  # star forming gas particles
 
-            # Convert comoving coordinates to physical kpc
-            if physical:
-                coods *= scale_factor
-                g_coods *= scale_factor
-                g_hsml *= scale_factor
+            # Convert comoving kpc/h to kpc
+            g_coods *= length_conv
+            g_hsml *= length_conv
 
             galaxies[i].load_gas(
                 coordinates=(g_coods * kpc).astype(dtype),

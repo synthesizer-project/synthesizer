@@ -339,13 +339,14 @@ def load_CAMELS_IllustrisTNG(
     s_oxygen = _metals[:, 4]
     s_hydrogen = 1.0 - np.sum(_metals[:, 1:], axis=1)
 
-    # Convert comoving coordinates to physical kpc
-    if physical:
-        coods *= scale_factor
-        g_coods *= scale_factor
-        hsml *= scale_factor
-        g_hsml *= scale_factor
-        pos *= scale_factor
+    # Convert the lengths from comoving kpc/h to kpc (the h always comes
+    # out, the scale factor only goes in if we want physical lengths)
+    length_conv = scale_factor / h if physical else 1.0 / h
+    coods *= length_conv
+    g_coods *= length_conv
+    hsml *= length_conv
+    g_hsml *= length_conv
+    pos *= length_conv
 
     # convert formation times to ages
     cosmo = FlatLambdaCDM(H0=h * 100, Om0=Om0)
@@ -524,12 +525,13 @@ def load_CAMELS_Astrid(
         a[g_idx] for a in (star_forming, g_masses, g_metals, g_coods, g_hsml)
     )
 
-    # Convert comoving coordinates to physical kpc
-    if physical:
-        coods *= scale_factor
-        g_coods *= scale_factor
-        g_hsml *= scale_factor
-        pos *= scale_factor
+    # Convert the lengths from comoving kpc/h to kpc (the h always comes
+    # out, the scale factor only goes in if we want physical lengths)
+    length_conv = scale_factor / h if physical else 1.0 / h
+    coods *= length_conv
+    g_coods *= length_conv
+    g_hsml *= length_conv
+    pos *= length_conv
 
     # Cast all particle arrays to a common (user-controlled) dtype to avoid
     # mixed-precision errors in downstream kernels.
@@ -682,12 +684,13 @@ def load_CAMELS_Simba(
         a[g_idx] for a in (star_forming, g_masses, g_metals, g_coods, g_hsml)
     )
 
-    # Convert comoving coordinates to physical kpc
-    if physical:
-        coods *= scale_factor
-        g_coods *= scale_factor
-        g_hsml *= scale_factor
-        pos *= scale_factor
+    # Convert the lengths from comoving kpc/h to kpc (the h always comes
+    # out, the scale factor only goes in if we want physical lengths)
+    length_conv = scale_factor / h if physical else 1.0 / h
+    coods *= length_conv
+    g_coods *= length_conv
+    g_hsml *= length_conv
+    pos *= length_conv
 
     # Cast all particle arrays to a common (user-controlled) dtype to avoid
     # mixed-precision errors in downstream kernels.

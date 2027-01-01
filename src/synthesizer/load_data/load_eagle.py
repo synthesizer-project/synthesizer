@@ -198,6 +198,8 @@ def load_EAGLE(
         fileloc,
         tag,
         "/PartType4/Velocity",
+        noH=True,
+        physicalUnits=True,
         numThreads=numThreads,
         verbose=verbose,
     )[ok]
