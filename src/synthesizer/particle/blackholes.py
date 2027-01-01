@@ -59,6 +59,18 @@ class BlackHoles(Particles, BlackholesComponent):
     # Define quantities
     smoothing_lengths = Quantity("spatial")
 
+    # The singular black hole attributes and the plural names they also have
+    _plural_names = (
+        ("mass", "masses"),
+        ("accretion_rate", "accretion_rates"),
+        ("metallicity", "metallicities"),
+        ("spin", "spins"),
+        ("inclination", "inclinations"),
+        ("bolometric_luminosity", "bolometric_luminosities"),
+        ("accretion_rate_eddington", "accretion_rates_eddington"),
+        ("epsilon", "epsilons"),
+    )
+
     @accepts(
         masses=Msun.in_base("galactic"),
         accretion_rates=Msun.in_base("galactic") / yr,
@@ -222,16 +234,7 @@ class BlackHoles(Particles, BlackholesComponent):
 
         # Make pointers to the singular black hole attributes for consistency
         # in the backend
-        for singular, plural in [
-            ("mass", "masses"),
-            ("accretion_rate", "accretion_rates"),
-            ("metallicity", "metallicities"),
-            ("spin", "spins"),
-            ("inclination", "inclinations"),
-            ("bolometric_luminosity", "bolometric_luminosities"),
-            ("accretion_rate_eddington", "accretion_rates_eddington"),
-            ("epsilon", "epsilons"),
-        ]:
+        for singular, plural in self._plural_names:
             setattr(self, plural, getattr(self, singular))
 
         # blue_bump_temperature is an optional kwarg, so link the singular

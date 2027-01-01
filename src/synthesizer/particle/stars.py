@@ -30,7 +30,7 @@ from synthesizer import exceptions
 from synthesizer.components.stellar import StarsComponent
 from synthesizer.grid import Grid
 from synthesizer.parametric import SFH
-from synthesizer.parametric import Stars as Para_Stars
+from synthesizer.parametric.stars import Stars as Para_Stars
 from synthesizer.particle.particles import Particles
 from synthesizer.particle.resample_utils import (
     _sample_1d_histogram,

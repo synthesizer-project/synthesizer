@@ -14,4 +14,5 @@ from synthesizer.parametric.morphology import (
     Sersic2D,
     Sersic2DAnnuli,
 )
+from synthesizer.parametric.population import GalaxyPopulation
 from synthesizer.parametric.stars import Stars
