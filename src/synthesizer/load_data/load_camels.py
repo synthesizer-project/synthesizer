@@ -30,8 +30,30 @@ from synthesizer.load_data.utils import (
     get_subfind_particle_indices,
     lookup_age,
 )
+from synthesizer.synth_warnings import warn
 
 from ..particle.galaxy import Galaxy
+
+
+def _read_part_ids(hf, ptype):
+    """Read the IDs of the snapshot particles of a type, if they are stored.
+
+    Args:
+        hf (h5py.File):
+            The open snapshot file.
+        ptype (int):
+            The particle type.
+
+    Returns:
+        part_ids (np.ndarray of int):
+            IDs of the snapshot particles of this type, or None if the
+            snapshot doesn't store them.
+    """
+    # Not every snapshot keeps the IDs (without them we have to assume the
+    # snapshot is group ordered)
+    if "ParticleIDs" not in hf[f"PartType{ptype}"]:
+        return None
+    return hf[f"PartType{ptype}/ParticleIDs"][:]
 
 
 def _subfind_members(group_file, ptype, part_ids):
@@ -43,14 +65,39 @@ def _subfind_members(group_file, ptype, part_ids):
         ptype (int):
             The particle type.
         part_ids (np.ndarray of int):
-            IDs of the snapshot particles of this type.
+            IDs of the snapshot particles of this type, or None if the
+            snapshot doesn't store them.
 
     Returns:
-        indices (np.ndarray of int):
+        indices (np.ndarray of int or slice):
             Snapshot indices of the bound particles, in subhalo order.
     """
     with h5py.File(group_file, "r") as hf:
-        has_ids = "IDs" in hf and "ID" in hf["IDs"]
+        # Do we have the group information? If not (e.g. a catalogue cut
+        # down to just the subhaloes) all we can do is assume the snapshot
+        # holds the subhalo particles one after another
+        if "Group" not in hf:
+            warn(
+                "The Subfind catalogue has no group information, so the "
+                "subhalo particles are assumed to be the first ones in the "
+                "snapshot, one subhalo after another. Are you sure the "
+                "snapshot is ordered like this?"
+            )
+            return slice(0, int(hf["Subhalo/SubhaloLenType"][:, ptype].sum()))
+
+        # We can only match on IDs if both the catalogue and the snapshot
+        # have them, otherwise the snapshot is assumed to be group ordered
+        has_ids = part_ids is not None and "IDs" in hf and "ID" in hf["IDs"]
+
+        # Without the IDs we can't check the ordering, so let the user know
+        # what we are assuming
+        if not has_ids:
+            warn(
+                "Particle IDs are missing from the snapshot or the Subfind "
+                "catalogue, so the snapshot is assumed to be group ordered. "
+                "If it isn't (e.g. CAMELS Simba or Astrid) the subhaloes "
+                "will be given the wrong particles."
+            )
         return get_subfind_particle_indices(
             hf["Subhalo/SubhaloLenType"][:],
             hf["Group/GroupLenType"][:],
@@ -227,7 +274,7 @@ def load_CAMELS_IllustrisTNG(
         h = hf["Header"].attrs["HubbleParam"]
         Om0 = hf["Header"].attrs["Omega0"]
 
-        star_ids = hf["PartType4/ParticleIDs"][:]
+        star_ids = _read_part_ids(hf, 4)
         form_time = hf["PartType4/GFM_StellarFormationTime"][:]
         coods = hf["PartType4/Coordinates"][:]  # kpc (comoving)
         masses = hf["PartType4/Masses"][:]
@@ -236,7 +283,7 @@ def load_CAMELS_IllustrisTNG(
         metallicity = hf["PartType4/GFM_Metallicity"][:]
         hsml = hf["PartType4/SubfindHsml"][:]
 
-        gas_ids = hf["PartType0/ParticleIDs"][:]
+        gas_ids = _read_part_ids(hf, 0)
         g_sfr = hf["PartType0/StarFormationRate"][:]
         g_masses = hf["PartType0/Masses"][:]
         g_metals = hf["PartType0/GFM_Metallicity"][:]
@@ -411,7 +458,7 @@ def load_CAMELS_Astrid(
         h = hf["Header"].attrs["HubbleParam"][0]
         Om0 = hf["Header"].attrs["Omega0"][0]
 
-        star_ids = hf["PartType4/ParticleIDs"][:]
+        star_ids = _read_part_ids(hf, 4)
         form_time = hf["PartType4/GFM_StellarFormationTime"][:]
         coods = hf["PartType4/Coordinates"][:]  # kpc (comoving)
         masses = hf["PartType4/Masses"][:]
@@ -422,7 +469,7 @@ def load_CAMELS_Astrid(
         _metals = hf["PartType4/GFM_Metals"][:]
         metallicity = hf["PartType4/GFM_Metallicity"][:]
 
-        gas_ids = hf["PartType0/ParticleIDs"][:]
+        gas_ids = _read_part_ids(hf, 0)
         g_sfr = hf["PartType0/StarFormationRate"][:]
         g_masses = hf["PartType0/Masses"][:]
         g_metals = hf["PartType0/GFM_Metallicity"][:]
@@ -570,7 +617,7 @@ def load_CAMELS_Simba(
         h = hf["Header"].attrs["HubbleParam"]
         Om0 = hf["Header"].attrs["Omega0"]
 
-        star_ids = hf["PartType4/ParticleIDs"][:]
+        star_ids = _read_part_ids(hf, 4)
         form_time = hf["PartType4/StellarFormationTime"][:]
         coods = hf["PartType4/Coordinates"][:]  # kpc (comoving)
         masses = hf["PartType4/Masses"][:]
@@ -579,7 +626,7 @@ def load_CAMELS_Simba(
         )  # * hf['Header'].attrs['MassTable'][1]
         _metals = hf["PartType4/Metallicity"][:]
 
-        gas_ids = hf["PartType0/ParticleIDs"][:]
+        gas_ids = _read_part_ids(hf, 0)
         g_sfr = hf["PartType0/StarFormationRate"][:]
         g_masses = hf["PartType0/Masses"][:]
         g_metals = hf["PartType0/Metallicity"][:][:, 0]
@@ -772,7 +819,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
 
     with h5py.File(f"{_dir}/{snap_name}", "r") as hf:
         # Load star particle information
-        star_ids = hf["PartType4/ParticleIDs"][:]
+        star_ids = _read_part_ids(hf, 4)
         form_time = hf["PartType4/BirthScaleFactors"][:]
         coods = hf["PartType4/Coordinates"][:]
         masses = hf["PartType4/Masses"][:]
@@ -782,7 +829,7 @@ def load_CAMELS_SwiftEAGLE_subfind(
         hsml = hf["PartType4/SmoothingLengths"][:]
 
         # Load gas particle information
-        gas_ids = hf["PartType0/ParticleIDs"][:]
+        gas_ids = _read_part_ids(hf, 0)
         g_sfr = hf["PartType0/StarFormationRates"][:]
         g_masses = hf["PartType0/Masses"][:]
         g_metals = hf["PartType0/SmoothedMetalMassFractions"][:]
