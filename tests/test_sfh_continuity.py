@@ -33,6 +33,17 @@ def test_continuity_flex_rejects_out_of_range_ratios():
         SFH.ContinuityFlex(logsfr_ratio_young=-12.0)
 
 
+def test_continuity_psb_prior_default_scale():
+    """The ContinuityPSB prior should default to a scale of 0.3."""
+    # The default draw should match one asking for the documented scale
+    np.testing.assert_array_equal(
+        SFH.ContinuityPSB.init_from_prior(random_seed=42).masses,
+        SFH.ContinuityPSB.init_from_prior(
+            student_t_scale=0.3, random_seed=42
+        ).masses,
+    )
+
+
 @pytest.mark.parametrize(
     "draw",
     [

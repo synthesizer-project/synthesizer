@@ -553,6 +553,52 @@ class TestSpectralCube:
         np.testing.assert_allclose(getattr(cube.sed, frame_lam), cube.lam)
         assert np.sum(cube.arr) > 0
 
+    def test_add_keeps_units(self):
+        """Test added cubes keep their units so they can be added again."""
+        from synthesizer.emissions.sed import Sed
+
+        # Make three identical cubes from a single particle
+        lam = np.linspace(5000, 6000, 10) * angstrom
+        sed = Sed(lam=lam, lnu=np.ones((1, 10)) * erg / s / Hz)
+        coords = unyt_array([[0.0, 0.0, 0.0]], kpc)
+        cubes = []
+        for _ in range(3):
+            cube = SpectralCube(resolution=0.2 * kpc, fov=1.0 * kpc, lam=lam)
+            cube.generate_data_cube_hist(sed, coords)
+            cubes.append(cube)
+
+        # Chain the addition (the second one needs the units of the first)
+        total = cubes[0] + cubes[1] + cubes[2]
+
+        # The sum should have the units of its inputs
+        assert total.units == cubes[0].units
+        assert total.data_cube.units == cubes[0].data_cube.units
+        np.testing.assert_allclose(total.arr.sum(), 3 * cubes[0].arr.sum())
+
+    @pytest.mark.parametrize("npix, factor", [(11, 0.5), (10, 1.5)])
+    def test_resample_conserves_flux(self, npix, factor):
+        """Test interpolated cube resampling conserves flux.
+
+        Args:
+            npix (int):
+                The number of pixels along each spatial axis of the cube.
+            factor (float):
+                The resampling factor.
+        """
+        # Make a uniform cube
+        cube = SpectralCube(
+            resolution=0.1 * kpc,
+            fov=0.1 * npix * kpc,
+            lam=np.linspace(5000, 6000, 4) * angstrom,
+        )
+        cube.arr = np.ones((npix, npix, 4), dtype=float)
+
+        # Resample it through the interpolated branches
+        cube.resample(factor)
+
+        # We should have exactly what we started with
+        np.testing.assert_allclose(cube.arr.sum(), npix**2 * 4)
+
     def test_get_data_cube_hist_delegates(self, basic_cube):
         """Histogram cube compatibility wrapper should still generate."""
         from synthesizer.emissions.sed import Sed

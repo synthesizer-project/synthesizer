@@ -453,8 +453,7 @@ class Grid:
         self.grid_dir = grid_dir
 
         # Have we been passed an extension?
-        grid_name_split = grid_name.split(".")[-1]
-        ext = grid_name_split[-1]
+        ext = grid_name.split(".")[-1]
         if ext == "hdf5" or ext == "h5":
             self.grid_ext = ext
 
@@ -675,8 +674,13 @@ class Grid:
                 )
 
         # If a full cloudy grid is available calculate some
-        # other spectra for convenience.
-        if self.reprocessed is True:
+        # other spectra for convenience (we can only do this if both of the
+        # spectra we need were actually read).
+        if (
+            self.reprocessed is True
+            and "nebular" in self.spectra
+            and "linecont" in self.spectra
+        ):
             # The nebular continuum is the nebular emission with the line
             # contribution removed
             self.spectra["nebular_continuum"] = (
@@ -1234,18 +1238,34 @@ class Grid:
         """Return the number of lines in the grid."""
         return len(self.available_lines)
 
-    def _remove_lines_outside_lam(self):
-        """Remove lines outside the wavelength range of the grid."""
+    def _remove_lines_outside_lam(self, lam_min=None, lam_max=None):
+        """Remove lines outside the wavelength range of the grid.
+
+        Args:
+            lam_min (unyt_quantity):
+                The minimum wavelength to keep lines above. Default is None,
+                in which case the wavelength range of the grid is used.
+            lam_max (unyt_quantity):
+                The maximum wavelength to keep lines below. Default is None,
+                in which case the wavelength range of the grid is used.
+        """
         if (
             self.lines_available
             and hasattr(self, "line_lams")
             and self.line_lams is not None
         ):
-            # Both are wavelength Quantities so share the internal units
-            line_lams = self._line_lams
-            lines_to_keep = np.where(
-                (line_lams >= self._lam[0]) & (line_lams <= self._lam[-1])
-            )[0]
+            # Have we been handed the limits? (a grid without spectra has no
+            # wavelength range of its own to cut to)
+            if lam_min is not None:
+                lines_to_keep = np.where(
+                    (self.line_lams >= lam_min) & (self.line_lams <= lam_max)
+                )[0]
+            else:
+                # Both are wavelength Quantities so share the internal units
+                line_lams = self._line_lams
+                lines_to_keep = np.where(
+                    (line_lams >= self._lam[0]) & (line_lams <= self._lam[-1])
+                )[0]
 
             if len(lines_to_keep) < len(self.line_lams):
                 warn(
@@ -1298,6 +1318,12 @@ class Grid:
             raise exceptions.InconsistentArguments(
                 "lam_min must be less than lam_max"
             )
+
+        # Without spectra there is no wavelength array to cut, so we only
+        # have the lines to limit
+        if grid.lam is None:
+            grid._remove_lines_outside_lam(lam_min, lam_max)
+            return None if inplace else grid
 
         # Find the indices of the wavelength limits
         min_index = grid.get_nearest_index(lam_min, grid.lam)
@@ -1359,6 +1385,12 @@ class Grid:
         # Convert to rest frame
         rest_lam_min = lam_min / (1 + redshift)
         rest_lam_max = lam_max / (1 + redshift)
+
+        # Without spectra there is no wavelength array to cut, so we only
+        # have the lines to limit
+        if grid.lam is None:
+            grid._remove_lines_outside_lam(rest_lam_min, rest_lam_max)
+            return None if inplace else grid
 
         # Find the indices of the wavelength limits
         min_index = grid.get_nearest_index(rest_lam_min, grid.lam)
@@ -1683,13 +1715,11 @@ class Grid:
         _axis_name = grid.axes[axis_index]
         _extract_axis_name = grid._extract_axes[axis_index]
 
-        # Limit the axis values
-        setattr(
-            grid,
-            _axis_name,
-            axis_values[low_index:high_index],
-        )
-        grid._axes_values[_axis_name] = getattr(grid, _axis_name)
+        # Limit the axis values (slicing the stored linear values, what we
+        # were asked for may have been the log10 or unitless flavour)
+        grid._axes_values[_axis_name] = grid._axes_values[_axis_name][
+            low_index:high_index
+        ]
         grid._extract_axes_values[_extract_axis_name] = (
             grid._extract_axes_values[_extract_axis_name][low_index:high_index]
         )

@@ -603,10 +603,11 @@ class LineCollection:
                 The id/s of the line/ratio/diagram. If a string contains a
                 comma separated list of line_ids a composite line will be
                 returned containing the sum of the luminosities and the mean
-                of the wavelengths. If a list of line_ids is provided a subset
-                of lines will be returned. If a single line_id is passed a
-                single line will be returned. If a ratio_id or diagram_id is
-                passed the result of the ratio or diagram will be returned.
+                of the wavelengths and continua. If a list of line_ids is
+                provided a subset of lines will be returned. If a single
+                line_id is passed a single line will be returned. If a
+                ratio_id or diagram_id is passed the result of the ratio or
+                diagram will be returned.
 
         Returns:
             line (Line)
@@ -759,7 +760,8 @@ class LineCollection:
                     new_obslam += self.obslam[self.line2index[li]]
 
             # Create the new line (converting the wavelength to the mean of the
-            # individual lines)
+            # individual lines, and likewise the continuum since it's a density
+            # underlying all the lines not something each of them adds to)
             new_line = LineCollection(
                 line_ids=[line_id],
                 lam=unyt_array(
@@ -769,18 +771,20 @@ class LineCollection:
                     [new_lum], get_quantity_unit(self, "luminosity")
                 ),
                 cont=unyt_array(
-                    [new_cont], get_quantity_unit(self, "continuum")
+                    [new_cont / len(line_ids)],
+                    get_quantity_unit(self, "continuum"),
                 ),
             )
 
             # Copy over the flux and observed wavelength if they exist
-            # (converting the wavelength to the mean of the individual lines)
+            # (converting the wavelength and continuum to the mean of the
+            # individual lines)
             if self.flux is not None:
                 new_line.flux = unyt_array(
                     [new_flux], get_quantity_unit(self, "flux")
                 )
                 new_line.continuum_flux = unyt_array(
-                    [new_obs_cont],
+                    [new_obs_cont / len(line_ids)],
                     get_quantity_unit(self, "continuum_flux"),
                 )
                 new_line.obslam = unyt_array(
@@ -1069,7 +1073,9 @@ class LineCollection:
             luminosity_distance = get_luminosity_distance(cosmo, z).to("cm")
 
         # Compute flux and observed continuum in one threaded pass, folding
-        # the unit conversion into the scale factors
+        # the unit conversion into the scale factors (the continuum is a
+        # density per unit frequency, so like Sed.get_fnu it picks up a
+        # factor of 1 + z that the integrated line flux doesn't)
         area = (4 * np.pi * luminosity_distance**2).to_value("cm**2")
         nspec = self._luminosity.shape[0]
         self.flux, self.continuum_flux = scale_line_arrays(
@@ -1090,6 +1096,7 @@ class LineCollection:
                     get_quantity_unit(self, "continuum"),
                     get_quantity_unit(self, "continuum_flux") * cm**2,
                 )
+                * (1 + z)
                 / area,
                 dtype=self._continuum.dtype,
             ),
@@ -1808,6 +1815,10 @@ class LineCollection:
 
         # Convert the wavelengths into the means
         blended_line_lams /= blended_lines_counts
+
+        # Same for the continua, they are a density underlying all the lines
+        # in a bin so summing them would count the continuum once per line
+        blended_line_conts /= blended_lines_counts
 
         return LineCollection(
             line_ids=blended_line_ids,

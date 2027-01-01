@@ -13,7 +13,11 @@ from synthesizer.emission_models import (
     StellarEmissionModel,
     TransmittedEmission,
 )
-from synthesizer.emission_models.attenuation import Calzetti2000, PowerLaw
+from synthesizer.emission_models.attenuation import (
+    Calzetti2000,
+    Inoue14,
+    PowerLaw,
+)
 from synthesizer.emission_models.generators.dust.greybody import Greybody
 
 
@@ -259,3 +263,40 @@ def test_per_particle_fraction_needs_per_particle_emission(
         random_part_stars.nparticles,
         test_grid.nlam,
     )
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("dust_curve", "igm"),
+        ("dust_curve", "transformer"),
+        ("igm", "transformer"),
+    ],
+)
+def test_multiple_transformer_arguments_raise(test_grid, first, second):
+    """A model can't be given more than one of the transformer arguments.
+
+    dust_curve and igm are aliases for transformer, so passing two of them
+    would silently drop one. It must raise instead.
+
+    Args:
+        test_grid (Grid):
+            The test grid fixture.
+        first (str):
+            The argument to pass the dust curve to.
+        second (str):
+            The argument to pass the IGM model to.
+    """
+    # We need something to apply the transformers to
+    incident = StellarEmissionModel(
+        label="incident",
+        grid=test_grid,
+        extract="incident",
+    )
+
+    # Passing two transformers to a single model should raise
+    kwargs = {first: PowerLaw(slope=-1.0), second: Inoue14()}
+    with pytest.raises(
+        exceptions.InconsistentArguments, match="more than one"
+    ):
+        StellarEmissionModel(label="attenuated", apply_to=incident, **kwargs)

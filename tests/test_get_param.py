@@ -190,6 +190,22 @@ class TestGetParamDefaults:
         result = get_param("test_param", model, None, None, default=999.0)
         assert result == 10.0
 
+    def test_get_param_missing_returns_default(self):
+        """Test that a missing parameter returns the default we passed."""
+        # Nothing holds this parameter so we should get the default back
+        model = MockModel()
+        emitter = MockEmitter()
+        assert get_param("missing", model, None, emitter, default=7.0) == 7.0
+
+        # None is a valid default too
+        assert get_param("missing", model, None, emitter, default=None) is None
+
+        # The default is for the logged parameter, it must not be logged
+        # or attached to the emitter
+        result = get_param("log10missing", model, None, emitter, default=7.0)
+        assert result == 7.0
+        assert not hasattr(emitter, "log10missing")
+
 
 class TestGetParamStringIndirection:
     """Test string value indirection in get_param."""
@@ -1089,6 +1105,15 @@ class TestStringAliasMaskThreshold:
         model = IncidentEmission(grid=test_grid, label="incident_bad_thresh")
         with pytest.raises(exceptions.MissingUnits):
             model.add_mask(attr="ages", op=">", thresh=1.0)
+
+    def test_add_mask_accepts_not_equal(self, test_grid):
+        """Test that add_mask accepts "!=" like the constructor does."""
+        from synthesizer.emission_models import IncidentEmission
+
+        # The documented "!=" operation should not raise
+        model = IncidentEmission(grid=test_grid, label="incident_not_equal")
+        model.add_mask(attr="ages", op="!=", thresh=1.0 * unyt.Myr)
+        assert model.masks[-1]["op"] == "!="
 
 
 class TestCacheModelParamsWithDifferentGenerators:

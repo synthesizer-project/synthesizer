@@ -147,6 +147,7 @@ def load_Simba(
             / h
         )
         g_hsml = hf["PartType0/SmoothingLength"][:][gas_particle_indices]
+        g_hsml *= scale_factor / h
         g_dustmass = hf["PartType0/Dust_Masses"][:][gas_particle_indices]
         g_h2fraction = hf["PartType0/FractionH2"][:][gas_particle_indices]
 
@@ -365,6 +366,7 @@ def load_Simba_slab(
             )
             g_coods = gas_coords[gas_mask]
             g_hsml = hf["PartType0/SmoothingLength"][:][gas_mask]
+            g_hsml *= scale_factor / h  # Convert to physical kpc
             g_dustmass = hf["PartType0/Dust_Masses"][:][gas_mask]
             g_h2fraction = hf["PartType0/FractionH2"][:][gas_mask]
             g_internalenergy = hf["PartType0/InternalEnergy"][:][gas_mask]

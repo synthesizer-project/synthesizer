@@ -18,7 +18,7 @@ from unyt import (
     yr,
 )
 
-from synthesizer.conversions import standard_to_vacuum
+from synthesizer.conversions import flux_to_luminosity, standard_to_vacuum
 from synthesizer.emission_models import IncidentEmission
 from synthesizer.emission_models.attenuation import PowerLaw
 from synthesizer.emission_models.transformers.dust_attenuation import (
@@ -1795,3 +1795,91 @@ def test_blending_and_sed_of_integer_lines():
     sed = lines.create_sed(np.linspace(5000.0, 6000.0, 101) * angstrom)
     assert sed._lnu.dtype == np.float64
     assert np.any(sed._lnu > 0)
+
+
+def _doublet_collection():
+    """Build an [OIII] doublet sitting on a flat continuum.
+
+    Returns:
+        LineCollection:
+            The two [OIII] lines with a continuum of 1e28 erg/s/Hz under
+            each of them.
+    """
+    return LineCollection(
+        line_ids=["O 3 4958.91A", "O 3 5006.84A"],
+        lam=np.array([4958.91, 5006.84]) * angstrom,
+        lum=np.array([1e40, 3e40]) * erg / s,
+        cont=np.array([1e28, 1e28]) * erg / s / Hz,
+    )
+
+
+def test_get_flux_continuum_includes_redshift_factor():
+    """The observed continuum is L_nu (1 + z) / (4 pi D_L^2).
+
+    The continuum is a density per unit frequency, so unlike the integrated
+    line flux it picks up a factor of 1 + z (as Sed.get_fnu applies).
+    """
+    lines = _doublet_collection()
+    z = 5.0
+    lines.get_flux(cosmo, z)
+
+    # Work out the area of the sphere the light is spread over by hand
+    lum_dist = cosmo.luminosity_distance(z).to("cm").value
+    area = 4 * np.pi * lum_dist**2
+
+    # The line flux has no redshift factor but the continuum does
+    np.testing.assert_allclose(
+        lines.flux.to_value(erg / s / cm**2),
+        np.array([1e40, 3e40]) / area,
+    )
+    np.testing.assert_allclose(
+        lines.continuum_flux.to_value(erg / s / cm**2 / Hz),
+        1e28 * (1 + z) / area,
+    )
+
+
+def test_flux_to_luminosity_inverts_get_flux():
+    """An integrated flux converts back to the luminosity it came from.
+
+    L = 4 pi D_L^2 F for an integrated flux, with no factor of 1 + z.
+    """
+    lines = _doublet_collection()
+    flux = lines.get_flux(cosmo, 5.0)
+
+    # Converting the flux back should give us the luminosities we put in
+    np.testing.assert_allclose(
+        flux_to_luminosity(flux, cosmo, 5.0).to_value(erg / s),
+        [1e40, 3e40],
+    )
+
+
+def test_composite_and_blended_lines_average_the_continuum():
+    """Combining lines sums the luminosities but averages the continua.
+
+    The continuum is a density underlying every line, so a doublet on a flat
+    continuum must keep that continuum rather than doubling it.
+    """
+    lines = _doublet_collection()
+    lines.get_flux(cosmo, 5.0)
+    cont_flux = lines.continuum_flux.value[0]
+
+    # The composite line keeps the continuum (rest and observed) and so its
+    # equivalent width is the summed luminosity over that continuum
+    doublet = lines["O 3 4958.91A, O 3 5006.84A"]
+    np.testing.assert_allclose(doublet.luminosity.to_value(erg / s), [4e40])
+    np.testing.assert_allclose(
+        doublet.continuum.to_value(erg / s / Hz), [1e28]
+    )
+    np.testing.assert_allclose(doublet.continuum_flux.value, [cont_flux])
+    lam_mean = 0.5 * (4958.91 + 5006.84)
+    np.testing.assert_allclose(
+        doublet.equivalent_width.to_value(angstrom),
+        [4e40 / (1e28 * c.to_value(angstrom / s) / lam_mean**2)],
+    )
+
+    # Blending the lines into a single bin does the same
+    blended = lines.get_blended_lines(np.array([4900.0, 5100.0]) * angstrom)
+    np.testing.assert_allclose(blended.luminosity.to_value(erg / s), [4e40])
+    np.testing.assert_allclose(
+        blended.continuum.to_value(erg / s / Hz), [1e28]
+    )
