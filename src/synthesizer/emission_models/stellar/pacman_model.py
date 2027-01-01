@@ -17,7 +17,7 @@ splits the emission into a young and old population.
 
 The Charlot & Fall (2000) model if a special of the BimodalPacmanEmission
 model and is also included. This model is identical to the
-BimodalPacmanEmission model but with a fixed age pivot of 10^7 Myr and no
+BimodalPacmanEmission model but with a fixed age pivot of 10^7 yr and no
 escaped emission.
 
 Example::
@@ -35,17 +35,17 @@ Example::
     dust_curve_ism = PowerLaw(...)
     dust_curve_birth = PowerLaw(...)
     age_pivot = 7 * dimensionless
-    dust_emission_ism = BlackBody(...)
-    dust_emission_birth = GreyBody(...)
+    dust_emission_ism = Blackbody(...)
+    dust_emission_birth = Greybody(...)
     model = CharlotFall2000(
         grid,
         tau_v_ism,
         tau_v_birth,
-        dust_curve_ism,
-        dust_curve_birth,
-        age_pivot,
-        dust_emission_ism,
-        dust_emission_birth,
+        age_pivot=age_pivot,
+        dust_curve_ism=dust_curve_ism,
+        dust_curve_birth=dust_curve_birth,
+        dust_emission_ism=dust_emission_ism,
+        dust_emission_birth=dust_emission_birth,
     )
 """
 

@@ -299,6 +299,25 @@ class TestBlackbodyGenerator:
             bol_z2 >= bol_z0
         )  # Allow for equal in case of numerical precision
 
+    def test_blackbody_cmb_heating_uses_zero_emissivity_index(self):
+        """Test Blackbody CMB heating uses an emissivity index of 0."""
+        # Get the da Cunha+13 heating for an emissivity index of 0 at high
+        # redshift, where the CMB matters
+        expected_factor, _ = get_cmb_heating_factor(20 * K, 0.0, 10.0)
+
+        # How much brighter does the heated blackbody get?
+        bb = Blackbody(temperature=20 * K, do_cmb_heating=True)
+        lam = np.logspace(3, 8, 2000) * angstrom
+        heated = bb.get_spectra(lam, redshift=10.0).bolometric_luminosity
+        unheated = bb.get_spectra(lam, redshift=0.0).bolometric_luminosity
+
+        # The boost must be the one for an index of 0 (6.08, not the 8.63
+        # an index of 1 gives)
+        np.testing.assert_allclose(
+            float(heated / unheated), expected_factor, rtol=1e-3
+        )
+        np.testing.assert_allclose(expected_factor, 6.08, rtol=1e-3)
+
     def test_blackbody_temperature_extraction(
         self, dust_wavelengths, mock_model, mock_emissions
     ):
@@ -1602,9 +1621,9 @@ class TestGeneratorOverridesEmitter:
 
         Comparing outputs can't isolate this, since the emissivity also
         enters the spectral shape, so record what apply_cmb_heating receives.
-        Blackbody always heats with an emissivity of 1.
+        Blackbody always heats with an emissivity index of 0.
         """
-        expected = params.get("emissivity", 1.0)
+        expected = params.get("emissivity", 0.0)
         for gen, emitter in (
             # Emissivity only on the emitter
             (
@@ -2021,6 +2040,42 @@ def test_draineli07_resampled_grid_cached(draineli07_grid, dust_wavelengths):
     assert dl07._get_resampled_grid(dust_wavelengths) is first
     assert dl07._get_resampled_grid(dl07.grid.lam) is dl07.grid
     assert dl07.grid.nlam == 100
+
+
+def test_draineli07_line_continuum_matches_spectrum(
+    draineli07_grid, mock_emitter, mock_model, mock_emissions
+):
+    """The continuum at each line is the spectrum at that wavelength."""
+    dl07 = DraineLi07(
+        grid_name=draineli07_grid.name,
+        grid_dir=draineli07_grid.parent,
+        scaler="scaler",
+        gamma=0.1,
+        umin=1.0,
+        alpha=2.0,
+    )
+
+    # Get the spectrum on the native wavelengths and read it off at some
+    # unevenly spaced lines
+    sed = dl07._generate_spectra(
+        dl07.grid.lam, mock_emitter, mock_model, mock_emissions
+    )
+    line_lams = np.array([2.59e5, 1.58e6, 2.05e6, 3.71e6]) * angstrom
+    expected = np.interp(line_lams.value, dl07.grid.lam.value, sed.lnu.value)
+
+    # The continuum must not depend on the order the lines are requested in
+    for order in (slice(None), slice(None, None, -1)):
+        lines = dl07._generate_lines(
+            line_ids=list(np.array(["a", "b", "c", "d"])[order]),
+            line_lams=line_lams[order],
+            emitter=mock_emitter,
+            model=mock_model,
+            emissions=mock_emissions,
+            spectra=mock_emissions,
+        )
+        np.testing.assert_allclose(
+            lines.continuum.value, expected[order], rtol=1e-6
+        )
 
 
 def test_draineli07_magdis_only_without_gamma_or_umin(draineli07_grid):

@@ -156,11 +156,14 @@ class LOSStellarEmission(EmissionModel):
             combine=[young_nebular, old_nebular],
         )
 
-        # Define the transmitted models
+        # Define the transmitted models (this model has no escaped emission,
+        # so we fix fesc to 0 to stop an escape fraction on the stars removing
+        # light that is never added back to the total)
         young_transmitted = TransmittedEmission(
             grid=grid,
             label="young_transmitted",
             incident=young_incident,
+            fesc=0.0,
             mask_attr="ages",
             mask_op="<=",
             mask_thresh=young_upper_limit,
@@ -169,6 +172,7 @@ class LOSStellarEmission(EmissionModel):
             grid=grid,
             label="old_transmitted",
             incident=old_incident,
+            fesc=0.0,
             mask_attr="ages",
             mask_op=">",
             mask_thresh=young_upper_limit,

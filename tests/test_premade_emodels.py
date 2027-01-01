@@ -2,12 +2,13 @@
 
 import numpy as np
 import pytest
-from unyt import K, km, s
+from unyt import K, km, s, unyt_array, yr
 
 from synthesizer import exceptions
 from synthesizer.emission_models import (
     BimodalPacmanEmission,
     CharlotFall2000,
+    LOSStellarEmission,
     NebularEmission,
     PacmanEmission,
     ScreenEmission,
@@ -938,6 +939,34 @@ def test_fesc_conserves_energy(
         assert np.allclose(spectra[fesc][f"{prefix}intrinsic"], expected), (
             f"{prefix}intrinsic does not conserve energy"
         )
+
+
+def test_los_ignores_emitter_fesc(test_grid, random_part_stars):
+    """Test an escape fraction on the stars doesn't lose LOS emission.
+
+    The LOS model has no escaped emission, so an fesc attribute on the stars
+    must not remove light from the total.
+    """
+    # The birth cloud attenuation needs its own optical depth
+    random_part_stars.young_tau_v = np.zeros(random_part_stars.nparticles)
+
+    # Spread the ages either side of the 10 Myr split so both the young and
+    # old branches of the model have stars in them
+    random_part_stars.ages = unyt_array(
+        np.logspace(6.0, 8.0, random_part_stars.nparticles), units=yr
+    )
+
+    # Get the total with and without an escape fraction on the stars
+    lnu = {}
+    for fesc in (None, 0.3):
+        if fesc is not None:
+            random_part_stars.fesc = fesc
+        model = LOSStellarEmission(test_grid)
+        sed = random_part_stars.get_spectra(model, out_dtype=np.float64)
+        lnu[fesc] = sed.lnu
+
+    # The escape fraction must not change the total
+    np.testing.assert_allclose(lnu[0.3], lnu[None])
 
 
 @pytest.mark.parametrize("model_class", (TotalEmission, PacmanEmission))
