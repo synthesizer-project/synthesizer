@@ -2437,7 +2437,11 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
             to_scale = scale_from[label]
             if hasattr(emitter, scaler):
                 scaling = get_emitter_scaling(
-                    scaler, emitter, to_scale, this_model.per_particle
+                    scaler,
+                    this_model,
+                    emitter,
+                    to_scale,
+                    this_model.per_particle,
                 )
             elif scaler in spectra:
                 # Compute the scaling against another generated spectrum.
@@ -2763,6 +2767,7 @@ class EmissionModel(Extraction, Generation, Transformation, Combination):
                     # per particle lines and then integrate them again
                     scaling = get_emitter_scaling(
                         scaler,
+                        this_model,
                         emitter,
                         particle_lines[label]
                         if this_model.per_particle

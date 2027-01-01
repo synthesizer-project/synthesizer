@@ -23,6 +23,8 @@ from unyt import Hz, Unit, c, erg, s, unyt_array, unyt_quantity
 
 from synthesizer import exceptions
 from synthesizer.emission_models.utils import (
+    get_fixed_param_name,
+    get_linear_axis_value,
     get_param,
 )
 from synthesizer.emissions import LineCollection, Sed
@@ -335,8 +337,18 @@ class ParticleExtractorBase(Extractor):
             self._axes_units,
             self._log_emitter_attr,
         ):
-            # Get the attribute from the emitter
-            value = get_param(axis, model, None, emitter, preserve_units=True)
+            # A linear value fixed on the model for a logged axis has to be
+            # in the axis' units before it's logged
+            fixed_name = get_fixed_param_name(axis, model)
+            if log and fixed_name is not None and "log10" not in fixed_name:
+                value = np.log10(
+                    get_linear_axis_value(axis, units, model, emitter)
+                )
+            else:
+                # Otherwise get the attribute from the emitter or model
+                value = get_param(
+                    axis, model, None, emitter, preserve_units=True
+                )
 
             # Convert the units if necessary
             if isinstance(value, (unyt_array, unyt_quantity)):

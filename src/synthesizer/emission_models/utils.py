@@ -337,12 +337,15 @@ def check_per_particle_params(params, nparticles, target):
     return per_particle
 
 
-def get_emitter_scaling(scaler, emitter, emission, per_particle):
-    """Get the attribute of an emitter to scale an emission by.
+def get_emitter_scaling(scaler, model, emitter, emission, per_particle):
+    """Get the parameter to scale an emission by.
 
     Args:
         scaler (str):
-            The name of the attribute.
+            The name of the attribute of the emitter. A value fixed on the
+            model takes precedence, as for any other parameter.
+        model (EmissionModel):
+            The model being scaled.
         emitter (Stars/BlackHoles/Galaxy):
             The emitter holding the attribute.
         emission (Sed/LineCollection):
@@ -359,9 +362,12 @@ def get_emitter_scaling(scaler, emitter, emission, per_particle):
             If the attribute has several values which don't fit the emission.
     """
     # A Quantity is scaled by its value without units
-    scaling = getattr(emitter, f"_{scaler}", None)
-    if scaling is None:
-        scaling = getattr(emitter, scaler)
+    if get_fixed_param_name(scaler, model) is not None:
+        scaling = get_param(scaler, model, None, emitter)
+    else:
+        scaling = getattr(emitter, f"_{scaler}", None)
+        if scaling is None:
+            scaling = getattr(emitter, scaler)
 
     # A single value can scale anything
     if np.size(scaling) == 1:
@@ -439,6 +445,30 @@ def get_fixed_param_name(param, model):
             if alias in fixed:
                 return alias
     return None
+
+
+def _get_alias_model(alias, model, visited):
+    """Get the model to resolve an alias on, if it fixes the alias itself.
+
+    A fixed parameter can name another parameter (e.g. "hydrogen_density"
+    fixed to "hydrogen_density_blr") which the model may fix too. A name
+    we're already resolving is only looked up on the emitter, so a parameter
+    fixed to its own name (e.g. tau_v="tau_v") reads the emitter's value.
+
+    Args:
+        alias (str):
+            The parameter the alias points at.
+        model (EmissionModel):
+            The model holding the alias, or None.
+        visited (set):
+            The names already being resolved.
+
+    Returns:
+        EmissionModel:
+            The model if it fixes the alias, or None to only use the emitter.
+    """
+    fixed_name = get_fixed_param_name(alias, model)
+    return None if fixed_name is None or fixed_name in visited else model
 
 
 def get_linear_axis_name(axis_name):
@@ -534,7 +564,8 @@ def get_param(
         4. Object (any object)
 
     If we find a string value this should mean the parameter points to another
-    attribute, so we will recursively look for that attribute.
+    parameter, so we will recursively look for that parameter on the model and
+    then the emitter.
 
     Args:
         param (str):
@@ -601,9 +632,10 @@ def get_param(
             # An alias points at the attribute holding the linear value, so
             # follow it to that value first
             if isinstance(value, str):
+                visited = _visited | {param, fixed_name}
                 value = get_param(
                     value,
-                    None,
+                    _get_alias_model(value, model, visited),
                     None,
                     emitter,
                     default=default,
@@ -632,8 +664,8 @@ def get_param(
     elif obj is not None and hasattr(obj, param):
         value = getattr(obj, param)
 
-    # Do we need to recursively look for the parameter? (We know we're only
-    # looking on the emitter at this point)
+    # Do we need to recursively look for the parameter? (The name can point at
+    # another parameter fixed on the model, or an attribute of the emitter)
     if value is not None and isinstance(value, str):
         # Check for cycles before following this alias
         if value in _visited:
@@ -648,7 +680,7 @@ def get_param(
         new_visited = _visited | {param}
         value = get_param(
             value,
-            None,
+            _get_alias_model(value, model, new_visited | {fixed_name}),
             None,
             emitter,
             default=default,
