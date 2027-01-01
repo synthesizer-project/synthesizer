@@ -471,6 +471,46 @@ def _get_alias_model(alias, model, visited):
     return None if fixed_name is None or fixed_name in visited else model
 
 
+def check_mask_units(attr_name, attr, thresh):
+    """Check a masking attribute and its threshold can be compared.
+
+    Args:
+        attr_name (str):
+            The name of the attribute, for the error message.
+        attr (float/np.ndarray/unyt_array):
+            The value of the attribute.
+        thresh (float/np.ndarray/unyt_array):
+            The threshold.
+
+    Returns:
+        tuple:
+            The attribute and the threshold, without any dimensionless units.
+
+    Raises:
+        InconsistentArguments:
+            If only one of them has units.
+    """
+    # Strip dimensionless units since they are inconsequential
+    if hasattr(attr, "units") and attr.units.is_dimensionless:
+        attr = attr.ndview
+    if hasattr(thresh, "units") and thresh.units.is_dimensionless:
+        thresh = thresh.ndview
+
+    # If only one value has units throw an error
+    if hasattr(attr, "units") and not hasattr(thresh, "units"):
+        raise exceptions.InconsistentArguments(
+            f"Masking attribute ({attr_name}) has units "
+            f"but threshold does not ({thresh})."
+        )
+    elif not hasattr(attr, "units") and hasattr(thresh, "units"):
+        raise exceptions.InconsistentArguments(
+            f"Masking attribute ({attr_name}) does not have units "
+            f"but threshold has ({thresh})."
+        )
+
+    return attr, thresh
+
+
 def get_linear_axis_name(axis_name):
     """Get the name of a grid axis without any log10 prefix.
 

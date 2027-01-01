@@ -22,7 +22,7 @@ from unyt import Lsun, Msun, cm, deg, km, kpc, s, yr
 
 from synthesizer import exceptions
 from synthesizer.components.blackhole import BlackholesComponent
-from synthesizer.emission_models.utils import get_param
+from synthesizer.emission_models.utils import check_mask_units, get_param
 from synthesizer.parametric.morphology import PointSource
 from synthesizer.units import accepts
 from synthesizer.utils.operation_timers import timed
@@ -201,11 +201,19 @@ class BlackHole(BlackholesComponent):
                 The mask array.
         """
         # Get the attribute
-        attr = get_param(attr, attr_override_obj, None, self)
+        attr_str = attr
+        attr = get_param(
+            attr_str, attr_override_obj, None, self, preserve_units=True
+        )
 
         # Resolve a string threshold as an attribute alias on the emitter
         if isinstance(thresh, str):
-            thresh = get_param(thresh, attr_override_obj, None, self)
+            thresh = get_param(
+                thresh, attr_override_obj, None, self, preserve_units=True
+            )
+
+        # Make sure the attribute and threshold can be compared
+        attr, thresh = check_mask_units(attr_str, attr, thresh)
 
         # Apply the operator
         if op == ">":

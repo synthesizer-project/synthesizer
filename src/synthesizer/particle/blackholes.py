@@ -279,10 +279,75 @@ class BlackHoles(Particles, BlackholesComponent):
             smls *= kernel_gamma
 
     def calculate_random_inclination(self):
-        """Calculate random inclinations to blackholes."""
+        """Give each black hole a random inclination between 0 and 90 degrees.
+
+        The discs are oriented isotropically, so it's the cosine of the
+        inclination which is uniform and not the inclination itself.
+        """
         self.inclination = (
-            np.random.uniform(low=0.0, high=np.pi / 2.0, size=self.nbh) * rad
+            np.arccos(np.random.uniform(low=0.0, high=1.0, size=self.nbh))
+            * rad
         )
+
+    def _get_split_kwargs(self, kwargs, part_slice):
+        """Get the constructor arguments for a child made by split.
+
+        The properties are stored under both their singular and plural names,
+        and some are calculated from others, so only pass on each one that was
+        given and only by one name.
+
+        Args:
+            kwargs (dict):
+                The arguments collected from the attributes of these black
+                holes.
+            part_slice (slice):
+                The black holes in the child.
+
+        Returns:
+            dict:
+                The arguments to make the child with.
+        """
+        # Drop the names and properties the constructor will set for itself
+        dropped = {
+            "epsilon",
+            "metallicity",
+            "spin",
+            "accretion_rates",
+            "accretion_rate_eddington",
+            "accretion_rates_eddington",
+            "eddington_ratio",
+        }
+        if not self._fixed_blue_bump:
+            dropped.add("blue_bump_temperature")
+        kwargs = {k: v for k, v in kwargs.items() if k not in dropped}
+
+        # Pass on how fast the black holes accrete as it was given
+        given = {
+            "accretion_rate": "accretion_rates",
+            "accretion_rate_eddington": "accretion_rates_eddington",
+            "bolometric_luminosity": "bolometric_luminosities",
+        }.get(self._accretion_input)
+        if given is not None:
+            kwargs[given] = self._slice_particles(
+                getattr(self, self._accretion_input), part_slice
+            )
+
+        return kwargs
+
+    def _set_split_state(self, child, part_slice):
+        """Copy what isn't a constructor argument to a child made by split.
+
+        Args:
+            child (BlackHoles):
+                The child.
+            part_slice (slice):
+                The black holes in the child.
+        """
+        # Keep the random sightlines and any explicit values of the derived
+        # properties
+        for key, value in self.__dict__.items():
+            if key == "_sightline_draw" or key.endswith("_override"):
+                child.__dict__[key] = self._slice_particles(value, part_slice)
 
     def calculate_ionising_luminosity(self):
         """Calculates the ionising luminosity of the blackhole(s).
