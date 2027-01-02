@@ -303,8 +303,16 @@ class Galaxy(BaseGalaxy):
             child.images_psf_fnu = {}
             child.images_noise_lnu = {}
             child.images_noise_fnu = {}
+            child.line_maps_lnu = {}
+            child.line_maps_fnu = {}
+            child.line_maps_psf_lnu = {}
+            child.line_maps_psf_fnu = {}
+            child.line_maps_noise_lnu = {}
+            child.line_maps_noise_fnu = {}
             child.data_cubes_lnu = {}
             child.data_cubes_fnu = {}
+            child.processed_data_cubes_lnu = {}
+            child.processed_data_cubes_fnu = {}
 
             # Split the stellar component into views, but keep the full gas and
             # black hole components on the first child only.
@@ -1424,6 +1432,7 @@ class Galaxy(BaseGalaxy):
         quantity="lnu",
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make a SpectralCube from an Sed held by this galaxy.
 
@@ -1465,6 +1474,9 @@ class Galaxy(BaseGalaxy):
                 and Cartesian coordinates. Only needed when resolution and
                 fov have different unit systems (e.g., angular resolution
                 but Cartesian fov). Default is None.
+            rng_seed (int):
+                The base seed for any noise the instrument applies, or None
+                for unseeded noise.
 
         Returns:
             SpectralCube:
@@ -1520,6 +1532,7 @@ class Galaxy(BaseGalaxy):
                         quantity=quantity,
                         nthreads=nthreads,
                         cosmo=cosmo,
+                        rng_seed=rng_seed,
                     )
                 )
 
@@ -1540,6 +1553,7 @@ class Galaxy(BaseGalaxy):
                         quantity=quantity,
                         nthreads=nthreads,
                         cosmo=cosmo,
+                        rng_seed=rng_seed,
                     )
                 )
 
@@ -1562,6 +1576,7 @@ class Galaxy(BaseGalaxy):
             quantity=quantity,
             nthreads=nthreads,
             cosmo=cosmo,
+            rng_seed=rng_seed,
         )
 
     def get_projected_angular_coordinates(self, cosmo, los_dists=None):

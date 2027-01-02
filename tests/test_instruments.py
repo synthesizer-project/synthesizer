@@ -108,7 +108,7 @@ class DummySpectroscopicInstrument:
         self.calls.append({"sed": sed, "result": marker, "quantity": "fnu"})
         return marker
 
-    def apply_noise(self, spectrum):
+    def apply_noise(self, spectrum, rng_seed=None):
         """Record the delegated spectroscopy-noise call."""
         marker = object()
         self.calls.append({"spectrum": spectrum, "noise_result": marker})
@@ -147,7 +147,7 @@ class DummyIfuInstrument:
         self.calls.append({"psf_input": observable, "psf_result": marker})
         return marker
 
-    def apply_noise(self, observable):
+    def apply_noise(self, observable, rng_seed=None):
         """Record the delegated IFU-noise call and return a marker."""
         marker = object()
         self.calls.append({"noise_input": observable, "noise_result": marker})
@@ -1003,7 +1003,7 @@ def test_data_cube_postprocess_keeps_raw_store_unchanged():
             assert cube is raw_cube
             return "psf"
 
-        def apply_noise(self, cube):
+        def apply_noise(self, cube, rng_seed=None):
             assert cube == "psf"
             return "noise"
 

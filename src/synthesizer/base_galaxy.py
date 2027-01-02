@@ -40,6 +40,7 @@ from synthesizer.imaging.image_generators import (
     _prepare_galaxy_image_labels,
 )
 from synthesizer.imaging.postprocess import (
+    _derive_noise_seed,
     _postprocess_existing_data_cubes,
     _postprocess_existing_images,
     _postprocess_existing_line_maps,
@@ -2491,6 +2492,7 @@ class BaseGalaxy:
         quantity="lnu",
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make SpectralCube objects for a galaxy and attached components.
 
@@ -2514,6 +2516,9 @@ class BaseGalaxy:
                 Number of threads to use for particle cube generation.
             cosmo (astropy.cosmology, optional):
                 Cosmology used for mixed-unit conversions.
+            rng_seed (int, optional):
+                The base seed for any noise the instrument applies, or
+                None for unseeded noise.
 
         Returns:
             SpectralCube/dict:
@@ -2742,6 +2747,7 @@ class BaseGalaxy:
                     instrument=instrument,
                     quantity=quantity,
                     limit_to=emitter_labels,
+                    rng_seed=rng_seed,
                 )
             )
 
@@ -2755,6 +2761,7 @@ class BaseGalaxy:
                     instrument=instrument,
                     quantity=quantity,
                     limit_to=galaxy_combine_labels,
+                    rng_seed=rng_seed,
                 )
             )
 
@@ -3172,6 +3179,7 @@ class BaseGalaxy:
         instrument,
         limit_to=None,
         out_dtype=None,
+        rng_seed=None,
     ):
         """Get rest frame spectroscopy for the galaxy from an instrument.
 
@@ -3193,6 +3201,9 @@ class BaseGalaxy:
             out_dtype (np.dtype, optional):
                 Requested floating-point dtype for the resulting spectra.
                 If None the spectroscopy inherits the source spectra dtype.
+            rng_seed (int, optional):
+                The base seed for any noise the instrument applies, or
+                None for unseeded noise.
 
         Returns:
             dict
@@ -3203,6 +3214,7 @@ class BaseGalaxy:
             "lnu",
             limit_to=limit_to,
             out_dtype=out_dtype,
+            rng_seed=rng_seed,
         )
 
     def get_spectroscopy_fnu(
@@ -3210,6 +3222,7 @@ class BaseGalaxy:
         instrument,
         limit_to=None,
         out_dtype=None,
+        rng_seed=None,
     ):
         """Get observer frame spectroscopy for the galaxy from an instrument.
 
@@ -3232,6 +3245,9 @@ class BaseGalaxy:
             out_dtype (np.dtype, optional):
                 Requested floating-point dtype for the resulting spectra.
                 If None the spectroscopy inherits the source spectra dtype.
+            rng_seed (int, optional):
+                The base seed for any noise the instrument applies, or
+                None for unseeded noise.
 
         Returns:
             dict
@@ -3242,6 +3258,7 @@ class BaseGalaxy:
             "fnu",
             limit_to=limit_to,
             out_dtype=out_dtype,
+            rng_seed=rng_seed,
         )
 
     @deprecated(
@@ -3287,6 +3304,7 @@ class BaseGalaxy:
         quantity,
         limit_to=None,
         out_dtype=None,
+        rng_seed=None,
     ):
         """Get spectroscopy for the galaxy based on a specific instrument.
 
@@ -3310,6 +3328,9 @@ class BaseGalaxy:
             out_dtype (np.dtype, optional):
                 Requested floating-point dtype for the resulting spectra.
                 If None the spectroscopy inherits the source spectra dtype.
+            rng_seed (int, optional):
+                The base seed for any noise the instrument applies, or
+                None for unseeded noise.
 
         Returns:
             dict
@@ -3365,7 +3386,12 @@ class BaseGalaxy:
             # galaxy layer only handles routing and output storage
             spectrum = apply_lam_array(self.spectra[label])
             if instrument.can_do_noisy_spectroscopy:
-                spectrum = instrument.apply_noise(spectrum)
+                spectrum = instrument.apply_noise(
+                    spectrum,
+                    rng_seed=_derive_noise_seed(
+                        rng_seed, self, instrument, label
+                    ),
+                )
             if out_dtype is not None:
                 spectrum.cast(out_dtype)
             spectroscopy[instrument.label][label] = spectrum
@@ -3381,13 +3407,21 @@ class BaseGalaxy:
         # Do the stars level spectra
         if self.stars is not None:
             self.stars._get_spectroscopy(
-                instrument, quantity, limit_to=limit_to, out_dtype=out_dtype
+                instrument,
+                quantity,
+                limit_to=limit_to,
+                out_dtype=out_dtype,
+                rng_seed=rng_seed,
             )
 
         # Do the black holes level spectra
         if self.black_holes is not None:
             self.black_holes._get_spectroscopy(
-                instrument, quantity, limit_to=limit_to, out_dtype=out_dtype
+                instrument,
+                quantity,
+                limit_to=limit_to,
+                out_dtype=out_dtype,
+                rng_seed=rng_seed,
             )
 
         # Return the spectroscopy for the galaxy, with the LSF applied if the
