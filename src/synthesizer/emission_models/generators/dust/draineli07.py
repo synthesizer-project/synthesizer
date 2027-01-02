@@ -6,6 +6,7 @@ import copy
 from typing import TYPE_CHECKING, Optional, Union
 
 import numpy as np
+from scipy.interpolate import interp1d
 from scipy.optimize import brentq
 from unyt import Hz, Lsun, Msun, angstrom, erg, s, unyt_array, unyt_quantity
 
@@ -850,7 +851,7 @@ class DraineLi07(DustEmission):
         return diffuse, pdr
 
     @timed("DraineLi07._bolometric_luminosity")
-    def _bolometric_luminosity(self, setup: dict):
+    def _bolometric_luminosity(self, setup: dict, lnu=None):
         """Integrate the spectrum over the template's native wavelengths.
 
         This normalises the spectrum independently of the wavelengths it is
@@ -859,6 +860,10 @@ class DraineLi07(DustEmission):
         Args:
             setup (dict):
                 The parameters returned by ``_setup_dl07_parameters``.
+            lnu (np.ndarray, optional):
+                The total lnu on the template's native wavelengths, if it
+                has already been computed. Default is None, in which case
+                it is computed here.
 
         Returns:
             float/np.ndarray:
@@ -866,10 +871,13 @@ class DraineLi07(DustEmission):
                 luminosity unit of Sed.bolometric_luminosity, with a trailing
                 axis to broadcast against lnu.
         """
-        diffuse, pdr = self._component_lnu(self._base_grid.lam, setup)
+        # Do we still need the spectrum on the native wavelengths?
+        if lnu is None:
+            diffuse, pdr = self._component_lnu(self._base_grid.lam, setup)
+            lnu = diffuse + pdr
         bol_lum = Sed(
             lam=self._base_grid.lam,
-            lnu=(diffuse + pdr) * (erg / s / Hz),
+            lnu=lnu * (erg / s / Hz),
         )._bolometric_luminosity
 
         # Masked particles have no emission, so avoid dividing zero by zero
@@ -1108,11 +1116,26 @@ class DraineLi07(DustEmission):
                 "per-particle model."
             )
 
-        # Generate the DL07 function
-        lnu = self._generate_dl07_spectra(line_lams, setup).lnu
+        # Generate the DL07 function on the template's native wavelengths
+        diffuse, pdr = self._component_lnu(self._base_grid.lam, setup)
+        native_lnu = diffuse + pdr
 
         # Get the bolometric luminosity over the native wavelengths
-        bol_lum = self._bolometric_luminosity(setup)
+        bol_lum = self._bolometric_luminosity(setup, lnu=native_lnu)
+
+        # Interpolate the continuum at each line (lines aren't a contiguous
+        # wavelength array, so we can't rebin onto them like we do for
+        # spectra, that would treat the gaps between lines as bin widths)
+        lnu = interp1d(
+            self._base_grid._lam,
+            native_lnu,
+            axis=-1,
+            kind="linear",
+            bounds_error=False,
+            fill_value=0.0,
+            copy=False,
+            assume_sorted=True,
+        )(np.atleast_1d(line_lams.ndview))
 
         # Normalise the DL07 spectrum
         lnu /= bol_lum

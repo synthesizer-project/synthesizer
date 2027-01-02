@@ -132,7 +132,7 @@ class Blackbody(DustEmission):
         # Account for CMB heating
         cmb_factor, temperature = self.apply_cmb_heating(
             temperature=temperature,
-            emissivity=1.0,  # Blackbody emissivity=1
+            emissivity=0.0,  # A blackbody has an emissivity index of 0
             redshift=redshift,
         )
 
