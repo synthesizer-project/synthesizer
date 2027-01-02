@@ -176,6 +176,10 @@ static void los_loop_serial(
       PartReal zj = pos_j[j * 3 + 2];
       PartReal sml = smls[j];
 
+      /* A source without a kernel can't contribute (and would give us
+       * q = 0 / 0 below). */
+      if (sml <= static_cast<PartReal>(0.0)) continue;
+
       /* Skip straight away if the source kernel lies entirely behind the
        * input position. */
       if ((zj - threshold * sml) > z) {
@@ -299,6 +303,10 @@ static void los_loop_omp(const FloatView pos_i, const PartReal *pos_j,
         PartReal yj = pos_j[j * 3 + 1];
         PartReal zj = pos_j[j * 3 + 2];
         PartReal sml = smls[j];
+
+        /* A source without a kernel can't contribute (and would give us
+         * q = 0 / 0 below). */
+        if (sml <= static_cast<PartReal>(0.0)) continue;
 
         /* Skip straight away if the source kernel lies entirely behind the
          * input position. */
@@ -501,6 +509,10 @@ static void calculate_los_recursive(
 
       /* Get the particle. */
       struct particle<PartReal> *part = &parts[j];
+
+      /* A source without a kernel can't contribute (and would give us
+       * q = 0 / 0 below). */
+      if (part->sml <= static_cast<PartReal>(0.0)) continue;
 
       /* Skip straight away if the source kernel lies entirely behind the
        * input position. */

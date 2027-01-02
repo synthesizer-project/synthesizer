@@ -16,6 +16,7 @@ from unyt import (
     kpc,
     s,
     unyt_array,
+    unyt_quantity,
     yr,
 )
 
@@ -460,3 +461,140 @@ def test_particle_galaxy_combines_additive_child_outputs():
         galaxy.stars.sfzh,
         np.array([[stellar_scale, 0.0], [0.0, stellar_scale]]),
     )
+
+
+def _make_map_galaxy(ages, smoothing_lengths=True, with_stars=True):
+    """Construct a small particle galaxy for the property map tests.
+
+    Args:
+        ages (unyt_array of float):
+            The ages of the star particles (this sets the particle count).
+        smoothing_lengths (bool):
+            Should the stars have smoothing lengths? Default is True.
+        with_stars (bool):
+            Should the galaxy have stars at all? Default is True.
+
+    Returns:
+        Galaxy:
+            The galaxy with gas and (optionally) stars.
+    """
+    # Scatter the particles about the centre
+    npart = ages.size
+    rng = np.random.default_rng(42)
+
+    # Make the stars (if we want any)
+    stars = None
+    if with_stars:
+        stars = Stars(
+            initial_masses=unyt_array(np.ones(npart), "Msun"),
+            ages=ages,
+            metallicities=np.full(npart, 0.02),
+            current_masses=unyt_array(np.ones(npart), "Msun"),
+            coordinates=unyt_array(rng.uniform(-1, 1, (npart, 3)), "kpc"),
+            smoothing_lengths=unyt_array(np.full(npart, 0.2), "kpc")
+            if smoothing_lengths
+            else None,
+            redshift=0.0,
+            centre=unyt_array(np.zeros(3), "kpc"),
+        )
+
+    # Make the gas
+    gas = Gas(
+        masses=unyt_array(np.ones(npart), "Msun"),
+        metallicities=np.full(npart, 0.01),
+        coordinates=unyt_array(rng.uniform(-1, 1, (npart, 3)), "kpc"),
+        smoothing_lengths=unyt_array(np.full(npart, 0.2), "kpc"),
+        dust_to_metal_ratio=0.3,
+        redshift=0.0,
+        centre=unyt_array(np.zeros(3), "kpc"),
+    )
+
+    return Galaxy(
+        stars=stars,
+        gas=gas,
+        redshift=0.0,
+        centre=unyt_array(np.zeros(3), "kpc"),
+    )
+
+
+def test_metallicity_maps_are_dimensionless():
+    """Test the metallicity maps carry no units, with or without stars."""
+    # Make a galaxy with stars and one with only gas
+    ages = unyt_array(np.linspace(1, 50, 20), "Myr")
+    gal = _make_map_galaxy(ages)
+    gas_only = _make_map_galaxy(ages, with_stars=False)
+
+    # Define the image geometry
+    res = unyt_quantity(0.5, "kpc")
+    fov = unyt_quantity(4, "kpc")
+
+    # Make the maps
+    stellar_map = gal.get_map_stellar_metallicity(res, fov)
+    gas_map = gal.get_map_gas_metallicity(res, fov)
+    gas_only_map = gas_only.get_map_gas_metallicity(res, fov)
+
+    # None of them should have units
+    assert stellar_map.units is None
+    assert gas_map.units is None
+    assert gas_only_map.units is None
+
+    # The maps must be finite and actually hold something (otherwise the
+    # checks below would pass on an empty selection)
+    for img in (stellar_map, gas_map, gas_only_map):
+        assert np.all(np.isfinite(img.arr))
+        assert np.any(img.arr > 0)
+
+    # Every particle has the same metallicity so every filled pixel should
+    # hold it
+    np.testing.assert_allclose(stellar_map.arr[stellar_map.arr > 0], 0.02)
+    np.testing.assert_allclose(gas_map.arr[gas_map.arr > 0], 0.01)
+    np.testing.assert_allclose(gas_only_map.arr[gas_only_map.arr > 0], 0.01)
+
+
+def test_sfr_maps_without_smoothing_lengths():
+    """Test the histogram SFR and sSFR maps don't need smoothing lengths."""
+    # Make a galaxy of young stars without smoothing lengths
+    ages = unyt_array(np.linspace(1, 50, 20), "Myr")
+    gal = _make_map_galaxy(ages, smoothing_lengths=False)
+
+    # Define the image geometry
+    res = unyt_quantity(0.5, "kpc")
+    fov = unyt_quantity(4, "kpc")
+
+    # Make the maps with the default histogram type
+    sfr_map = gal.get_map_sfr(res, fov)
+    ssfr_map = gal.get_map_ssfr(res, fov)
+
+    # All 20 stars (1 Msun each) formed within the 100 Myr age bin
+    np.testing.assert_allclose(sfr_map.arr.sum(), 20 / 1e8)
+
+    # The sSFR map must be finite and populated before we check its values
+    assert np.all(np.isfinite(ssfr_map.arr))
+    assert np.any(ssfr_map.arr > 0)
+    np.testing.assert_allclose(ssfr_map.arr[ssfr_map.arr > 0], 1 / 1e8)
+
+
+def test_sfr_maps_with_no_young_stars():
+    """Test the SFR and sSFR maps are empty when no star is young enough."""
+    # Make a galaxy where every star is older than the 100 Myr age bin
+    ages = unyt_array(np.linspace(1000, 5000, 20), "Myr")
+    gal = _make_map_galaxy(ages)
+
+    # Define the image geometry
+    res = unyt_quantity(0.5, "kpc")
+    fov = unyt_quantity(4, "kpc")
+
+    # Make the maps with the default histogram type (we get warned the SFR
+    # is 0 but should still get maps back)
+    with pytest.warns(RuntimeWarning, match="The SFR is 0!"):
+        sfr_map = gal.get_map_sfr(res, fov)
+    with pytest.warns(RuntimeWarning, match="The SFR is 0!"):
+        ssfr_map = gal.get_map_ssfr(res, fov)
+
+    # Both should be empty images of the right shape
+    assert isinstance(sfr_map, Image)
+    assert isinstance(ssfr_map, Image)
+    assert sfr_map.arr.shape == (8, 8)
+    assert ssfr_map.arr.shape == (8, 8)
+    assert np.all(sfr_map.arr == 0)
+    assert np.all(ssfr_map.arr == 0)

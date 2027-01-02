@@ -1849,3 +1849,65 @@ def test_column_density_dtype_error_names_attributes(one_star, one_gas_front):
             ["masses", "dust_masses"],
             Kernel(name="uniform", binsize=16),
         )
+
+
+@pytest.mark.parametrize("nthreads", [1, 2])
+@pytest.mark.parametrize("force_loop", [1, 0])
+def test_column_density_skips_zero_smoothing_length_on_sightline(
+    one_star,
+    force_loop,
+    nthreads,
+):
+    """Test a gas particle with no kernel on the sightline contributes 0.
+
+    Args:
+        one_star (Stars): A single star sitting at the origin.
+        force_loop (int): Whether to force the loop (1) or use the tree (0).
+        nthreads (int): The number of threads to use.
+    """
+    # One gas particle with a zero smoothing length exactly in front of the
+    # star and one with a proper kernel (one_star sits at the origin)
+    coords = np.array([[0.0, 0.0, -1.0], [0.05, 0.0, -1.0]])
+    gas = Gas(
+        masses=unyt_array(np.full(2, 1e6), "Msun"),
+        metallicities=np.full(2, 0.01),
+        coordinates=unyt_array(coords, "Mpc"),
+        smoothing_lengths=unyt_array(np.array([0.0, 0.5]), "Mpc"),
+        dust_masses=unyt_array(np.full(2, 1e4), "Msun"),
+        redshift=0.0,
+        centre=unyt_array(np.zeros(3), "Mpc"),
+    )
+
+    # The same gas without the kernel-less particle
+    ref_gas = Gas(
+        masses=unyt_array(np.full(1, 1e6), "Msun"),
+        metallicities=np.full(1, 0.01),
+        coordinates=unyt_array(coords[1:], "Mpc"),
+        smoothing_lengths=unyt_array(np.array([0.5]), "Mpc"),
+        dust_masses=unyt_array(np.full(1, 1e4), "Msun"),
+        redshift=0.0,
+        centre=unyt_array(np.zeros(3), "Mpc"),
+    )
+
+    # Get the column density through each
+    kernel = Kernel()
+    col = one_star.get_los_column_density(
+        gas,
+        "masses",
+        kernel,
+        force_loop=force_loop,
+        min_count=1,
+        nthreads=nthreads,
+    )
+    ref_col = one_star.get_los_column_density(
+        ref_gas,
+        "masses",
+        kernel,
+        force_loop=force_loop,
+        min_count=1,
+        nthreads=nthreads,
+    )
+
+    # The kernel-less particle should add nothing (and certainly not a NaN)
+    assert np.all(np.isfinite(col.value))
+    np.testing.assert_allclose(col.value, ref_col.value)

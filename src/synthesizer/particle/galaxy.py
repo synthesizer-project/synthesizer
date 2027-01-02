@@ -556,7 +556,7 @@ class Galaxy(BaseGalaxy):
 
         This will calculate the optical depth for each star particle based on
         the gas particle distribution. The stars are considered to interact
-        with a gas particle if gas_z > star_z and the star postion is within
+        with a gas particle if gas_z < star_z and the star postion is within
         the SPH kernel of the gas particle.
 
         Note: the resulting tau_vs will be associated to the stars object at
@@ -564,7 +564,7 @@ class Galaxy(BaseGalaxy):
 
         Args:
             kappa (float):
-                The dust opacity in units of Msun / pc**2.
+                The dust opacity in units of pc**2 / Msun.
             kernel (kernel_functions.Kernel):
                 A `synthesizer.kernel_functions.Kernel` instance. LOS optical
                 depth calculations require both the projected LOS kernel table
@@ -663,7 +663,7 @@ class Galaxy(BaseGalaxy):
 
         This will calculate the optical depth for each black hole particle
         based on the gas particle distribution. The black holes are considered
-        to interact with a gas particle if gas_z > black_hole_z and the black
+        to interact with a gas particle if gas_z < black_hole_z and the black
         hole postion is within the SPH kernel of the gas particle.
 
         Note: the resulting tau_vs will be associated to the black_holes object
@@ -671,7 +671,7 @@ class Galaxy(BaseGalaxy):
 
         Args:
             kappa (float):
-                The dust opacity in units of Msun / pc**2.
+                The dust opacity in units of pc**2 / Msun.
             kernel (kernel_functions.Kernel):
                 A `synthesizer.kernel_functions.Kernel` instance. LOS optical
                 depth calculations require both the projected LOS kernel table
@@ -1182,7 +1182,6 @@ class Galaxy(BaseGalaxy):
         # Divide out the mass contribution, handling zero contribution pixels
         img = weighted_img.arr
         img[img > 0] /= mass_img.arr[mass_img.arr > 0]
-        img *= get_quantity_unit(self.stars, "ages")
 
         return Image(
             resolution=resolution,
@@ -1243,7 +1242,6 @@ class Galaxy(BaseGalaxy):
         # Divide out the mass contribution, handling zero contribution pixels
         img = weighted_img.arr
         img[img > 0] /= mass_img.arr[mass_img.arr > 0]
-        img *= get_quantity_unit(self.stars, "ages")
 
         return Image(
             resolution=resolution,
@@ -1313,7 +1311,9 @@ class Galaxy(BaseGalaxy):
             kernel=kernel,
             kernel_threshold=kernel_threshold,
             nthreads=nthreads,
-            smoothing_lengths=self.stars.smoothing_lengths[mask],
+            smoothing_lengths=self.stars.smoothing_lengths[mask]
+            if self.stars.smoothing_lengths is not None
+            else None,
         )
 
         # Convert the initial mass map to SFR
@@ -1385,7 +1385,9 @@ class Galaxy(BaseGalaxy):
             kernel=kernel,
             kernel_threshold=kernel_threshold,
             nthreads=nthreads,
-            smoothing_lengths=self.stars.smoothing_lengths[mask],
+            smoothing_lengths=self.stars.smoothing_lengths[mask]
+            if self.stars.smoothing_lengths is not None
+            else None,
         )
         stellar_mass_map = self._generate_particle_map(
             signal=self.stars.current_masses,
