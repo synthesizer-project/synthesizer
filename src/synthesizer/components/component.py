@@ -32,6 +32,7 @@ from synthesizer.imaging.image_generators import (
     _prepare_component_image_labels,
 )
 from synthesizer.imaging.postprocess import (
+    _derive_noise_seed,
     _postprocess_existing_data_cubes,
     _postprocess_existing_images,
     _postprocess_existing_line_maps,
@@ -1805,6 +1806,7 @@ class Component(ABC):
         instrument,
         limit_to=None,
         out_dtype=None,
+        rng_seed=None,
     ):
         """Get rest frame spectroscopy for the component from an instrument.
 
@@ -1828,6 +1830,9 @@ class Component(ABC):
             out_dtype (np.dtype, optional):
                 Requested floating-point dtype for the resulting spectra.
                 If None the spectroscopy inherits the source spectra dtype.
+            rng_seed (int, optional):
+                The base seed for any noise the instrument applies, or
+                None for unseeded noise.
 
         Returns:
             dict
@@ -1838,6 +1843,7 @@ class Component(ABC):
             "lnu",
             limit_to=limit_to,
             out_dtype=out_dtype,
+            rng_seed=rng_seed,
         )
 
     def get_spectroscopy_fnu(
@@ -1845,6 +1851,7 @@ class Component(ABC):
         instrument,
         limit_to=None,
         out_dtype=None,
+        rng_seed=None,
     ):
         """Get observer frame spectroscopy for the component.
 
@@ -1869,6 +1876,9 @@ class Component(ABC):
             out_dtype (np.dtype, optional):
                 Requested floating-point dtype for the resulting spectra.
                 If None the spectroscopy inherits the source spectra dtype.
+            rng_seed (int, optional):
+                The base seed for any noise the instrument applies, or
+                None for unseeded noise.
 
         Returns:
             dict
@@ -1879,6 +1889,7 @@ class Component(ABC):
             "fnu",
             limit_to=limit_to,
             out_dtype=out_dtype,
+            rng_seed=rng_seed,
         )
 
     @deprecated(
@@ -1925,6 +1936,7 @@ class Component(ABC):
         quantity,
         limit_to=None,
         out_dtype=None,
+        rng_seed=None,
     ):
         """Get spectroscopy for the component based on a specific instrument.
 
@@ -1949,6 +1961,9 @@ class Component(ABC):
             out_dtype (np.dtype, optional):
                 Requested floating-point dtype for the resulting spectra.
                 If None the spectroscopy inherits the source spectra dtype.
+            rng_seed (int, optional):
+                The base seed for any noise the instrument applies, or
+                None for unseeded noise.
 
         Returns:
             dict
@@ -1990,7 +2005,12 @@ class Component(ABC):
             # component layer only handles routing and output storage
             spectrum = apply_lam_array(self.spectra[label])
             if instrument.can_do_noisy_spectroscopy:
-                spectrum = instrument.apply_noise(spectrum)
+                spectrum = instrument.apply_noise(
+                    spectrum,
+                    rng_seed=_derive_noise_seed(
+                        rng_seed, self, instrument, label
+                    ),
+                )
             if out_dtype is not None:
                 spectrum.cast(out_dtype)
             spectroscopy[instrument.label][label] = spectrum
@@ -2042,7 +2062,15 @@ class Component(ABC):
                 # storage
                 spectrum = apply_lam_array(self.particle_spectra[label])
                 if instrument.can_do_noisy_spectroscopy:
-                    spectrum = instrument.apply_noise(spectrum)
+                    spectrum = instrument.apply_noise(
+                        spectrum,
+                        rng_seed=_derive_noise_seed(
+                            rng_seed,
+                            self,
+                            instrument,
+                            f"particle_{label}",
+                        ),
+                    )
                 if out_dtype is not None:
                     spectrum.cast(out_dtype)
                 particle_spectroscopy[instrument.label][label] = spectrum
@@ -2075,6 +2103,7 @@ class Component(ABC):
         quantity="lnu",
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Get a data cube for one saved spectrum on this component.
 
@@ -2096,6 +2125,8 @@ class Component(ABC):
                 generation.
             cosmo (astropy.cosmology, optional): Cosmology used for mixed-unit
                 conversions.
+            rng_seed (int, optional): The base seed for any noise the
+                instrument applies, or None for unseeded noise.
 
         Returns:
             SpectralCube: Generated spectral data cube.
@@ -2112,6 +2143,7 @@ class Component(ABC):
             quantity=quantity,
             nthreads=nthreads,
             cosmo=cosmo,
+            rng_seed=rng_seed,
         )
 
     def _generate_data_cubes(
@@ -2126,6 +2158,7 @@ class Component(ABC):
         nthreads=1,
         cosmo=None,
         postprocess=True,
+        rng_seed=None,
     ):
         """Make SpectralCube objects for one component.
 
@@ -2152,6 +2185,9 @@ class Component(ABC):
             postprocess (bool):
                 If True, automatically apply any instrument-defined IFU
                 post-processing after raw cube generation.
+            rng_seed (int, optional):
+                The base seed for any noise the instrument applies, or
+                None for unseeded noise.
 
         Returns:
             SpectralCube/dict:
@@ -2240,6 +2276,7 @@ class Component(ABC):
                 instrument=instrument,
                 quantity=quantity,
                 limit_to=labels,
+                rng_seed=rng_seed,
             )
 
         # If no cubes survived generation or post-processing, return the empty

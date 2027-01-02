@@ -22,7 +22,7 @@ except ImportError:
         " `pip install .[bluetides]`."
     )
 from scipy import integrate
-from unyt import Msun, Myr, c, kpc, yr
+from unyt import Msun, Myr, c, kpc, unyt_array, yr
 
 from ..particle.galaxy import Galaxy
 
@@ -77,7 +77,7 @@ class BlueTidesDataHolder:
         self.eta = 0.1
 
         self.mpc_to_km = 3.086e19
-        self.sec_to_yr = 1 / yr  # convert to years
+        self.sec_to_yr = 1 / yr.base_value  # convert to years
         self.omk = 0
         self.oml = 0.7186
         self.omm = 0.2814
@@ -102,7 +102,7 @@ class BlueTidesDataHolder:
             )
 
         self.accretion_unit_conversion = 1e10 / (
-            kpc / 1e3 / yr
+            kpc.base_value / 1e3 / yr.base_value
         )  # to solar masses per year
         self.acrtolum = (
             self.eta * c * c * (Msun / yr) * 10**7
@@ -136,7 +136,7 @@ class BlueTidesDataHolder:
 
         print(f"Chosen redshift = {self.z}")  # string
         self.z = self.redshift = float(
-            1.0 / pig.open("Header").attrs["Time"] - 1
+            1.0 / pig.open("Header").attrs["Time"][0] - 1
         )  # EXACT redshift
         print(f"Actual bluetides redshift = {self.z}")
 
@@ -201,36 +201,32 @@ class BlueTidesDataHolder:
 
         # Set particle location indices for the BHs in order in pig
         offset_index = []  # index in offset
-        for i in self.luminous_BH_indices:
+        for i in self.sorting_indices:
             offset_index.append(get_placed(i, self.bh_offset))
         self.offsetIndex = np.array(offset_index)
 
+        # Where do the stars of the last selected group end? (StarOffset is
+        # monotonic so this is the end of the highest index group, clipped
+        # in case a black hole was placed beyond the groups we have)
+        last_group_end = min(np.max(offset_index) + 1, len(StarOffset) - 1)
+
         # Load stellar particle information
         self.metallicity_ind = pig.open("4/Metallicity")[
-            0 : StarOffset[offset_index[np.argmax(StarOffset[offset_index])]]
+            0 : StarOffset[last_group_end]
         ]
         self.star_formation_time_ind = pig.open("4/StarFormationTime")[
-            0 : StarOffset[offset_index[np.argmax(StarOffset[offset_index])]]
+            0 : StarOffset[last_group_end]
         ]
         self.position_ind = (
-            pig.open("4/Position")[
-                0 : StarOffset[
-                    offset_index[np.argmax(StarOffset[offset_index])]
-                ]
-            ]
+            pig.open("4/Position")[0 : StarOffset[last_group_end]]
             / self.hh
             / (1 + self.z)
         )
         self.velocity_ind = (
-            pig.open("4/Velocity")[
-                0 : StarOffset[
-                    offset_index[np.argmax(StarOffset[offset_index])]
-                ]
-            ]
-            / self.hh
+            pig.open("4/Velocity")[0 : StarOffset[last_group_end]] / self.hh
         )
         self.met_surface_densities_ind = sunset.open("4/MetSurfaceDensity")[
-            0 : StarOffset[offset_index[np.argmax(StarOffset[offset_index])]]
+            0 : StarOffset[last_group_end]
         ]
 
 
@@ -346,8 +342,11 @@ def load_BlueTides(
             y = star_pos[:, 1]
             z = star_pos[:, 2]
 
-        smoothing_lengths = np.full(
-            ages.shape, smoothing_length_proper_bluetides
+        smoothing_lengths = unyt_array(
+            np.full(
+                ages.shape, smoothing_length_proper_bluetides, dtype=dtype
+            ),
+            units=kpc,
         )
 
         coords = np.transpose([x, y, z])
