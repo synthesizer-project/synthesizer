@@ -699,7 +699,7 @@ class Particles:
 
         # If we only have a scalar attribute we need to expand it to a
         # nparticle array
-        if attr.size == 1:
+        if np.size(attr) == 1:
             if hasattr(attr, "units"):
                 attr = (
                     np.full(
