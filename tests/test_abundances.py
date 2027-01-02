@@ -173,6 +173,38 @@ def test_ratio_to_a_ratio_to_hydrogen_ignores_order(ratios):
     assert np.isclose(abund.total["N"] - abund.total["O"], -1.0)
 
 
+@pytest.mark.parametrize(
+    "ratios",
+    (
+        {"C/N": 0.0, "N/O": -1.0, "O/H": -3.5},
+        {"O/H": -3.5, "N/O": -1.0, "C/N": 0.0},
+        {"carbon_to_nitrogen": 0.0, "N/O": -1.0, "O/H": -3.5},
+    ),
+)
+def test_chained_ratios_ignore_order(ratios):
+    """A chain of ratios is recovered whatever order they are given in.
+
+    Args:
+        ratios (dict): The abundance ratios to set.
+    """
+    # Carbon hangs off nitrogen, which hangs off oxygen, which is fixed
+    # relative to hydrogen
+    abund = Abundances(metallicity=0.01, abundances=ratios)
+
+    # Every link in the chain must hold
+    assert np.isclose(abund.total["O"], -3.5)
+    assert np.isclose(abund.total["N"] - abund.total["O"], -1.0)
+    assert np.isclose(abund.total["C"] - abund.total["N"], 0.0)
+
+
+def test_circular_ratios_raise():
+    """Ratios defined in terms of each other are rejected."""
+    # Carbon and nitrogen are each set relative to the other, so neither
+    # can be resolved
+    with pytest.raises(exceptions.InconsistentArguments):
+        Abundances(metallicity=0.01, abundances={"C/N": 0.0, "N/C": 0.0})
+
+
 def test_numpy_integer_abundance_is_used():
     """A NumPy integer abundance is treated like any other number."""
     # Previously this was ignored (and an integer can't be raised to a

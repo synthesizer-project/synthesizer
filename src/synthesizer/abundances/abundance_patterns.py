@@ -267,19 +267,57 @@ class Abundances:
                         unscaled_metals.add(element)
 
             if isinstance(abundances, dict):
+                # Which element does each ratio set and what is it relative
+                # to? (keys are either e.g. "N/O" or "nitrogen_to_oxygen")
+                ratio_refs = {}
+                for element_key in abundances:
+                    if "/" in element_key:
+                        element, ratio_element = element_key.split("/")
+                    elif "_to_" in element_key:
+                        element, ratio_element = (
+                            self.element_name_to_id[name]
+                            for name in element_key.split("_to_")
+                        )
+                    else:
+                        continue
+                    ratio_refs[element_key] = (element, ratio_element)
+
+                # Map each element set by a ratio to its reference element so
+                # we can follow chains of ratios (e.g. C/N -> N/O -> O/H)
+                chain = dict(ratio_refs.values())
+
+                # Count how many ratios sit between each key and an element
+                # that isn't itself set by a ratio (direct values are 0)
+                depths = {}
+                for element_key in abundances:
+                    depths[element_key] = 0
+                    if element_key not in ratio_refs:
+                        continue
+
+                    # Walk down the chain of reference elements
+                    ratio_element = ratio_refs[element_key][1]
+                    depths[element_key] = 1
+                    while ratio_element in chain:
+                        ratio_element = chain[ratio_element]
+                        depths[element_key] += 1
+
+                        # Have we gone round in a circle?
+                        if depths[element_key] > len(chain):
+                            raise exceptions.InconsistentArguments(
+                                f"The abundance ratio {element_key} is "
+                                "defined in terms of itself by the other "
+                                "ratios. Fix one of the elements in the "
+                                "chain with a direct value or a ratio to "
+                                "hydrogen."
+                            )
+
                 # loop over each element in the dictionary (direct values go
-                # first, then ratios to hydrogen and then any other ratios so
-                # a ratio sees its reference element whatever the ordering of
-                # the dictionary)
+                # first, then ratios in order of how many other ratios they
+                # depend on so a ratio sees its reference element whatever
+                # the ordering of the dictionary)
                 for element_key, value in sorted(
                     abundances.items(),
-                    key=lambda item: (
-                        0
-                        if not ("/" in item[0] or "_to_" in item[0])
-                        else 1
-                        if item[0].endswith(("/H", "_to_hydrogen"))
-                        else 2
-                    ),
+                    key=lambda item: depths[item[0]],
                 ):
                     # Let's check whether we're specifying an absolute value or
                     # a relative ratio.
