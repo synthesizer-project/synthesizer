@@ -517,8 +517,8 @@ def _sample_sfzh_arrays(sfzh, log10ages, metallicities, nstar, rng):
 
     The SFZH is treated as a probability density; the CDF is built from
     the flattened 2-D array, a cell index is chosen by inverse-CDF
-    sampling, and then the final value is linearly interpolated between
-    the selected grid point and its neighbour.
+    sampling, and then the final value is sampled uniformly between the
+    midpoints either side of the selected grid point.
 
     Args:
         sfzh (np.ndarray):
@@ -558,21 +558,33 @@ def _sample_sfzh_arrays(sfzh, log10ages, metallicities, nstar, rng):
     x_frac = rng.random(nstar)
     y_frac = rng.random(nstar)
 
+    # The SFZH is defined at the grid points, so each cell spans the
+    # midpoints either side of its point (the end cells stop at the end
+    # points, and an axis with a single point has zero width cells)
+    log10ages = np.asarray(log10ages)
+    metallicities = np.asarray(metallicities)
+    age_edges = np.concatenate(
+        [
+            log10ages[:1],
+            (log10ages[:-1] + log10ages[1:]) / 2,
+            log10ages[-1:],
+        ]
+    )
+    metal_edges = np.concatenate(
+        [
+            metallicities[:1],
+            (metallicities[:-1] + metallicities[1:]) / 2,
+            metallicities[-1:],
+        ]
+    )
+
     # Interpolate log10(age) and linear metallicity separately, then
     # exponentiate only the ages.
     ages = 10 ** (
-        log10ages[x_idx]
-        + x_frac
-        * (
-            np.asarray(log10ages)[np.clip(x_idx + 1, 0, len(log10ages) - 1)]
-            - np.asarray(log10ages)[x_idx]
-        )
+        age_edges[x_idx] + x_frac * (age_edges[x_idx + 1] - age_edges[x_idx])
     )
-    metallicities = np.asarray(metallicities)[y_idx] + y_frac * (
-        np.asarray(metallicities)[
-            np.clip(y_idx + 1, 0, len(metallicities) - 1)
-        ]
-        - np.asarray(metallicities)[y_idx]
+    metallicities = metal_edges[y_idx] + y_frac * (
+        metal_edges[y_idx + 1] - metal_edges[y_idx]
     )
 
     return ages, metallicities

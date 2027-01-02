@@ -14,7 +14,8 @@ Example usages:
 
     stars = Stars(initial_masses, ages, metallicities,
                   redshift=redshift, current_masses=current_masses, ...)
-    stars = sample_sfzh(sfzh, n, total_initial_mass,
+    stars = sample_sfzh(sfzh, log10ages, log10metallicities, n,
+                        initial_mass_per_particle,
                         smoothing_lengths=smoothing_lengths,
                         tau_v=tau_vs, coordinates=coordinates, ...)
 """
@@ -563,8 +564,16 @@ class Stars(Particles, StarsComponent):
                 [self_softening_lengths, other_softening_lengths]
             )
 
-        # Handle the redshifts which must be the same
-        if self.redshift != other.redshift:
+        # Handle the redshifts, a redshift per particle is combined like any
+        # other particle array while a single redshift must be the same
+        if np.ndim(self.redshift) > 0 or np.ndim(other.redshift) > 0:
+            redshift = np.concatenate(
+                (
+                    np.broadcast_to(self.redshift, self.nparticles),
+                    np.broadcast_to(other.redshift, other.nparticles),
+                )
+            )
+        elif self.redshift != other.redshift:
             raise exceptions.InconsistentAddition(
                 "Cannot add Stars objects with different redshifts"
             )
@@ -605,8 +614,10 @@ class Stars(Particles, StarsComponent):
             "metallicity_floor": metallicity_floor,
         }
 
-        # Handle the extra keyword arguments
-        for key in self.__dict__.keys():
+        # Handle the extra keyword arguments (only the custom attributes and
+        # the escape fractions are carried over, everything else in __dict__
+        # is private storage or bookkeeping the constructor sets itself)
+        for key in [*self._custom_attr_names, "fesc", "fesc_ly_alpha"]:
             # Skip methods
             if callable(getattr(self, key)):
                 continue
@@ -682,8 +693,10 @@ class Stars(Particles, StarsComponent):
             self.masses = self.masses[~pmask]
         if self.coordinates is not None:
             self.coordinates = self.coordinates[~pmask]
-        if self.tau_v is not None:
+        if isinstance(self.tau_v, np.ndarray):
             self.tau_v = self.tau_v[~pmask]
+        if isinstance(self.softening_lengths, np.ndarray):
+            self.softening_lengths = self.softening_lengths[~pmask]
         if self.alpha_enhancement is not None:
             self.alpha_enhancement = self.alpha_enhancement[~pmask]
         if self.velocities is not None:
@@ -759,6 +772,15 @@ class Stars(Particles, StarsComponent):
 
             for key, value in concat_arrays.items():
                 setattr(self, key, value)
+
+            # Bring the arrays derived from these in line with them
+            self.masses = self.current_masses
+            self.log10ages = np.concatenate(
+                [self.log10ages, self._old_stars.log10ages]
+            )
+            self.log10metallicities = np.concatenate(
+                [self.log10metallicities, self._old_stars.log10metallicities]
+            )
 
             self.nparticles = len(self.initial_masses)
             self.nstars = self.nparticles
@@ -843,6 +865,30 @@ class Stars(Particles, StarsComponent):
             ),
         )
 
+        # The new stars are built from the combined SFZH of every replaced
+        # particle, so they have no parent to inherit anything else from and
+        # combining them in loses these attributes for all the stars
+        lost = [
+            name
+            for name in (
+                "coordinates",
+                "velocities",
+                "smoothing_lengths",
+                "softening_lengths",
+                "tau_v",
+                "alpha_enhancement",
+                "s_oxygen",
+                "s_hydrogen",
+            )
+            if getattr(self, name) is not None
+        ]
+        if len(lost) > 0:
+            warn(
+                "The parametric young stars do not inherit any per particle "
+                "attributes other than their masses, ages and metallicities. "
+                f"These will be None for all stars: {', '.join(lost)}."
+            )
+
         self._remove_stars(pmask)
 
         # Add to current stars object
@@ -850,6 +896,13 @@ class Stars(Particles, StarsComponent):
 
         for key, value in concat_arrays.items():
             setattr(self, key, value)
+
+        # Bring the arrays derived from these in line with them
+        self.masses = self.current_masses
+        self.log10ages = np.concatenate([self.log10ages, new_stars.log10ages])
+        self.log10metallicities = np.concatenate(
+            [self.log10metallicities, new_stars.log10metallicities]
+        )
 
         self.nparticles = len(self.initial_masses)
         self.nstars = self.nparticles
@@ -939,7 +992,9 @@ class Stars(Particles, StarsComponent):
         are harvested automatically.
 
         When an SFZH is provided the ages, metallicities and masses are
-        sampled from the joint SFZH distribution; otherwise ``ages`` /
+        sampled from the joint SFZH distribution (the total initial and
+        current mass of the resampled particles is split equally between
+        the new ones); otherwise ``ages`` /
         ``metallicities`` are duplicated and ``initial_masses`` /
         ``current_masses`` are divided proportionally.
 
@@ -1108,13 +1163,14 @@ class Stars(Particles, StarsComponent):
         if to_resample[0].shape[0] == 0:
             return deepcopy(self)
 
-        # Start with the coordinates
+        # Start with the coordinates (every step draws from the one generator,
+        # seeding each from the seed would correlate what they sample)
         new_coords = resample_coordinates(
             coordinates=to_resample[0],
             smoothing_lengths=to_resample[1],
             kernel=kernel,
             resample_factor=resample_factor,
-            seed=seed,
+            seed=rng,
         )
 
         # If we have velocities we can resample those too
@@ -1123,7 +1179,7 @@ class Stars(Particles, StarsComponent):
                 velocities=to_resample[6],
                 resample_factor=resample_factor,
                 velocity_dispersion=velocity_dispersion,
-                seed=seed,
+                seed=rng,
             )
         else:
             new_vels = None
@@ -1257,7 +1313,16 @@ class Stars(Particles, StarsComponent):
                 / n_total
                 * orig_total_mass.units
             )
-            new_current_masses = None
+
+            # The current masses are shared out in the same way
+            if current_masses is not None:
+                total_current_mass = np.sum(to_resample[5])
+                new_current_masses = unyt_array(
+                    np.full(n_total, total_current_mass.value / n_total),
+                    units=total_current_mass.units,
+                )
+            else:
+                new_current_masses = None
         else:
             new_initial_masses = resample_by_mode(
                 to_resample[2],
@@ -2247,6 +2312,11 @@ def sample_sfzh(
         Stars:
             A :class:`~synthesizer.particle.stars.Stars` instance.
     """
+    # The mass we were given is the mass of each particle but the sampler
+    # below wants the total
+    if initial_mass is not None:
+        initial_mass = initial_mass * nstar
+
     return sample_sfzh_from_array(
         sfzh,
         log10ages,

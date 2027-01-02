@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from unyt import Mpc, Msun, Myr, km, s, unyt_array
+from unyt import Mpc, Msun, Myr, km, s, unyt_array, unyt_quantity
 
 from synthesizer import exceptions
 from synthesizer.kernel_functions import Kernel
@@ -671,6 +671,112 @@ class TestStarsSpatialResampleWithSFZH:
         mask[:4] = True
         s = _resample_stars(stars, 3, sfzh=sfzh, mask=mask, seed=42)
         assert s.nparticles == 6 + 4 * 3
+
+    @pytest.mark.parametrize("use_mask", [False, True])
+    def test_sfzh_current_masses_conserved(self, sfzh, use_mask):
+        """Current masses survive SFZH resampling and conserve their total.
+
+        Args:
+            sfzh (parametric.Stars):
+                The parametric SFZH fixture.
+            use_mask (bool):
+                Whether to resample only a subset of the stars.
+        """
+        # Make some stars with current masses
+        stars = _make_stars(n=10)
+        stars.current_masses = unyt_array(np.full(10, 6e5), units="Msun")
+        stars.masses = stars.current_masses
+
+        # Are we only resampling some of them?
+        mask = None
+        if use_mask:
+            mask = np.zeros(10, dtype=bool)
+            mask[:4] = True
+
+        # Check the current masses are still there and conserve the total
+        s = _resample_stars(stars, 3, sfzh=sfzh, mask=mask, seed=42)
+        assert s.current_masses.shape == (s.nparticles,)
+        np.testing.assert_allclose(
+            np.sum(s.current_masses),
+            np.sum(stars.current_masses),
+        )
+
+    def test_seeded_sfzh_ages_independent_of_offsets(self, sfzh):
+        """Seeded SFZH ages are not correlated with the sampled offsets.
+
+        Args:
+            sfzh (parametric.Stars):
+                The parametric SFZH fixture.
+        """
+        # Resample plenty of stars with a seed
+        stars = _make_stars(n=500)
+        s = _resample_stars(stars, 4, sfzh=sfzh, seed=42)
+
+        # How far did each new star land from its parent?
+        dists = np.linalg.norm(
+            s.coordinates.value
+            - np.repeat(stars.coordinates.value, 4, axis=0),
+            axis=1,
+        )
+
+        # Check the ages know nothing about those distances
+        corr = np.corrcoef(dists, np.log10(s.ages.value))[0, 1]
+        assert abs(corr) < 0.1
+
+    def test_sample_sfzh_centres_cells_on_grid_points(self, grid):
+        """A burst at a grid point is sampled either side of that point.
+
+        Args:
+            grid (Grid):
+                The test grid fixture.
+        """
+        from synthesizer.parametric import Stars as ParaStars
+
+        # Put all the mass in a single SFZH cell
+        log10age = grid.log10ages[20]
+        burst = ParaStars(
+            grid.log10ages,
+            grid.metallicities,
+            sf_hist=unyt_quantity(10**log10age, units="yr"),
+            metal_dist=float(grid.metallicities[8]),
+            initial_mass=unyt_quantity(1e6, units="Msun"),
+        )
+
+        # Sample it
+        stars = sample_sfzh(
+            burst.sfzh,
+            burst.log10ages,
+            burst.log10metallicities,
+            20000,
+        )
+
+        # Check the stars lie between the midpoints either side of the point
+        # and are centred on it
+        log10ages = np.log10(stars.ages.to("yr").value)
+        assert log10ages.min() >= (grid.log10ages[19] + log10age) / 2
+        assert log10ages.max() <= (grid.log10ages[21] + log10age) / 2
+        np.testing.assert_allclose(log10ages.mean(), log10age, atol=0.005)
+        assert stars.metallicities.min() < grid.metallicities[8]
+        assert stars.metallicities.max() > grid.metallicities[8]
+
+    def test_sample_sfzh_initial_mass_is_per_particle(self, sfzh):
+        """The initial mass passed to sample_sfzh is the mass of each star.
+
+        Args:
+            sfzh (parametric.Stars):
+                The parametric SFZH fixture.
+        """
+        # Sample with a mass for each particle
+        stars = sample_sfzh(
+            sfzh.sfzh,
+            sfzh.log10ages,
+            sfzh.log10metallicities,
+            20,
+            initial_mass=unyt_quantity(1e6, units="Msun"),
+        )
+
+        # Check every star got that mass
+        np.testing.assert_allclose(stars.initial_masses.to("Msun").value, 1e6)
 
     def test_sample_sfzh_converts_logged_metallicity_axis(self, sfzh):
         """Public sample_sfzh converts logged metallicity axes to linear Z."""
