@@ -32,6 +32,7 @@ from synthesizer.imaging.image_generators import (
 from synthesizer.parametric.stars import Stars as ParametricStars
 from synthesizer.particle.gas import Gas
 from synthesizer.particle.stars import Stars
+from synthesizer.particle.utils import rotate
 from synthesizer.synth_warnings import warn
 from synthesizer.units import accepts, get_quantity_unit, unyt_to_ndview
 from synthesizer.utils.geometry import get_rotation_matrix
@@ -302,8 +303,16 @@ class Galaxy(BaseGalaxy):
             child.images_psf_fnu = {}
             child.images_noise_lnu = {}
             child.images_noise_fnu = {}
+            child.line_maps_lnu = {}
+            child.line_maps_fnu = {}
+            child.line_maps_psf_lnu = {}
+            child.line_maps_psf_fnu = {}
+            child.line_maps_noise_lnu = {}
+            child.line_maps_noise_fnu = {}
             child.data_cubes_lnu = {}
             child.data_cubes_fnu = {}
+            child.processed_data_cubes_lnu = {}
+            child.processed_data_cubes_fnu = {}
 
             # Split the stellar component into views, but keep the full gas and
             # black hole components on the first child only.
@@ -1425,6 +1434,7 @@ class Galaxy(BaseGalaxy):
         quantity="lnu",
         nthreads=1,
         cosmo=None,
+        rng_seed=None,
     ):
         """Make a SpectralCube from an Sed held by this galaxy.
 
@@ -1466,6 +1476,9 @@ class Galaxy(BaseGalaxy):
                 and Cartesian coordinates. Only needed when resolution and
                 fov have different unit systems (e.g., angular resolution
                 but Cartesian fov). Default is None.
+            rng_seed (int):
+                The base seed for any noise the instrument applies, or None
+                for unseeded noise.
 
         Returns:
             SpectralCube:
@@ -1521,6 +1534,7 @@ class Galaxy(BaseGalaxy):
                         quantity=quantity,
                         nthreads=nthreads,
                         cosmo=cosmo,
+                        rng_seed=rng_seed,
                     )
                 )
 
@@ -1541,6 +1555,7 @@ class Galaxy(BaseGalaxy):
                         quantity=quantity,
                         nthreads=nthreads,
                         cosmo=cosmo,
+                        rng_seed=rng_seed,
                     )
                 )
 
@@ -1563,6 +1578,7 @@ class Galaxy(BaseGalaxy):
             quantity=quantity,
             nthreads=nthreads,
             cosmo=cosmo,
+            rng_seed=rng_seed,
         )
 
     def get_projected_angular_coordinates(self, cosmo, los_dists=None):
@@ -1592,7 +1608,7 @@ class Galaxy(BaseGalaxy):
                 radians with the z-column zeroed).
         """
         if los_dists is None:
-            los_dists = {}
+            los_dists = self._get_los_dists(cosmo)
 
         results = {}
         for name in ("stars", "gas", "black_holes"):
@@ -1632,7 +1648,7 @@ class Galaxy(BaseGalaxy):
                 radians).
         """
         if los_dists is None:
-            los_dists = {}
+            los_dists = self._get_los_dists(cosmo)
 
         results = {}
         for name in ("stars", "gas", "black_holes"):
@@ -1644,6 +1660,73 @@ class Galaxy(BaseGalaxy):
                 los_dists=los_dists.get(name),
             )
         return results
+
+    def _get_los_dists(self, cosmo):
+        """Get the line of sight distance to every particle by component.
+
+        The angular diameter distance is the same for every component
+        (determined solely by the galaxy redshift) but each component has
+        its own particle z-offsets, so the full ``los_dists`` array is
+        built per component. At redshift 0 the whole galaxy is shifted
+        together to put its closest particle at 10 pc.
+
+        Args:
+            cosmo (astropy.cosmology):
+                The cosmology object from which to derive the angular
+                diameter distance.
+
+        Returns:
+            dict:
+                A dictionary mapping each attached component name
+                (``"stars"``, ``"gas"``, ``"black_holes"``) to the line of
+                sight distances of its particles.
+
+        Raises:
+            InconsistentArguments:
+                If no cosmology is passed.
+        """
+        # We can't get any distances without a cosmology
+        if cosmo is None:
+            raise exceptions.InconsistentArguments(
+                "Either cosmo or los_dists must be provided to compute "
+                "projected angular quantities."
+            )
+
+        # The angular diameter distance is shared — it depends only on the
+        # galaxy redshift
+        ang_diam_dist = self.get_angular_diameter_distance(cosmo)
+
+        # Pre-compute per-component los_dists so we only pay for one
+        # angular diameter distance call total
+        los_dists = {}
+        z_min = None
+        for name in ("stars", "gas", "black_holes"):
+            component = getattr(self, name, None)
+            if component is None:
+                continue
+
+            # Combine the angular diameter distance with the particle
+            # z-offsets to get the full line-of-sight distances
+            cent_coords = component.centered_coordinates
+            dists = ang_diam_dist + cent_coords[:, 2]
+
+            # Keep track of the closest particle in the whole galaxy (an
+            # empty component has no closest particle)
+            if component.nparticles > 0:
+                comp_z_min = np.min(cent_coords[:, 2])
+                if z_min is None or comp_z_min < z_min:
+                    z_min = comp_z_min
+
+            los_dists[name] = dists
+
+        # At redshift 0 shift so the closest particle sits at 10 pc (the
+        # angular diameter distance is already 10 pc here). Every component
+        # gets the same shift so they all stay at the same distance
+        if self.redshift == 0.0 and z_min is not None:
+            for dists in los_dists.values():
+                dists -= z_min
+
+        return los_dists
 
     def get_projected_angular_imaging_props(self, cosmo):
         """Get projected angular imaging properties for all components.
@@ -1671,29 +1754,8 @@ class Galaxy(BaseGalaxy):
                 (``"stars"``, ``"gas"``, ``"black_holes"``) to a tuple of
                 ``(projected_angular_coords, projected_angular_smls)``.
         """
-        # The angular diameter distance is shared — it depends only on the
-        # galaxy redshift
-        ang_diam_dist = self.get_angular_diameter_distance(cosmo)
-
-        # Pre-compute per-component los_dists so we only pay for one
-        # angular diameter distance call total
-        los_dists = {}
-        for name in ("stars", "gas", "black_holes"):
-            component = getattr(self, name, None)
-            if component is None:
-                continue
-
-            # Combine the angular diameter distance with the particle
-            # z-offsets to get the full line-of-sight distances
-            cent_coords = component.centered_coordinates
-            dists = ang_diam_dist + cent_coords[:, 2]
-
-            # At redshift 0 shift so the closest particle sits at 10 pc
-            if self.redshift == 0.0:
-                z_min = np.min(cent_coords[:, 2])
-                dists += np.abs(z_min) + 10 * pc
-
-            los_dists[name] = dists
+        # Pre-compute the line of sight distances for every component
+        los_dists = self._get_los_dists(cosmo)
 
         # Delegate to the two galaxy-level wrappers, passing pre-computed
         # distances to avoid any repeat work
@@ -1778,6 +1840,11 @@ class Galaxy(BaseGalaxy):
                 rot_matrix=rot_matrix,
                 inplace=True,
             )
+
+        # Don't forget the galaxy's own centre, it has to stay in step with
+        # the components (anything loaded later inherits it)
+        if gal.centre is not None:
+            gal.centre = rotate(gal.centre, phi, theta, rot_matrix)
 
         # If we aren't rotating in place we need to return a new instance
         if not inplace:

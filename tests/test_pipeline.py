@@ -3474,6 +3474,76 @@ class TestGalaxySplitting:
             rtol=3e-6,
         )
 
+    def test_split_matches_unsplit_line_maps(
+        self,
+        random_particle_galaxy,
+        nebular_emission_model,
+        test_grid,
+        kernel,
+    ):
+        """Line maps should be unchanged by chunking.
+
+        Args:
+            random_particle_galaxy (Galaxy): The galaxy to run (copied).
+            nebular_emission_model (EmissionModel): The model to run with.
+            test_grid (Grid): The grid defining the available lines.
+            kernel (np.ndarray): The smoothing kernel for the maps.
+        """
+        from synthesizer.instruments import LineImager
+
+        # Map a single line, in chunks small enough to need several
+        line_ids = list(test_grid.available_lines[:1])
+        split_threshold = max(2, random_particle_galaxy.stars.nparticles // 4)
+
+        # Run the same galaxy whole and in chunks
+        pipelines = []
+        for max_npart in (None, split_threshold):
+            model = copy.deepcopy(nebular_emission_model)
+            model.set_per_particle(True)
+            pipeline = self._make_pipeline(
+                model,
+                [copy.deepcopy(random_particle_galaxy)],
+                max_npart=max_npart,
+            )
+            line_imager = LineImager(
+                "line_imager", line_ids=line_ids, resolution=1 * Mpc
+            )
+            pipeline.get_spectra()
+            pipeline.get_line_maps_luminosity(
+                line_imager,
+                line_ids=line_ids,
+                fov=100 * Mpc,
+                kernel=kernel,
+            )
+            pipeline.get_line_maps_flux(
+                line_imager,
+                line_ids=line_ids,
+                fov=100 * Mpc,
+                kernel=kernel,
+                cosmo=cosmo,
+            )
+            pipeline.run()
+            pipelines.append(pipeline)
+
+        # The chunks add up to the maps of the whole galaxy
+        unsplit_pipeline, split_pipeline = pipelines
+        assert (
+            count_and_check_dict_recursive(
+                unsplit_pipeline.io_buffers.line_maps_lum
+            )
+            > 0
+        )
+        _assert_nested_allclose(
+            unsplit_pipeline.io_buffers.line_maps_lum,
+            split_pipeline.io_buffers.line_maps_lum,
+            rtol=3e-6,
+        )
+        _assert_nested_allclose(
+            unsplit_pipeline.io_buffers.line_maps_flux,
+            split_pipeline.io_buffers.line_maps_flux,
+            rtol=3e-6,
+        )
+
     def test_split_matches_unsplit_for_multiple_galaxies(
         self,
         random_particle_galaxy,
@@ -5529,6 +5599,66 @@ class TestPipelineSeededNoise:
         for key, data in first.items():
             assert not np.array_equal(second[key], data), key
 
+    def test_same_seed_same_spectroscopy_and_cube_noise(
+        self,
+        random_particle_galaxy,
+        nebular_emission_model,
+    ):
+        """Two runs with the same seed give identical noisy spectra and cubes.
+
+        Args:
+            random_particle_galaxy (Galaxy): The galaxy to run (copied).
+            nebular_emission_model (EmissionModel): The model to run with.
+        """
+        # Run twice with the same seed and a noisy spectrometer and IFU
+        lam = np.linspace(4000.0, 8000.0, 20) * angstrom
+        results = []
+        for _ in range(2):
+            spectrometer = SpectroscopicInstrument(
+                "spec",
+                lam=lam,
+                depth=1e27 * erg / s / Hz,
+                snrs=5.0,
+            )
+            ifu = IntegratedFieldUnit(
+                label="ifu",
+                lam=lam,
+                resolution=1 * kpc,
+                depth=1e27 * erg / s / Hz,
+                snrs=5.0,
+            )
+            model = copy.deepcopy(nebular_emission_model)
+            model.set_per_particle(True)
+            pipeline = Pipeline(
+                emission_model=model,
+                nthreads=1,
+                verbose=0,
+                rng_seed=42,
+            )
+            pipeline.add_galaxies([copy.deepcopy(random_particle_galaxy)])
+            pipeline.get_spectra()
+            pipeline.get_spectroscopy_lnu(spectrometer, labels="nebular")
+            pipeline.get_data_cubes_lnu(
+                ifu, fov=10 * kpc, cube_type="hist", labels="nebular"
+            )
+            pipeline.run()
+            results.append(
+                (
+                    pipeline.io_buffers.spectroscopy_lnu["Stars"]["spec"],
+                    pipeline.io_buffers.processed_lnu_data_cubes["Stars"][
+                        "ifu"
+                    ],
+                )
+            )
+
+        # The noise is identical in both the spectroscopy and the cubes
+        for first, second in zip(*results):
+            assert len(first) > 0
+            for label, data in first.items():
+                np.testing.assert_array_equal(
+                    second[label], data, err_msg=label
+                )
+
     def test_drawn_seed_is_written(self, run_noisy_pipeline, tmp_path):
         """Without a seed one is drawn and written to the output file.
 
@@ -5561,3 +5691,130 @@ class TestPipelineSeededNoise:
         # Each pairing gets its own seed, and no base seed means no seed
         assert len(seeds) == 4
         assert _derive_noise_seed(None, stars, nircam_instrument, "a") is None
+
+
+@pytest.mark.parametrize(
+    "method, buffer",
+    [
+        ("get_photometry_luminosities", "luminosities"),
+        ("get_photometry_fluxes", "fluxes"),
+    ],
+)
+def test_photometry_of_second_instrument_keeps_the_first(
+    pipeline_with_galaxies,
+    uvj_instrument,
+    nircam_instrument_no_psf,
+    method,
+    buffer,
+):
+    """Instruments passed over several calls all get their photometry.
+
+    Args:
+        pipeline_with_galaxies (Pipeline): A Pipeline holding galaxies.
+        uvj_instrument (Instrument): The first instrument requested.
+        nircam_instrument_no_psf (Instrument): The second instrument
+            requested.
+        method (str): The Pipeline method signalling the photometry.
+        buffer (str): The Pipeline buffer holding the photometry.
+    """
+    # Request the photometry of each instrument in its own call
+    kwargs = {"cosmo": cosmo} if buffer == "fluxes" else {}
+    getattr(pipeline_with_galaxies, method)(uvj_instrument, **kwargs)
+    getattr(pipeline_with_galaxies, method)(nircam_instrument_no_psf, **kwargs)
+    pipeline_with_galaxies.run()
+
+    # Every model should have the filters of both instruments
+    expected = set(uvj_instrument.filters.filter_codes) | set(
+        nircam_instrument_no_psf.filters.filter_codes
+    )
+    photometry = getattr(pipeline_with_galaxies.io_buffers, buffer)["Stars"]
+    assert len(photometry) > 0
+    for label in photometry:
+        codes = {
+            path.split("/", 1)[1]
+            for path in discover_dict_structure(photometry)
+            if path.startswith(f"{label}/")
+        }
+        assert codes == expected
+
+
+def test_second_sfh_and_sfzh_call_keeps_first_axes(
+    nebular_emission_model, test_grid
+):
+    """The axes written are those the SFH and SFZH are computed on.
+
+    Args:
+        nebular_emission_model (EmissionModel): The model for the Pipeline.
+        test_grid (Grid): The grid whose axes we request.
+    """
+    # Signal the SFH and SFZH twice, on different axes each time
+    ages = test_grid.log10ages
+    metals = test_grid.metallicities
+    pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
+    pipeline.get_sfh(log10ages=ages)
+    pipeline.get_sfh(log10ages=ages[1:-1])
+    pipeline.get_sfzh(log10ages=ages, metallicities=metals)
+    pipeline.get_sfzh(log10ages=ages[1:-1], metallicities=metals[1:-1])
+
+    # The first call wins, so its axes are the ones we should write
+    assert pipeline.io_buffers.sfh_log10ages is ages
+    assert pipeline.io_buffers.sfzh_log10ages is ages
+    np.testing.assert_array_equal(
+        pipeline.io_buffers.sfzh_metallicities, metals
+    )
+
+
+@pytest.mark.parametrize(
+    "method, kwargs",
+    [
+        ("get_observed_spectra", {}),
+        ("get_observed_lines", {"line_ids": ["H 1 6562.80A"]}),
+    ],
+)
+def test_second_cosmology_is_filled_in_or_refused(
+    nebular_emission_model, method, kwargs
+):
+    """A missing cosmology is taken from a later call, another is an error.
+
+    Args:
+        nebular_emission_model (EmissionModel): The model for the Pipeline.
+        method (str): The Pipeline method taking the cosmology.
+        kwargs (dict): Any other arguments the method needs.
+    """
+    from astropy.cosmology import WMAP9
+
+    # Signal the operation without a cosmology, as a method needing it
+    # first does when it isn't given one
+    pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
+    getattr(pipeline, method)(cosmo=None, **kwargs)
+
+    # A later call should fill the cosmology in
+    getattr(pipeline, method)(cosmo=cosmo, **kwargs)
+    op_kwargs = pipeline._operation_kwargs.get_unique_kwargs(method)
+    assert op_kwargs["cosmo"] is cosmo
+
+    # The same cosmology is fine but a different one isn't
+    getattr(pipeline, method)(cosmo=cosmo, **kwargs)
+    with pytest.raises(exceptions.InconsistentArguments):
+        getattr(pipeline, method)(cosmo=WMAP9, **kwargs)
+
+
+def test_igm_class_is_instantiated(nebular_emission_model):
+    """An IGM passed as a class can be fingerprinted for checkpointing.
+
+    Args:
+        nebular_emission_model (EmissionModel): The model for the Pipeline.
+    """
+    from synthesizer.emission_models.attenuation import Inoue14
+
+    # Pass the IGM as a class
+    pipeline = Pipeline(emission_model=nebular_emission_model, verbose=0)
+    pipeline.get_observed_spectra(cosmo=cosmo, igm=Inoue14)
+
+    # We should hold an instance, which matches the class or an instance
+    assert isinstance(pipeline._igm, Inoue14)
+    pipeline._set_igm(Inoue14)
+    pipeline._set_igm(Inoue14())
+
+    # And the checkpoint fingerprints can describe it
+    assert "config" in pipeline._get_fingerprints()

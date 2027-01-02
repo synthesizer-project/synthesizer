@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from astropy.cosmology import Planck18
 from unyt import (
     Gyr,
     Hz,
@@ -196,6 +197,89 @@ def _make_cube(scale):
     cube.sed = Sed(lam=lam, lnu=unyt_array([scale, 2 * scale], erg / s / Hz))
     cube.quantity = "lnu"
     return cube
+
+
+def test_split_of_three_particles_keeps_the_centre():
+    """Splitting 3 particles must not mistake the centre for particle data."""
+    # Exactly 3 particles so the centre has the same length as the particle
+    # arrays
+    stars = Stars(
+        initial_masses=np.ones(3) * Msun,
+        ages=np.ones(3) * Myr,
+        metallicities=np.full(3, 0.01),
+        coordinates=np.full((3, 3), 50.0) * Mpc,
+        redshift=0.1,
+        centre=np.full(3, 50.0) * Mpc,
+    )
+
+    # Every child should carry the whole centre
+    children = stars.split(max_npart=2)
+    assert [child.nparticles for child in children] == [2, 1]
+    for child in children:
+        np.testing.assert_allclose(child.centre.to_value(Mpc), 50.0)
+        assert child.centre.shape == (3,)
+
+
+def test_rotating_a_galaxy_rotates_its_centre():
+    """The galaxy centre should rotate with the component centres."""
+    # Put the galaxy and its stars somewhere away from the origin
+    galaxy = _make_particle_galaxy()
+    galaxy.centre = np.full(3, 50.0) * Mpc
+    galaxy.stars.centre = np.full(3, 50.0) * Mpc
+
+    # Rotate by 90 degrees about the y axis
+    galaxy.rotate_particles(theta=90 * degree)
+
+    # The galaxy centre should have moved with the stars
+    np.testing.assert_allclose(
+        galaxy.centre.to_value(Mpc), [50.0, 50.0, -50.0]
+    )
+    np.testing.assert_allclose(
+        galaxy.centre.to_value(Mpc), galaxy.stars.centre.to_value(Mpc)
+    )
+
+
+def test_redshift_zero_components_share_one_distance():
+    """At redshift 0 every component is shifted by the same distance."""
+    # Stars either side of the centre and a black hole sitting on top of
+    # the nearest star
+    stars = Stars(
+        initial_masses=np.ones(2) * Msun,
+        ages=np.ones(2) * Myr,
+        metallicities=np.full(2, 0.01),
+        coordinates=np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 5.0]]) * kpc,
+        smoothing_lengths=np.ones(2) * kpc,
+        redshift=0.0,
+        centre=np.zeros(3) * kpc,
+    )
+    black_holes = BlackHoles(
+        masses=np.ones(1) * Msun,
+        accretion_rates=np.ones(1) * Msun / yr,
+        coordinates=np.array([[1.0, 0.0, -5.0]]) * kpc,
+        smoothing_lengths=np.ones(1) * kpc,
+        redshift=0.0,
+        centre=np.zeros(3) * kpc,
+    )
+    galaxy = Galaxy(
+        stars=stars,
+        black_holes=black_holes,
+        redshift=0.0,
+        centre=np.zeros(3) * kpc,
+    )
+
+    # The black hole is the closest particle so it sits at 10 pc and the
+    # nearest star is 5 kpc behind it
+    coords = galaxy.get_projected_angular_coordinates(Planck18)
+    np.testing.assert_allclose(
+        coords["black_holes"][0, 0].value, np.arctan2(1000.0, 10.0)
+    )
+    np.testing.assert_allclose(
+        coords["stars"][0, 0].value, np.arctan2(1000.0, 5010.0)
+    )
+
+    # The combined method should agree
+    props = galaxy.get_projected_angular_imaging_props(Planck18)
+    np.testing.assert_allclose(props["stars"][0].value, coords["stars"].value)
 
 
 def test_particle_galaxy_split_preserves_particle_data():

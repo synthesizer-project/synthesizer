@@ -184,6 +184,7 @@ class Galaxy(BaseGalaxy):
         stellar_spectra=None,
         blackhole_spectra=None,
         quantity="lnu",
+        rng_seed=None,
     ):
         """Make a SpectralCube from an Sed.
 
@@ -209,6 +210,9 @@ class Galaxy(BaseGalaxy):
             quantity (str):
                 The Sed attribute/quantity to sort into the data cube, i.e.
                 "lnu", "llam", "luminosity", "fnu", "flam" or "flux".
+            rng_seed (int):
+                The base seed for any noise the instrument applies, or None
+                for unseeded noise.
 
         Returns:
             SpectralCube
@@ -254,6 +258,7 @@ class Galaxy(BaseGalaxy):
                         fov=fov,
                         instrument=instrument,
                         quantity=quantity,
+                        rng_seed=rng_seed,
                     )
                 )
 
@@ -264,6 +269,7 @@ class Galaxy(BaseGalaxy):
                         fov=fov,
                         instrument=instrument,
                         quantity=quantity,
+                        rng_seed=rng_seed,
                     )
                 )
 
@@ -285,4 +291,5 @@ class Galaxy(BaseGalaxy):
             fov=fov,
             instrument=instrument,
             quantity=quantity,
+            rng_seed=rng_seed,
         )

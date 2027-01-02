@@ -488,7 +488,13 @@ def _apply_data_cube_psf(final_cubes, processed_cube_store, instrument):
     }
 
 
-def _apply_data_cube_noise(final_cubes, processed_cube_store, instrument):
+def _apply_data_cube_noise(
+    final_cubes,
+    processed_cube_store,
+    instrument,
+    owner=None,
+    rng_seed=None,
+):
     """Apply the instrument noise configuration to data cubes.
 
     Args:
@@ -498,6 +504,11 @@ def _apply_data_cube_noise(final_cubes, processed_cube_store, instrument):
             Store containing post-processed cube states.
         instrument (IntegratedFieldUnit):
             Instrument defining the noise application.
+        owner:
+            The galaxy or component the cubes belong to, used to give each
+            owner its own noise realisation.
+        rng_seed (int):
+            The base seed for the noise, or None for unseeded noise.
 
     Returns:
         dict:
@@ -513,7 +524,8 @@ def _apply_data_cube_noise(final_cubes, processed_cube_store, instrument):
     processed_cube_store.setdefault(instrument.label, {})
     for label, cube in final_cubes.items():
         processed_cube_store[instrument.label][label] = instrument.apply_noise(
-            cube
+            cube,
+            rng_seed=_derive_noise_seed(rng_seed, owner, instrument, label),
         )
 
     # Return the updated view of the just-written noisy cubes.
@@ -528,6 +540,7 @@ def _postprocess_existing_data_cubes(
     instrument,
     quantity,
     limit_to=None,
+    rng_seed=None,
 ):
     """Apply the instrument-defined IFU post-processing to cubes.
 
@@ -541,6 +554,8 @@ def _postprocess_existing_data_cubes(
             Spectral quantity family for selecting the store.
         limit_to (list, optional):
             Specific labels to post-process.
+        rng_seed (int, optional):
+            The base seed for any noise, or None for unseeded noise.
 
     Returns:
         dict:
@@ -572,7 +587,11 @@ def _postprocess_existing_data_cubes(
 
     # Apply any configured IFU noise to the latest cube state.
     final_cubes = _apply_data_cube_noise(
-        final_cubes, processed_cube_store, instrument
+        final_cubes,
+        processed_cube_store,
+        instrument,
+        owner=owner,
+        rng_seed=rng_seed,
     )
 
     return final_cubes
