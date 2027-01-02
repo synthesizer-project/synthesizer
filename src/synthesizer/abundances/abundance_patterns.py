@@ -219,6 +219,10 @@ class Abundances:
         # Initially, set the abundances of the other elements to match the
         # reference abundance pattern
         total = {}
+
+        # Hydrogen is by definition 0.0 (we need it up front for ratios
+        # relative to hydrogen)
+        total["H"] = 0.0
         for e in self.metals:
             total[e] = self.reference.abundance[e]
 
@@ -263,8 +267,58 @@ class Abundances:
                         unscaled_metals.add(element)
 
             if isinstance(abundances, dict):
-                # loop over each element in the dictionary
-                for element_key, value in abundances.items():
+                # Which element does each ratio set and what is it relative
+                # to? (keys are either e.g. "N/O" or "nitrogen_to_oxygen")
+                ratio_refs = {}
+                for element_key in abundances:
+                    if "/" in element_key:
+                        element, ratio_element = element_key.split("/")
+                    elif "_to_" in element_key:
+                        element, ratio_element = (
+                            self.element_name_to_id[name]
+                            for name in element_key.split("_to_")
+                        )
+                    else:
+                        continue
+                    ratio_refs[element_key] = (element, ratio_element)
+
+                # Map each element set by a ratio to its reference element so
+                # we can follow chains of ratios (e.g. C/N -> N/O -> O/H)
+                chain = dict(ratio_refs.values())
+
+                # Count how many ratios sit between each key and an element
+                # that isn't itself set by a ratio (direct values are 0)
+                depths = {}
+                for element_key in abundances:
+                    depths[element_key] = 0
+                    if element_key not in ratio_refs:
+                        continue
+
+                    # Walk down the chain of reference elements
+                    ratio_element = ratio_refs[element_key][1]
+                    depths[element_key] = 1
+                    while ratio_element in chain:
+                        ratio_element = chain[ratio_element]
+                        depths[element_key] += 1
+
+                        # Have we gone round in a circle?
+                        if depths[element_key] > len(chain):
+                            raise exceptions.InconsistentArguments(
+                                f"The abundance ratio {element_key} is "
+                                "defined in terms of itself by the other "
+                                "ratios. Fix one of the elements in the "
+                                "chain with a direct value or a ratio to "
+                                "hydrogen."
+                            )
+
+                # loop over each element in the dictionary (direct values go
+                # first, then ratios in order of how many other ratios they
+                # depend on so a ratio sees its reference element whatever
+                # the ordering of the dictionary)
+                for element_key, value in sorted(
+                    abundances.items(),
+                    key=lambda item: depths[item[0]],
+                ):
                     # Let's check whether we're specifying an absolute value or
                     # a relative ratio.
 
@@ -274,9 +328,13 @@ class Abundances:
                         element, ratio_element = element_key.split("/")
                         total[element] = total[ratio_element] + value
 
-                        # If we're using the ratio relative to hydrogen then
-                        # we shouldn't later rescale
-                        if ratio_element == "H":
+                        # If we're using the ratio relative to hydrogen (or
+                        # an element that has been fixed) then we shouldn't
+                        # later rescale
+                        if (
+                            ratio_element == "H"
+                            or ratio_element in unscaled_metals
+                        ):
                             unscaled_metals.add(element)
 
                     # If it's a ratio, labelled as e.g. "nitrogen_to_oxygen".
@@ -293,9 +351,13 @@ class Abundances:
 
                         total[element] = total[ratio_element] + value
 
-                        # If we're using the ratio relative to hydrogen then
-                        # we shouldn't later rescale
-                        if ratio_element == "H":
+                        # If we're using the ratio relative to hydrogen (or
+                        # an element that has been fixed) then we shouldn't
+                        # later rescale
+                        if (
+                            ratio_element == "H"
+                            or ratio_element in unscaled_metals
+                        ):
                             unscaled_metals.add(element)
 
                     # Else, if it's not a ratio simply set the abundance to
@@ -315,8 +377,8 @@ class Abundances:
                             )
 
                         # If it's just a value just set the value.
-                        if isinstance(value, float):
-                            total[element] = value
+                        if isinstance(value, (int, float, np.number)):
+                            total[element] = float(value)
 
                             # Since we're fixing the value we shouldn't
                             # rescale later
@@ -418,6 +480,20 @@ class Abundances:
                 - self.metallicity * mass_in_unscaled_metals
                 - self.metallicity * mass_in_non_metals
             ) / (mass_in_scaled_metals * (self.metallicity - 1))
+
+            # Is there any room left for the rest? (if not the scaling is
+            # negative and we'd silently get NaN abundances). If every metal
+            # is fixed there is nothing to scale and so nothing to check.
+            if len(scaled_metals) > 0 and not (
+                np.isfinite(scaling) and scaling > 0
+            ):
+                raise exceptions.InconsistentArguments(
+                    "No scaling of the remaining metals can recover the "
+                    f"requested metallicity ({self.metallicity}). Either the "
+                    "elements with fixed abundances already account for more "
+                    "than this (lower them or increase the metallicity), or "
+                    "the metallicity is too high to leave any hydrogen."
+                )
 
             # now apply this scaling
             for e in scaled_metals:

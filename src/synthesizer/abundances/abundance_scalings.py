@@ -174,7 +174,7 @@ class GalacticConcordance:
         # logarthmic abundances, i.e. log10(N_element/N_H)
         self.reference_abundance = {
             "H": 0.0,
-            "He": -1.09,
+            "He": -1.01,
             "Li": -8.722,
             "Be": -10.68,
             "B": -9.193,
@@ -269,8 +269,8 @@ class GalacticConcordance:
             self,
             element,
             scaling_parameter,
-            lower_break=-0.25,
-            upper_break=0.5,
+            lower_break=-0.5,
+            upper_break=0.25,
             reference_metallicity=0.015,
             reference_abundances={},
         ):
@@ -284,10 +284,10 @@ class GalacticConcordance:
                     relation.
                 lower_break (float):
                     The lower-break (O/H) below which the abundance simply
-                    scales with metallicity. By default -0.25.
+                    scales with metallicity. By default -0.5.
                 upper_break (float):
                     The upper-break (O/H) above which the abundance simply
-                    scales with metallicity. By default 0.5.
+                    scales with metallicity. By default 0.25.
                 reference_metallicity (float):
                     The reference metallicity.
                 reference_abundances (dict, float):

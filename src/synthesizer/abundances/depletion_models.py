@@ -137,10 +137,16 @@ class CloudyClassic(DepletionModel):
 
         Args:
             scale (float):
-                Scale factor for the depletion.
+                Scale factor for the depletion, i.e. the fraction of each
+                element in dust is scaled by this (limited to between 0
+                and 1).
         """
+        # The scale acts on the fraction locked up in dust (1 - D_x), not on
+        # the gas fraction, so undepleted elements (e.g. H) are left alone
         self.depletion = {
-            element: scale * depletion
+            element: np.clip(
+                depletion + (1.0 - scale) * (1.0 - depletion), 0.0, 1.0
+            )
             for element, depletion in self.depletion_.items()
         }
 
@@ -194,9 +200,15 @@ class Gutkin2016(DepletionModel):
 
         Args:
             scale (float):
-                Scale factor for the depletion.
+                Scale factor for the depletion, i.e. the fraction of each
+                element in dust is scaled by this (limited to between 0
+                and 1).
         """
+        # The scale acts on the fraction locked up in dust (1 - D_x), not on
+        # the gas fraction, so undepleted elements (e.g. H) are left alone
         self.depletion = {
-            element: scale * depletion
+            element: np.clip(
+                depletion + (1.0 - scale) * (1.0 - depletion), 0.0, 1.0
+            )
             for element, depletion in self.depletion_.items()
         }
