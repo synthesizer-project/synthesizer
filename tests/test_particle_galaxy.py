@@ -538,6 +538,12 @@ def test_metallicity_maps_are_dimensionless():
     assert gas_map.units is None
     assert gas_only_map.units is None
 
+    # The maps must be finite and actually hold something (otherwise the
+    # checks below would pass on an empty selection)
+    for img in (stellar_map, gas_map, gas_only_map):
+        assert np.all(np.isfinite(img.arr))
+        assert np.any(img.arr > 0)
+
     # Every particle has the same metallicity so every filled pixel should
     # hold it
     np.testing.assert_allclose(stellar_map.arr[stellar_map.arr > 0], 0.02)
@@ -561,6 +567,10 @@ def test_sfr_maps_without_smoothing_lengths():
 
     # All 20 stars (1 Msun each) formed within the 100 Myr age bin
     np.testing.assert_allclose(sfr_map.arr.sum(), 20 / 1e8)
+
+    # The sSFR map must be finite and populated before we check its values
+    assert np.all(np.isfinite(ssfr_map.arr))
+    assert np.any(ssfr_map.arr > 0)
     np.testing.assert_allclose(ssfr_map.arr[ssfr_map.arr > 0], 1 / 1e8)
 
 
