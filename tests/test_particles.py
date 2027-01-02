@@ -427,6 +427,17 @@ class TestParticlesMasking:
         assert mask.tolist() == [True, True, True]
 
 
+    def test_get_mask_scalar_plain_number_attribute(self, simple_parts):
+        """Scalar plain-number mask attributes expand to one value each."""
+        sp = simple_parts
+        sp.dummy = 5.0
+
+        mask = sp.get_mask("dummy", 4.0, ">")
+        assert mask.tolist() == [True, True, True]
+        mask = sp.get_mask("dummy", 6.0, ">")
+        assert mask.tolist() == [False, False, False]
+
+
 class TestWeightedAttributes:
     """Tests for weighted attribute and luminosity/flux weighting."""
 
