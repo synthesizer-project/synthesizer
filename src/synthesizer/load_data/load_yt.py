@@ -103,6 +103,7 @@ _DEFAULT_FIELD_MAP = {
             "particle_initial_mass",
             "initial_mass",
             "InitialMass",
+            "GFM_InitialMass",
             "birth_mass",
             "creation_mass",
             "initial_stellar_mass",
@@ -942,14 +943,15 @@ def _has_fluid_gas(available_fields, component_map):
         bool:
             `True` if the dataset appears to expose fluid gas fields.
     """
-    coords = component_map.get(
-        "coordinates", {"vectors": [], "components": []}
-    )
-    if _find_vector_fields(available_fields, ["index"], coords):
-        return True
     if _find_field(available_fields, ["gas"], component_map["masses"]):
         return True
-    if ("index", "cell_volume") in available_fields:
+
+    # NOTE: yt exposes the index fields (cell positions and volumes) on
+    # particle only datasets too, so on their own they don't tell us there
+    # is any gas. We also need a density to turn the cell volumes into masses
+    if ("index", "cell_volume") in available_fields and _find_field(
+        available_fields, ["gas"], ["density", "mass_density"]
+    ):
         return True
     return False
 
@@ -1164,6 +1166,16 @@ def _build_stellar_component(
         consumed_fields.add(field)
 
     if initial_masses is None:
+        # Warn the user that we are falling back on the current masses (these
+        # are smaller than the initial masses once stars have lost mass)
+        if current_masses is not None:
+            warnings.warn(
+                "Could not find an initial mass field for the stars, so "
+                "the current masses are being used as the initial masses. "
+                "Supply `field_map={'stars': {'initial_masses': '<field>'}}` "
+                "if the dataset has an initial mass field.",
+                stacklevel=3,
+            )
         initial_masses = current_masses
 
     field = _find_field(
@@ -1874,9 +1886,9 @@ def load_yt(
         "velocities": _COMMON_PARTICLE_FIELDS["velocities"],
         "smoothing_lengths": _COMMON_PARTICLE_FIELDS["smoothing_lengths"],
     }
-    star_map = {**component_maps["stars"], **_common}
-    gas_map = {**component_maps["gas"], **_common}
-    bh_map = {**component_maps["black_holes"], **_common}
+    star_map = {**_common, **component_maps["stars"]}
+    gas_map = {**_common, **component_maps["gas"]}
+    bh_map = {**_common, **component_maps["black_holes"]}
 
     galaxies = []
 
