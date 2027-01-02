@@ -10,7 +10,7 @@ import inspect
 
 import numpy as np
 from numpy.random import multivariate_normal
-from unyt import Mpc, Msun, km, pc, rad, s, unyt_array
+from unyt import Mpc, Msun, km, rad, s, unyt_array
 
 from synthesizer import exceptions
 from synthesizer.emission_models.utils import get_param
@@ -248,10 +248,11 @@ class Particles:
             los_dists = ang_diam_dist + cent_coords[:, 2]
 
             # If we are at redshift 0.0 then we need to shift things to
-            # put the closest particle at 10 pc
+            # put the closest particle at 10 pc (the angular diameter distance
+            # is already 10 pc at redshift 0.0 so we only remove the offset)
             if self.redshift == 0.0:
                 z_min = np.min(cent_coords[:, 2])
-                los_dists += np.abs(z_min) + 10 * pc
+                los_dists -= z_min
         else:
             # Ok, we have been handed LOS distances, make sure they are the
             # right shape
@@ -327,10 +328,11 @@ class Particles:
             los_dists = ang_diam_dist + cent_coords[:, 2]
 
             # If we are at redshift 0.0 then we need to shift things to
-            # put the closest particle at 10 pc
+            # put the closest particle at 10 pc (the angular diameter distance
+            # is already 10 pc at redshift 0.0 so we only remove the offset)
             if self.redshift == 0.0:
                 z_min = np.min(cent_coords[:, 2])
-                los_dists += np.abs(z_min) + 10 * pc
+                los_dists -= z_min
         else:
             # Ok, we have been handed LOS distances, make sure they are the
             # right shape
@@ -403,7 +405,10 @@ class Particles:
 
                 value = getattr(self, name)
                 if hasattr(value, "shape") and value.shape != ():
-                    if value.shape[0] == nparticles:
+                    # The centre is one position for the whole component,
+                    # not a per particle array (it only looks like one when
+                    # we have exactly 3 particles)
+                    if value.shape[0] == nparticles and name != "centre":
                         kwargs[name] = value[part_slice]
                     else:
                         kwargs[name] = value
@@ -508,10 +513,11 @@ class Particles:
         los_dists = ang_diam_dist + cent_coords[:, 2]
 
         # If we are at redshift 0.0 then we need to shift things to
-        # put the closest particle at 10 pc
+        # put the closest particle at 10 pc (the angular diameter distance
+        # is already 10 pc at redshift 0.0 so we only remove the offset)
         if self.redshift == 0.0:
             z_min = np.min(cent_coords[:, 2])
-            los_dists += np.abs(z_min) + 10 * pc
+            los_dists -= z_min
 
         # Compute the projected angular properties
         projected_angular_coords = self.get_projected_angular_coordinates(
@@ -699,7 +705,7 @@ class Particles:
 
         # If we only have a scalar attribute we need to expand it to a
         # nparticle array
-        if attr.size == 1:
+        if np.size(attr) == 1:
             if hasattr(attr, "units"):
                 attr = (
                     np.full(
@@ -807,7 +813,7 @@ class Particles:
 
         com /= total_mass
 
-        self.center = com
+        self.centre = com
 
     def calculate_smoothing_lengths(self, source_coords=None, **kwargs):
         """Calculate smoothing lengths of particles and assign.
@@ -1652,9 +1658,23 @@ class Particles:
             f"{velocity_unit}"
         )
 
+        # We want the angular momentum about the centre, not the origin of
+        # the coordinate system (without a centre all we can do is use the
+        # coordinates as they are)
+        if self.centre is not None:
+            coords = self.centered_coordinates
+        else:
+            coords = self.coordinates
+
+        # Remove the bulk motion too, otherwise any offset between the centre
+        # and the centre of mass leaks the bulk velocity into the result
+        vels = self.velocities - self.get_weighted_attr(
+            "velocities", "masses", axis=0
+        )
+
         # Cross product of position and velocity, weighted by mass
         return np.sum(
-            np.cross(self.coordinates, self.velocities) * self.masses[:, None],
+            np.cross(coords, vels) * self.masses[:, None],
             axis=0,
         ).to(ang_mom_unit)
 
